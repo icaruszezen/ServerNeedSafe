@@ -3,6 +3,7 @@ package aiops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,6 +17,11 @@ import (
 )
 
 const maxReActIterations = 8
+
+var (
+	errApprovalAdminCancelled  = errors.New("管理员中止执行")
+	errApprovalServiceShutdown = errors.New("服务重启或关闭导致执行中断")
+)
 
 // StreamEvent is serialized as JSON over SSE (text/event-stream) to the browser.
 type StreamEvent struct {
@@ -72,8 +78,11 @@ type Service struct {
 	sessionLocks     map[string]*sync.Mutex
 	extApprovalMu    sync.Mutex
 	extApprovalLocks map[string]*sync.Mutex
+	baseCtx          context.Context
+	baseCancel       context.CancelCauseFunc
 	extExecMu        sync.Mutex
-	extExecCancel    map[string]context.CancelFunc
+	extExecClosing   bool
+	extExecCancel    map[string]context.CancelCauseFunc
 	extExecWG        sync.WaitGroup
 	extSubMu         sync.Mutex
 	extSubs          map[string]map[chan struct{}]struct{}
@@ -82,6 +91,7 @@ type Service struct {
 func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 	llmClient := NewLLMClient()
 	llmClient.SetCatalogProvider(store.GetModelCatalogCache)
+	baseCtx, baseCancel := context.WithCancelCause(context.Background())
 	svc := &Service{
 		store:            store,
 		ssh:              sshMgr,
@@ -90,7 +100,9 @@ func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 		stopCh:           make(chan struct{}),
 		sessionLocks:     make(map[string]*sync.Mutex),
 		extApprovalLocks: make(map[string]*sync.Mutex),
-		extExecCancel:    make(map[string]context.CancelFunc),
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+		extExecCancel:    make(map[string]context.CancelCauseFunc),
 		extSubs:          make(map[string]map[chan struct{}]struct{}),
 	}
 
@@ -213,14 +225,17 @@ func (s *Service) Close() {
 		close(s.stopCh)
 	}
 	s.extExecMu.Lock()
-	for id, cancel := range s.extExecCancel {
-		if cancel != nil {
-			cancel()
-		}
-		delete(s.extExecCancel, id)
-	}
+	s.extExecClosing = true
 	s.extExecMu.Unlock()
+
+	if s.baseCancel != nil {
+		s.baseCancel(errApprovalServiceShutdown)
+	}
 	s.extExecWG.Wait()
+
+	s.extExecMu.Lock()
+	clear(s.extExecCancel)
+	s.extExecMu.Unlock()
 
 	s.extSubMu.Lock()
 	for _, subs := range s.extSubs {
@@ -234,13 +249,35 @@ func (s *Service) Close() {
 	s.extSubMu.Unlock()
 }
 
-func (s *Service) registerExternalExecCancel(approvalID string, cancel context.CancelFunc) {
+func (s *Service) isExternalExecClosing() bool {
 	s.extExecMu.Lock()
+	closing := s.extExecClosing || (s.baseCtx != nil && s.baseCtx.Err() != nil)
+	s.extExecMu.Unlock()
+	return closing
+}
+
+// startExternalApprovalExecution launches an approved change plan in a background goroutine whose
+// context derives strictly from the service-level lifecycle (never from an HTTP request context).
+func (s *Service) startExternalApprovalExecution(approvalID, clientIP string) bool {
+	s.extExecMu.Lock()
+	if s.extExecClosing || (s.baseCtx != nil && s.baseCtx.Err() != nil) {
+		s.extExecMu.Unlock()
+		return false
+	}
+	parentCtx := s.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancelCause(parentCtx)
 	if s.extExecCancel == nil {
-		s.extExecCancel = make(map[string]context.CancelFunc)
+		s.extExecCancel = make(map[string]context.CancelCauseFunc)
 	}
 	s.extExecCancel[approvalID] = cancel
+	s.extExecWG.Add(1)
 	s.extExecMu.Unlock()
+
+	go s.runExternalApprovalPlan(runCtx, cancel, approvalID, clientIP)
+	return true
 }
 
 func (s *Service) unregisterExternalExecCancel(approvalID string) {
@@ -256,7 +293,7 @@ func (s *Service) invokeExternalExecCancel(approvalID string) bool {
 	if cancel == nil {
 		return false
 	}
-	cancel()
+	cancel(errApprovalAdminCancelled)
 	return true
 }
 

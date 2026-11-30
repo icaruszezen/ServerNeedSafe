@@ -2,6 +2,7 @@ package aiops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -339,8 +340,9 @@ func (s *Service) CreateExternalChangePlan(ctx context.Context, in ExternalChang
 // ResolveExternalApproval processes an administrator's Approve/Reject decision on an external MCP change plan.
 // Rejecting transitions the plan immediately to "rejected".
 // Approving validates selected non-blocked steps, marks the plan "running", and launches a background goroutine
+// bound strictly to the application/service lifecycle context (NEVER to the incoming HTTP request context)
 // that executes selected steps strictly in AI-submitted order while persisting real-time per-step status/output.
-func (s *Service) ResolveExternalApproval(ctx context.Context, approvalID string, in ResolveExternalApprovalInput, clientIP string) (*vault.ExternalApproval, error) {
+func (s *Service) ResolveExternalApproval(_ context.Context, approvalID string, in ResolveExternalApprovalInput, clientIP string) (*vault.ExternalApproval, error) {
 	if !s.store.IsReady() {
 		return nil, vault.ErrVaultLocked
 	}
@@ -386,10 +388,19 @@ func (s *Service) ResolveExternalApproval(ctx context.Context, approvalID string
 		return ap, nil
 	}
 
+	if s.isExternalExecClosing() {
+		unlock()
+		return nil, fmt.Errorf("%w: 服务正在关闭或重启，暂无法启动新的变更计划", vault.ErrInvalidInput)
+	}
+
 	if ap.ExecutableSteps == 0 {
 		unlock()
 		return nil, fmt.Errorf("%w: 该变更计划中所有步骤均触发安全熔断被锁定，无法批准执行，请拒绝此计划", vault.ErrInvalidInput)
 	}
+
+	// Preserve original pending snapshot in case service shutdown races with goroutine start.
+	origAP := *ap
+	origAP.Steps = slices.Clone(ap.Steps)
 
 	// Build selection set while strictly excluding any blocked step (defense-in-depth).
 	selectedSet := make(map[string]bool, len(ap.Steps))
@@ -439,6 +450,11 @@ func (s *Service) ResolveExternalApproval(ctx context.Context, approvalID string
 		unlock()
 		return nil, err
 	}
+	if !s.startExternalApprovalExecution(trimmedID, clientIP) {
+		_ = s.store.UpdateExternalApproval(origAP)
+		unlock()
+		return nil, fmt.Errorf("%w: 服务正在关闭或重启，暂无法启动新的变更计划", vault.ErrInvalidInput)
+	}
 	s.store.RecordAudit(
 		"mcp.approval_start",
 		strings.Join(ap.ServerNames, ","),
@@ -446,11 +462,6 @@ func (s *Service) ResolveExternalApproval(ctx context.Context, approvalID string
 		clientIP,
 		true,
 	)
-
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.registerExternalExecCancel(trimmedID, cancel)
-	s.extExecWG.Add(1)
-	go s.runExternalApprovalPlan(runCtx, cancel, trimmedID, clientIP)
 
 	unlock()
 	s.notifyExternalApprovalChanged(trimmedID)
@@ -584,15 +595,99 @@ func (s *Service) WaitForExternalApproval(ctx context.Context, approvalID string
 	}
 }
 
-func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context.CancelFunc, approvalID, clientIP string) {
+func isApprovalServiceShutdown(ctx context.Context) bool {
+	return ctx != nil && errors.Is(context.Cause(ctx), errApprovalServiceShutdown)
+}
+
+// FinalizeExternalApprovalOutcome computes the canonical top-level terminal status and summary error
+// for an ExternalApproval based on its step outcomes and cancellation cause.
+// Invariant: top-level status is NEVER "completed" if any selected non-blocked step did not succeed.
+func FinalizeExternalApprovalOutcome(ap *vault.ExternalApproval, isAdminCancel, isServiceShutdown bool) {
+	if ap == nil {
+		return
+	}
+	ap.RecalculateSummary()
+
+	selectedTotal := 0
+	selectedSucceeded := 0
+	selectedFailed := 0
+	selectedCancelled := 0
+	selectedSkipped := 0
+	selectedUnfinished := 0
+
+	for _, st := range ap.Steps {
+		if st.Blocked || !st.Selected {
+			continue
+		}
+		selectedTotal++
+		switch st.Status {
+		case "succeeded":
+			selectedSucceeded++
+		case "failed":
+			selectedFailed++
+		case "cancelled":
+			selectedCancelled++
+		case "skipped":
+			selectedSkipped++
+		default:
+			selectedUnfinished++
+		}
+	}
+
+	allSelectedSucceeded := selectedTotal > 0 &&
+		selectedSucceeded == selectedTotal &&
+		selectedFailed == 0 &&
+		selectedCancelled == 0 &&
+		selectedSkipped == 0 &&
+		selectedUnfinished == 0
+
+	switch {
+	case isServiceShutdown && !allSelectedSucceeded:
+		if ap.CompletedSteps > 0 {
+			ap.Status = "partial_failed"
+		} else {
+			ap.Status = "failed"
+		}
+		ap.ExecutionError = "服务重启导致顺序执行中断"
+	case isAdminCancel && !allSelectedSucceeded:
+		ap.Status = "cancelled"
+		ap.ExecutionError = fmt.Sprintf("已中止执行（完成 %d 步，失败 %d 步）", ap.CompletedSteps, ap.FailedSteps)
+	case ap.FailedSteps > 0 || selectedFailed > 0:
+		if ap.CompletedSteps > 0 {
+			ap.Status = "partial_failed"
+			ap.ExecutionError = fmt.Sprintf("部分步骤执行失败（成功 %d 步，失败 %d 步，跳过 %d 步）", ap.CompletedSteps, ap.FailedSteps, ap.SkippedSteps)
+		} else {
+			ap.Status = "failed"
+			ap.ExecutionError = fmt.Sprintf("执行失败（失败 %d 步，跳过 %d 步）", ap.FailedSteps, ap.SkippedSteps)
+		}
+	case selectedCancelled > 0 || selectedSkipped > 0 || selectedUnfinished > 0 || !allSelectedSucceeded:
+		incomplete := selectedCancelled + selectedSkipped + selectedUnfinished
+		if ap.CompletedSteps > 0 {
+			ap.Status = "partial_failed"
+			ap.ExecutionError = fmt.Sprintf("部分已选步骤未执行完成（成功 %d 步，中止/跳过 %d 步）", ap.CompletedSteps, incomplete)
+		} else if selectedCancelled > 0 {
+			ap.Status = "cancelled"
+			ap.ExecutionError = fmt.Sprintf("已中止执行（中止 %d 步）", selectedCancelled)
+		} else {
+			ap.Status = "failed"
+			ap.ExecutionError = fmt.Sprintf("执行未完成（未完成 %d 步）", incomplete)
+		}
+	default:
+		ap.Status = "completed"
+		ap.ExecutionError = ""
+	}
+}
+
+func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context.CancelCauseFunc, approvalID, clientIP string) {
 	defer s.extExecWG.Done()
 	defer func() {
-		cancel()
+		cancel(nil)
 		s.unregisterExternalExecCancel(approvalID)
 	}()
 
 	planStart := time.Now()
-	wasCancelled := false
+	wasAdminCancelled := false
+	wasServiceShutdown := false
 
 	// Read step count snapshot
 	initAP, err := s.store.GetExternalApproval(approvalID)
@@ -619,12 +714,21 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 			continue
 		}
 		if runCtx.Err() != nil {
-			wasCancelled = true
+			shutdownHit := isApprovalServiceShutdown(runCtx)
+			if shutdownHit {
+				wasServiceShutdown = true
+			} else {
+				wasAdminCancelled = true
+			}
 			now := time.Now().UTC()
+			pendingErr := "管理员中止执行，未运行"
+			if shutdownHit {
+				pendingErr = "服务重启导致前序执行中断，剩余步骤未执行"
+			}
 			for k := i; k < len(ap.Steps); k++ {
 				if !ap.Steps[k].Blocked && ap.Steps[k].Selected && ap.Steps[k].Status == "pending" {
 					ap.Steps[k].Status = "cancelled"
-					ap.Steps[k].ExecutionError = "管理员中止执行，未运行"
+					ap.Steps[k].ExecutionError = pendingErr
 					ap.Steps[k].CompletedAt = &now
 				}
 			}
@@ -665,18 +769,32 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 
 		stopFollowing := false
 		if runCtx.Err() != nil {
-			wasCancelled = true
-			st.Status = "cancelled"
-			if execErr != nil {
-				st.ExecutionError = execErr.Error()
+			shutdownHit := isApprovalServiceShutdown(runCtx)
+			if shutdownHit {
+				wasServiceShutdown = true
+				st.Status = "failed"
+				st.ExecutionError = "服务重启导致步骤执行中断"
+				for k := i + 1; k < len(ap.Steps); k++ {
+					if !ap.Steps[k].Blocked && ap.Steps[k].Selected && ap.Steps[k].Status == "pending" {
+						ap.Steps[k].Status = "cancelled"
+						ap.Steps[k].ExecutionError = "服务重启导致前序执行中断，剩余步骤未执行"
+						ap.Steps[k].CompletedAt = &doneNow
+					}
+				}
 			} else {
-				st.ExecutionError = "管理员中止执行"
-			}
-			for k := i + 1; k < len(ap.Steps); k++ {
-				if !ap.Steps[k].Blocked && ap.Steps[k].Selected && ap.Steps[k].Status == "pending" {
-					ap.Steps[k].Status = "cancelled"
-					ap.Steps[k].ExecutionError = "管理员中止执行，后续步骤未运行"
-					ap.Steps[k].CompletedAt = &doneNow
+				wasAdminCancelled = true
+				st.Status = "cancelled"
+				if execErr != nil {
+					st.ExecutionError = execErr.Error()
+				} else {
+					st.ExecutionError = "管理员中止执行"
+				}
+				for k := i + 1; k < len(ap.Steps); k++ {
+					if !ap.Steps[k].Blocked && ap.Steps[k].Selected && ap.Steps[k].Status == "pending" {
+						ap.Steps[k].Status = "cancelled"
+						ap.Steps[k].ExecutionError = "管理员中止执行，后续步骤未运行"
+						ap.Steps[k].CompletedAt = &doneNow
+					}
 				}
 			}
 			stopFollowing = true
@@ -718,22 +836,7 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 	endNow := time.Now().UTC()
 	ap.DurationMs = time.Since(planStart).Milliseconds()
 	ap.ResolvedAt = &endNow
-	ap.RecalculateSummary()
-
-	switch {
-	case wasCancelled || runCtx.Err() != nil:
-		ap.Status = "cancelled"
-		ap.ExecutionError = fmt.Sprintf("已中止执行（完成 %d 步，失败 %d 步）", ap.CompletedSteps, ap.FailedSteps)
-	case ap.FailedSteps == 0:
-		ap.Status = "completed"
-		ap.ExecutionError = ""
-	case ap.CompletedSteps > 0:
-		ap.Status = "partial_failed"
-		ap.ExecutionError = fmt.Sprintf("部分步骤执行失败（成功 %d 步，失败 %d 步，跳过 %d 步）", ap.CompletedSteps, ap.FailedSteps, ap.SkippedSteps)
-	default:
-		ap.Status = "failed"
-		ap.ExecutionError = fmt.Sprintf("执行失败（失败 %d 步，跳过 %d 步）", ap.FailedSteps, ap.SkippedSteps)
-	}
+	FinalizeExternalApprovalOutcome(ap, wasAdminCancelled, wasServiceShutdown)
 	ap.ExecutionOut = buildExternalPlanSummaryOutput(*ap)
 
 	_ = s.store.UpdateExternalApproval(*ap)
@@ -752,6 +855,9 @@ func (s *Service) executeExternalApprovalStep(ctx context.Context, st vault.Exte
 		return "", fmt.Errorf("安全熔断器硬拦截: %s", nonEmpty(st.BlockedReason, "禁止执行被锁定步骤"))
 	}
 	if ctx.Err() != nil {
+		if isApprovalServiceShutdown(ctx) {
+			return "", fmt.Errorf("服务重启导致步骤执行中断")
+		}
 		return "", fmt.Errorf("管理员中止执行")
 	}
 
@@ -771,7 +877,11 @@ func (s *Service) executeExternalApprovalStep(ctx context.Context, st vault.Exte
 		out := formatBatchExecResults(results)
 		var execErr error
 		if ctx.Err() != nil {
-			execErr = fmt.Errorf("管理员中止执行")
+			if isApprovalServiceShutdown(ctx) {
+				execErr = fmt.Errorf("服务重启导致步骤执行中断")
+			} else {
+				execErr = fmt.Errorf("管理员中止执行")
+			}
 		} else {
 			for _, r := range results {
 				if r.Error != "" || r.ExitCode != 0 {
@@ -826,6 +936,9 @@ func (s *Service) executeExternalApprovalStep(ctx context.Context, st vault.Exte
 			)
 			return out, nil
 		case <-ctx.Done():
+			if isApprovalServiceShutdown(ctx) {
+				return "", fmt.Errorf("服务重启导致步骤执行中断")
+			}
 			return "", fmt.Errorf("管理员中止执行")
 		}
 

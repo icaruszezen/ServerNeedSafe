@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
 	"github.com/icaruszezen/ServerNeedSafe/internal/auth"
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 	"github.com/icaruszezen/ServerNeedSafe/internal/version"
@@ -1898,4 +1899,376 @@ func TestUnifiedExecutionApprovalCenterAPIAndBootstrapDecoupling(t *testing.T) {
 	if !strings.Contains(mcpOv.SkillMarkdown, "左侧「执行审批」") {
 		t.Fatalf("expected SKILL.md to point to 左侧「执行审批」, got:\n%s", mcpOv.SkillMarkdown)
 	}
+}
+
+func TestExternalChangePlanResilienceAndLifecycle(t *testing.T) {
+	sshHost, sshPort, stopSSH := startMockMCPTestSSHServer(t, "ops", "MockPass!123")
+	defer stopSSH()
+
+	setupEnv := func(t *testing.T) (string, *vault.Store, *Server, *httptest.Server, string, vault.ServerView, string) {
+		t.Helper()
+		tmpDir := t.TempDir()
+		store, err := vault.NewStore(tmpDir)
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		srv := NewServer(Config{DeployMode: "server", Store: store})
+		ts := httptest.NewServer(srv.Handler())
+
+		setupBody, _ := json.Marshal(map[string]string{"password": "ResilienceAdmin!2026"})
+		res, err := http.Post(ts.URL+"/api/auth/setup", "application/json", bytes.NewReader(setupBody))
+		if err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("setup failed: %v %v", err, res)
+		}
+		var setupResp struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&setupResp)
+		res.Body.Close()
+		adminToken := setupResp.Token
+
+		doAdmin := func(method, path string, body any) (*http.Response, []byte) {
+			var rdr io.Reader
+			if body != nil {
+				b, _ := json.Marshal(body)
+				rdr = bytes.NewReader(b)
+			}
+			req, _ := http.NewRequest(method, ts.URL+path, rdr)
+			req.Header.Set("Authorization", "Bearer "+adminToken)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", method, path, err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			return resp, b
+		}
+
+		_, srvBytes := doAdmin(http.MethodPost, "/api/servers", map[string]any{
+			"name":      "resilience-linux-01",
+			"group":     "生产环境",
+			"host":      sshHost,
+			"port":      sshPort,
+			"username":  "ops",
+			"auth_type": "password",
+			"password":  "MockPass!123",
+		})
+		var srvResp struct {
+			Server vault.ServerView `json:"server"`
+		}
+		_ = json.Unmarshal(srvBytes, &srvResp)
+
+		_, tokBytes := doAdmin(http.MethodPost, "/api/ai/mcp/tokens", map[string]any{
+			"name":        "Resilience MCP Token",
+			"client_hint": "claude_code",
+			"scope":       "ops_propose",
+		})
+		var tokResp struct {
+			RawToken string `json:"raw_token"`
+		}
+		_ = json.Unmarshal(tokBytes, &tokResp)
+
+		return tmpDir, store, srv, ts, adminToken, srvResp.Server, tokResp.RawToken
+	}
+
+	t.Run("multi-step mixed plan completes under concurrent monitor ticks and immediate HTTP disconnect", func(t *testing.T) {
+		_, store, srv, ts, adminToken, mockSrv, mcpToken := setupEnv(t)
+		defer ts.Close()
+		defer srv.Close()
+
+		workDir := t.TempDir()
+		cfgPath := filepath.Join(workDir, "service.conf")
+		mcpURL := ts.URL + "/api/mcp"
+
+		// Propose a 4-step mixed SFTP + SSH plan (reproduces Phenomenon A/B/C conditions)
+		_, propBody := postMCPJSONRPC(t, mcpURL, mcpToken, "", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "propose_change_plan",
+				"arguments": map[string]any{
+					"title":  "蓝绿配置发布与校验回归测试",
+					"reason": "验证并发监控写入及 HTTP 请求断开后多步计划不被误中断",
+					"steps": []map[string]any{
+						{
+							"type":      "sftp_write_file",
+							"title":     "写入初始配置",
+							"server_id": mockSrv.ID,
+							"path":      cfgPath,
+							"content":   "stage=1\n",
+						},
+						{
+							"type":       "exec_ssh_command",
+							"title":      "模拟长耗时排空步骤",
+							"server_ids": []string{mockSrv.ID},
+							"command":    "sleep 0.35 && echo DRAIN_OK",
+						},
+						{
+							"type":      "sftp_write_file",
+							"title":     "切换最终配置",
+							"server_id": mockSrv.ID,
+							"path":      cfgPath,
+							"content":   "stage=2\nready=true\n",
+						},
+						{
+							"type":       "exec_ssh_command",
+							"title":      "校验最终配置生效",
+							"server_ids": []string{mockSrv.ID},
+							"command":    fmt.Sprintf("cat %q && echo ALL_FOUR_DONE", cfgPath),
+						},
+					},
+				},
+			},
+		})
+		if extractMCPToolIsError(t, propBody) {
+			t.Fatalf("propose_change_plan failed: %s", extractMCPToolText(t, propBody))
+		}
+		var propRes struct {
+			ApprovalID string `json:"approval_id"`
+		}
+		_ = json.Unmarshal([]byte(extractMCPToolText(t, propBody)), &propRes)
+
+		// Approve via HTTP using a dedicated client whose connection & request context terminate immediately after response
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		resolvePayload, _ := json.Marshal(map[string]any{"approve": true})
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, ts.URL+"/api/ai/external-approvals/"+propRes.ApprovalID+"/resolve", bytes.NewReader(resolvePayload))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		tr := &http.Transport{DisableKeepAlives: true}
+		shortClient := &http.Client{Transport: tr}
+		resolveResp, err := shortClient.Do(req)
+		if err != nil {
+			t.Fatalf("approve HTTP call failed: %v", err)
+		}
+		resolveBytes, _ := io.ReadAll(resolveResp.Body)
+		resolveResp.Body.Close()
+		reqCancel() // Immediately cancel caller context and close transport!
+		tr.CloseIdleConnections()
+
+		if resolveResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK on async approve, got %d: %s", resolveResp.StatusCode, string(resolveBytes))
+		}
+		var resolveOut struct {
+			Approval vault.ExternalApproval `json:"approval"`
+		}
+		_ = json.Unmarshal(resolveBytes, &resolveOut)
+		if resolveOut.Approval.Status != "running" {
+			t.Fatalf("expected immediate async status=running, got %q", resolveOut.Approval.Status)
+		}
+
+		// Concurrently bombard store with 7x24 monitor snapshots AND poll GET /api/ai/external-approvals/{id}
+		stopMonitorSpam := make(chan struct{})
+		spamDone := make(chan struct{})
+		go func() {
+			defer close(spamDone)
+			ticker := time.NewTicker(20 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopMonitorSpam:
+					return
+				case <-ticker.C:
+					_, _, _, _ = store.RecordMonitorSnapshots([]*vault.ServerMonitorSnapshot{
+						{
+							ServerID:       mockSrv.ID,
+							ServerName:     mockSrv.Name,
+							Host:           mockSrv.Host,
+							Port:           mockSrv.Port,
+							Reachable:      true,
+							CollectionTier: "fast",
+							CollectedAt:    time.Now().UTC(),
+							CPUPercent:     22.0,
+							MemPercent:     40.0,
+							DiskPercent:    30.0,
+							LatencyMs:      5,
+						},
+					})
+				}
+			}
+		}()
+
+		// Continuously poll GET /api/ai/external-approvals/{id} to verify no transient false "failed/服务重启" ever appears
+		deadline := time.Now().Add(10 * time.Second)
+		var finalAP vault.ExternalApproval
+		for {
+			getReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/ai/external-approvals/"+propRes.ApprovalID, nil)
+			getReq.Header.Set("Authorization", "Bearer "+adminToken)
+			getResp, err := http.DefaultClient.Do(getReq)
+			if err != nil {
+				close(stopMonitorSpam)
+				<-spamDone
+				t.Fatalf("GET single approval failed: %v", err)
+			}
+			body, _ := io.ReadAll(getResp.Body)
+			getResp.Body.Close()
+			if getResp.StatusCode != http.StatusOK {
+				close(stopMonitorSpam)
+				<-spamDone
+				t.Fatalf("GET single approval status=%d body=%s", getResp.StatusCode, string(body))
+			}
+			var singleOut struct {
+				OK       bool                   `json:"ok"`
+				Approval vault.ExternalApproval `json:"approval"`
+			}
+			_ = json.Unmarshal(body, &singleOut)
+
+			if strings.Contains(singleOut.Approval.ExecutionError, "服务重启") {
+				close(stopMonitorSpam)
+				<-spamDone
+				t.Fatalf("observed false restart interruption during live execution: %+v", singleOut.Approval)
+			}
+			for _, st := range singleOut.Approval.Steps {
+				if strings.Contains(st.ExecutionError, "服务重启") {
+					close(stopMonitorSpam)
+					<-spamDone
+					t.Fatalf("observed false restart error on step %d: %+v", st.Index, st)
+				}
+			}
+
+			if vault.IsExternalApprovalTerminal(singleOut.Approval.Status) {
+				finalAP = singleOut.Approval
+				break
+			}
+			if time.Now().After(deadline) {
+				close(stopMonitorSpam)
+				<-spamDone
+				t.Fatalf("timed out waiting for multi-step plan to complete; last=%+v", singleOut.Approval)
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+		close(stopMonitorSpam)
+		<-spamDone
+
+		if finalAP.Status != "completed" || finalAP.CompletedSteps != 4 || finalAP.FailedSteps != 0 || finalAP.SkippedSteps != 0 {
+			t.Fatalf("expected all 4 steps completed cleanly, got status=%s completed=%d failed=%d skipped=%d steps=%+v",
+				finalAP.Status, finalAP.CompletedSteps, finalAP.FailedSteps, finalAP.SkippedSteps, finalAP.Steps)
+		}
+		for i, st := range finalAP.Steps {
+			if st.Status != "succeeded" {
+				t.Fatalf("step %d expected succeeded, got %+v", i+1, st)
+			}
+		}
+		rawDisk, err := os.ReadFile(cfgPath)
+		if err != nil || string(rawDisk) != "stage=2\nready=true\n" {
+			t.Fatalf("unexpected final file content: err=%v content=%q", err, string(rawDisk))
+		}
+		if !strings.Contains(finalAP.Steps[3].ExecutionOut, "ALL_FOUR_DONE") {
+			t.Fatalf("expected step 4 output to contain ALL_FOUR_DONE, got: %s", finalAP.Steps[3].ExecutionOut)
+		}
+
+		// Also explicitly verify calling ResolveExternalApproval with an already-cancelled caller context still runs to completion
+		_, prop2Body := postMCPJSONRPC(t, mcpURL, mcpToken, "", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "propose_change_plan",
+				"arguments": map[string]any{
+					"title":  "已取消请求上下文独立执行验证",
+					"reason": "确保后台执行协程完全不绑定调用方 HTTP Context",
+					"steps": []map[string]any{
+						{"type": "exec_ssh_command", "server_ids": []string{mockSrv.ID}, "command": "echo CTX_STEP_1"},
+						{"type": "exec_ssh_command", "server_ids": []string{mockSrv.ID}, "command": "echo CTX_STEP_2"},
+					},
+				},
+			},
+		})
+		var prop2Res struct {
+			ApprovalID string `json:"approval_id"`
+		}
+		_ = json.Unmarshal([]byte(extractMCPToolText(t, prop2Body)), &prop2Res)
+
+		canceledCtx, cancelFn := context.WithCancel(context.Background())
+		cancelFn() // Already cancelled before ResolveExternalApproval is invoked!
+		startedAP, err := srv.cfg.AI.ResolveExternalApproval(canceledCtx, prop2Res.ApprovalID, aiops.ResolveExternalApprovalInput{Approve: true}, "127.0.0.1")
+		if err != nil || startedAP.Status != "running" {
+			t.Fatalf("ResolveExternalApproval with cancelled caller ctx failed: err=%v ap=%+v", err, startedAP)
+		}
+		waitedAP, timedOut, err := srv.cfg.AI.WaitForExternalApproval(context.Background(), prop2Res.ApprovalID, 10*time.Second)
+		if err != nil || timedOut || waitedAP.Status != "completed" || waitedAP.CompletedSteps != 2 {
+			t.Fatalf("expected plan approved under cancelled caller ctx to finish completed, got err=%v timedOut=%v ap=%+v", err, timedOut, waitedAP)
+		}
+	})
+
+	t.Run("real graceful service shutdown writes restart interruption while admin cancel does not", func(t *testing.T) {
+		tmpDir, store, srv, ts, adminToken, mockSrv, mcpToken := setupEnv(t)
+		mcpURL := ts.URL + "/api/mcp"
+
+		// Propose a 3-step plan: fast step 1 -> slow step 2 -> pending step 3
+		_, propBody := postMCPJSONRPC(t, mcpURL, mcpToken, "", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "propose_change_plan",
+				"arguments": map[string]any{
+					"title":  "服务优雅关闭中断语义测试",
+					"reason": "仅在真实服务退出时写入服务重启中断文案",
+					"steps": []map[string]any{
+						{"type": "exec_ssh_command", "server_ids": []string{mockSrv.ID}, "command": "echo SHUTDOWN_STEP_1_OK"},
+						{"type": "exec_ssh_command", "server_ids": []string{mockSrv.ID}, "command": "sleep 6"},
+						{"type": "exec_ssh_command", "server_ids": []string{mockSrv.ID}, "command": "echo SHUTDOWN_STEP_3_NEVER"},
+					},
+				},
+			},
+		})
+		var propRes struct {
+			ApprovalID string `json:"approval_id"`
+		}
+		_ = json.Unmarshal([]byte(extractMCPToolText(t, propBody)), &propRes)
+
+		resolveBody, _ := json.Marshal(map[string]any{"approve": true})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/ai/external-approvals/"+propRes.ApprovalID+"/resolve", bytes.NewReader(resolveBody))
+		req.Header.Set("Authorization", "Bearer "+adminToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("approve failed: err=%v resp=%v", err, resp)
+		}
+		resp.Body.Close()
+
+		// Wait until Step 1 succeeded and Step 2 is running
+		waitStep2Deadline := time.Now().Add(8 * time.Second)
+		for {
+			cur, gErr := store.GetExternalApproval(propRes.ApprovalID)
+			if gErr == nil && len(cur.Steps) == 3 && cur.Steps[0].Status == "succeeded" && cur.Steps[1].Status == "running" {
+				break
+			}
+			if time.Now().After(waitStep2Deadline) {
+				t.Fatalf("timed out waiting for step 2 to enter running state: %+v", cur)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+
+		// Simulate real daemon graceful shutdown
+		ts.Close()
+		srv.Close()
+
+		// Reopen store from disk and inspect persisted terminal state
+		reopened, err := vault.NewStore(tmpDir)
+		if err != nil {
+			t.Fatalf("reopen store: %v", err)
+		}
+		defer reopened.Close()
+
+		persisted, err := reopened.GetExternalApproval(propRes.ApprovalID)
+		if err != nil {
+			t.Fatalf("GetExternalApproval after shutdown: %v", err)
+		}
+		if persisted.Status != "partial_failed" {
+			t.Fatalf("expected partial_failed on real shutdown after step 1 succeeded, got %q (%+v)", persisted.Status, persisted)
+		}
+		if persisted.ExecutionError != "服务重启导致顺序执行中断" {
+			t.Fatalf("expected restart execution_error, got %q", persisted.ExecutionError)
+		}
+		if persisted.Steps[0].Status != "succeeded" ||
+			persisted.Steps[1].Status != "failed" ||
+			persisted.Steps[1].ExecutionError != "服务重启导致步骤执行中断" ||
+			persisted.Steps[2].Status != "cancelled" ||
+			persisted.Steps[2].ExecutionError != "服务重启导致前序执行中断，剩余步骤未执行" {
+			t.Fatalf("unexpected step states after graceful shutdown: %+v", persisted.Steps)
+		}
+	})
 }

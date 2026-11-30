@@ -1729,8 +1729,9 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 
 	if s.aiopsRT == nil {
 		s.aiopsRT = DefaultAIOpsRuntimeState(now)
+	} else if s.aiopsRT.HostMemories == nil {
+		s.aiopsRT.HostMemories = []HostMemory{}
 	}
-	ensureAIOpsRuntimeDefaults(s.aiopsRT)
 
 	aiMemChanged := false
 
