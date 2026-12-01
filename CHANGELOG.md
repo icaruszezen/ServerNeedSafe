@@ -3,6 +3,62 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.10.1 (2026-11-29)
+
+## 中文更新说明
+
+> 通过确定性的持久化结构化采集、精准逐项 Diff 与无缝基线迁移，大幅减少误报并提升安全告警的可追溯性。
+
+### 🐛 问题修复与稳定性提升
+- 重构持久化配置采集逻辑，彻底移除会受目录 `mtime`、硬链接计数和 `total` 行影响的 `ls -la` 快照，避免 Ubuntu `ldconfig`、apt 定时任务、宝塔任务及 snap 动态挂载刷新目录时间戳时误触发告警（#35）。
+- 新增确定性 v2 采集格式，按规范化绝对路径、权限、数字 UID/GID 和文件 SHA-256 指纹或软链接目标生成持久化项，并通过 `LC_ALL=C sort -u` 保持稳定排序（#35）。
+- 覆盖常见 crontab、Anacron、rc.local、Cron 目录、Alpine `/etc/crontabs`、systemd 服务与定时器及其 `.wants`、`.requires`、drop-in 配置，并自动去重 `/var/spool/cron/crontabs` 指向 `/etc/crontabs` 的符号链接目录（#35）。
+- 双层过滤 `snap-*.mount` 动态挂载单元及其符号链接，避免 snapd 自动刷新轮换造成持久化指纹漂移（#35）。
+
+### 🔒 安全告警与可观测性增强
+- 安全基线与实时安全状态新增持久化采集版本和逐项指纹；告警现在可明确列出新增、修改和删除的持久化路径，而不再仅报告笼统的“持久化项变更”（#35）。
+- 单次告警最多展示 10 条逐项漂移详情，并附带真实漂移总数，便于运维快速定位计划任务、systemd 单元或软链接变更（#35）。
+- “采纳安全基线”操作会同步更新结构化持久化指纹和条目，并清除已解决的漂移状态；核心文件 FIM 基线保持独立（#35）。
+- 从旧版 `ls -la` 基线升级时自动无声迁移至 v2，不会因采集格式变化触发一次性 `security_file_drift` 告警（#35）。
+- 监控详情界面可显示持久化基线版本及已监控的持久化项数量，便于核实采集状态（#35）。
+
+### ⚙️ 构建兼容性与运维体验
+- 持久化采集兼容 GNU/BusyBox `stat -c`、BSD `stat -f`、`ls -nd` 权限读取，以及 `sha256sum` 和 `shasum -a 256`（#35）。
+- 权限、哈希或文件状态无法读取时使用规范化降级值，不再因为目录时间戳或不可读文件状态变化而引入虚假漂移（#35）。
+- 新增跨 Linux 发行版、POSIX 发行版布局、不可读文件、目录假象、snap 动态挂载、基线迁移和逐项 Diff 回归测试，覆盖误报消除及真实篡改检测（#35）。
+
+---
+
+## English Release Notes
+
+> Deterministic structured persistence collection, precise item-level drift diffs, and seamless baseline migration significantly reduce false alarms and improve security alert traceability.
+
+### 🐛 Bug Fixes & Reliability
+- Reworked persistence collection to remove the `ls -la` snapshots that were sensitive to parent-directory `mtime`, hard-link counts, `total` lines, and unrelated filesystem activity, eliminating false alarms caused by Ubuntu `ldconfig`, scheduled apt work, Baota tasks, or snap mount refreshes (#35).
+- Added a deterministic v2 inventory format that fingerprints each item by normalized absolute path, permissions, numeric UID/GID, and SHA-256 file content or symlink target, with `LC_ALL=C sort -u` ensuring stable output (#35).
+- Expanded coverage to common crontab, Anacron, `rc.local`, Cron directories, Alpine `/etc/crontabs`, systemd services and timers, `.wants`/`.requires` links, and drop-in configuration directories while deduplicating linked cron directories (#35).
+- Added collection and parsing filters for dynamically generated `snap-*.mount` units and their symlinks, preventing snapd refresh cycles from being reported as persistence drift (#35).
+
+### 🔒 Security & Alerting Improvements
+- Added persistence schema version and per-item inventory fields to security baselines and live posture snapshots, allowing alerts to identify exactly which persistence paths were added, modified, or deleted instead of showing only a generic drift notice (#35).
+- Drift alerts now present up to 10 precise item details while retaining the true total drift count, making it easier to investigate scheduled-task, systemd-unit, and symlink changes (#35).
+- Accepting a security baseline now updates the structured persistence inventory and clears resolved drift state, while preserving the independent FIM baseline for core security files (#35).
+- Legacy `ls -la` baselines migrate silently to v2 on the first structured sweep, without generating a one-time `security_file_drift` alert simply because the fingerprint format changed (#35).
+- The monitor detail view now exposes persistence baseline version and item counts, making collection state easier to verify (#35).
+
+### ⚙️ Compatibility & Testing
+- Persistence collection supports GNU/BusyBox `stat -c`, BSD `stat -f`, `ls -nd` permission fallback, `sha256sum`, and `shasum -a 256` across diverse Linux and Unix-like hosts (#35).
+- Unreadable files and unavailable metadata use documented fallback fingerprints, reducing false drift from file readability or directory timestamp changes (#35).
+- Added regression coverage for Linux and Alpine layouts, unreadable files, directory metadata noise, snap mount exclusions, silent baseline migration, item-level diffs, and genuine tampering detection (#35).
+
+---
+
+### Included Changes / 包含的变更
+
+- #35 fix(monitor): eliminate security_file_drift persistence_hash false positives (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.10.0...v2.10.1
+
 ## v2.10.0 (2026-11-28)
 
 ## 中文更新说明
