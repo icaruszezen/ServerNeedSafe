@@ -3,6 +3,66 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.10.1 (2026-12-01)
+
+## 中文更新说明
+
+> 本版本显著提升持久化安全监测的准确性，并彻底修复多步审批任务被监控周期误中断及状态聚合错误的问题。
+
+### 🔒 持久化监测准确性与可观测性
+- 重构持久化采集逻辑，移除不稳定的 `ls -la` 目录快照，改用确定性的 v2 结构化采集与 SHA-256 指纹，并按规范化路径和排除规则稳定排序，避免目录项、硬链接计数、`mtime` 等噪声造成误报 (#35)。
+- 扩展持久化项采集覆盖：涵盖 crontab、anacrontab、启动脚本、cron目录、Alpine cron目录、systemd 服务/定时器/套接字及其 drop-in 配置，并兼容符号链接目录去重 (#35)。
+- 在采集脚本和 Go 后端双重过滤动态变化的 `snap-*.mount` 单元及其 `*.wants/`、`*.requires/` 软链接，减少 Ubuntu 主机上的持续误告警 (#35)。
+- 增加 GNU/BusyBox/BSD 系统统计及常见 SHA-256 工具的兼容处理；文件不可读时安全降级为 `unreadable`，且不再引入易变时间戳 (#35)。
+- 持久化记录新增版本信息与结构化条目，并在监控中心展示具体变更路径、变更前后状态及文件指纹，便于运维人员快速定位真实漂移 (#35)。
+
+### 🐛 审批执行与状态可靠性
+- 将运行时默认值初始化与孤儿审批恢复分离：正常监控快照、运行态同步和周期采集不再改写正在运行的 `change_plan`，彻底消除多步计划被提前取消或长耗时单步被误报中断的问题 (#37)。
+- 孤儿任务恢复仅在冷启动加载磁盘数据或全量运行态导入时执行，避免后台监控周期篡改已在正常执行中的步骤状态 (#37)。
+- 引入服务级执行上下文及取消原因区分：管理员主动中止、服务关闭和运行步骤异常拥有独立状态与生命周期处理，减少并发竞态和关闭阻塞 (#37)。
+- 重写外部审批终态聚合规则，只要已选步骤中存在未成功或已取消项，顶层状态就不会错误聚合为 `completed`，并统一处理取消、跳过、失败和成功结果 (#37)。
+- 优化服务关闭顺序，在通用漏洞收集关闭前先关闭 MCP 回环和 AI 服务，确保运行中的审批能够及时收到服务关闭信号 (#37)。
+
+### ⚙️ 前端体验与运维可用性
+- Approval Center 增加运行中计划和步骤的实时秒级耗时展示，并可与 SSH 超时上限一起比较，提升长步骤执行的可观测性 (#37)。
+- 增加请求防乱序、防重入和超时容错：反向代理超时或网络波动时不再直接显示任务中断，而会继续向后台回查真实执行状态 (#37)。
+- 监控中心补充持久化漂移的结构化展示，使具体变更路径和指纹可直接用于告警处置与审计 (#35)。
+
+---
+
+## English Release Notes
+
+> This release significantly improves persistence drift detection accuracy and prevents monitor ticks and status aggregation bugs from interrupting or misreporting running approval plans.
+
+### 🔒 Persistence Detection & Observability
+- Reworked persistence collection to remove unstable `ls -la` directory snapshots and use deterministic v2 structured records with SHA-256 fingerprints, normalized paths, and stable sorting, eliminating false drift from directory entries, link counts, and `mtime` noise (#35).
+- Expanded collection coverage for crontabs, anacrontabs, startup scripts, cron directories, Alpine cron directories, systemd services/timers/sockets, and their drop-in configurations, with symlinked-directory deduplication (#35).
+- Added script-side and backend filtering for dynamic `snap-*.mount` units and symlinks under `*.wants/` and `*.requires/`, reducing recurring false alerts on Ubuntu hosts (#35).
+- Added compatibility for GNU, BusyBox, and BSD stat variants plus common SHA-256 utilities; unreadable files now degrade safely to `unreadable` without introducing volatile timestamps (#35).
+- Added persistence versioning and structured item records, so the Monitor Center can show exact changed paths, before-and-after states, and fingerprints for faster investigation (#35).
+
+### 🐛 Approval Execution & Status Reliability
+- Separated runtime default initialization from orphaned approval recovery, ensuring normal monitor snapshots and runtime synchronization no longer rewrite running `change_plan` records (#37).
+- Restricted orphan recovery to cold-start disk loading and full runtime-state imports, preventing periodic monitoring from cancelling or failing legitimate in-progress steps (#37).
+- Added service-level execution contexts and cancellation cause handling to distinguish administrator cancellation, service shutdown, and execution failures without lifecycle races (#37).
+- Reworked external approval outcome aggregation so a plan is never reported as `completed` when any selected step was cancelled, skipped, or unsuccessful (#37).
+- Improved graceful shutdown ordering so MCP loopback and AI services close before vulnerability collection, allowing running approvals to receive shutdown signals promptly (#37).
+
+### ⚙️ Frontend & Operational Experience
+- Added live elapsed-time displays for running plans and steps in the Approval Center, with SSH timeout limits included in the progress view (#37).
+- Added request de-duplication, stale-response protection, and timeout/network fault tolerance so transient proxy or connectivity issues no longer falsely show a plan as interrupted (#37).
+- Continued polling the backend for the real outcome after temporary request failures and synchronized the final UI state with the authoritative approval record (#37).
+- Enhanced the Monitor Center with structured persistence drift details, including exact changed paths and file fingerprints for operational triage and auditing (#35).
+
+---
+
+### Included Changes / 包含的变更
+
+- #35 fix(monitor): eliminate security_file_drift persistence_hash false positives (@icaruszezen)
+- #37 fix(approval): prevent monitor ticks from interrupting running change plans and harden status aggregation (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.10.0...v2.10.1
+
 ## v2.10.0 (2026-11-28)
 
 ## 中文更新说明
