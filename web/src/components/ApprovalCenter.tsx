@@ -36,6 +36,12 @@ import type {
   SessionApprovalItem,
 } from '../types';
 import { UnifiedDiffViewer } from './AIMessageWidgets';
+import {
+  computeElapsedMs,
+  formatDurationMs,
+  getApprovalPollIntervalMs,
+  isTransientApprovalNetworkError,
+} from '../utils/approvalProgress';
 
 type StatusFilter = 'active' | 'completed' | 'issue' | 'all';
 type SourceFilter = 'all' | 'mcp' | 'builtin';
@@ -217,8 +223,14 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
   );
   // Keep MCP plans approved/cancelled in this session visible under "active" filter so live results don't vanish abruptly
   const [pinnedPlanIds, setPinnedPlanIds] = useState<string[]>([]);
+  // Track plans whose approve/cancel request hit a transient network/proxy timeout so we keep fast-polling backend truth
+  const [recoveryWatchIds, setRecoveryWatchIds] = useState<string[]>([]);
+  const [syncWarning, setSyncWarning] = useState<string>('');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
+  const pollSeqRef = useRef(0);
+  const pollInFlightRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -239,22 +251,33 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
 
   const loadApprovals = useCallback(
     async (silent = false) => {
+      if (silent && pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      const reqSeq = ++pollSeqRef.current;
       if (!silent) setRefreshing(true);
       try {
         const res = await api.listUnifiedApprovals(120);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || reqSeq < pollSeqRef.current) return;
         setExternalApprovals(res.external_approvals || []);
         setSessionApprovals(res.session_approvals || []);
+        setSyncWarning('');
+        setRecoveryWatchIds((prev) => (prev.length > 0 ? [] : prev));
         syncCounts(
           res.pending_external_count || 0,
           res.running_external_count || 0,
           res.pending_session_count || 0
         );
       } catch (err: any) {
-        if (!silent && mountedRef.current) {
+        if (!mountedRef.current) return;
+        if (silent) {
+          if (isTransientApprovalNetworkError(err)) {
+            setSyncWarning('状态同步连接短暂波动，后台仍在继续执行，正在自动重试同步...');
+          }
+        } else {
           onNotify(err?.message || '加载执行审批队列失败');
         }
       } finally {
+        pollInFlightRef.current = false;
         if (mountedRef.current) {
           setLoading(false);
           if (!silent) setRefreshing(false);
@@ -330,9 +353,10 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
     };
   }, [externalApprovals, sessionApprovals, pinnedPlanIds]);
 
-  // Fast 1.5s polling while any MCP plan is actively running; gentle 5s polling when idle; pause when tab is hidden
+  // Fast 1.5s polling while any MCP plan is actively running or recovering from a transient network timeout;
+  // gentle 5s polling when idle; pause when tab is hidden
   useEffect(() => {
-    const intervalMs = stats.runningExt > 0 ? 1500 : 5000;
+    const intervalMs = getApprovalPollIntervalMs(stats.runningExt, recoveryWatchIds.length);
     const timer = window.setInterval(() => {
       if (document.hidden) return;
       void loadApprovals(true);
@@ -348,7 +372,19 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [stats.runningExt, loadApprovals]);
+  }, [stats.runningExt, recoveryWatchIds.length, loadApprovals]);
+
+  // Live 1s elapsed timer only while at least one plan is actively running
+  useEffect(() => {
+    if (stats.runningExt <= 0) return;
+    setNowMs(Date.now());
+    const ticker = window.setInterval(() => {
+      if (!document.hidden) {
+        setNowMs(Date.now());
+      }
+    }, 1000);
+    return () => window.clearInterval(ticker);
+  }, [stats.runningExt]);
 
   const serverNameById = useMemo(() => {
     const m: Record<string, string> = {};
@@ -528,7 +564,10 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
     setResolvingId(ap.id);
     try {
       const res = await api.resolveExternalApproval(ap.id, approve, selectedStepIds);
+      pollSeqRef.current++;
       setExternalApprovals(res.approvals || []);
+      setSyncWarning('');
+      setNowMs(Date.now());
       syncCounts(res.pending_count || 0, res.running_count || 0, stats.pendingSess);
       if (approve) {
         setPinnedPlanIds((prev) => (prev.includes(ap.id) ? prev : [...prev, ap.id]));
@@ -539,7 +578,35 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
         onNotify(`已拒绝外部 AI (${ap.client_name}) 的变更计划`);
       }
     } catch (err: any) {
-      onNotify(err?.message || '处理外部 AI 变更计划失败');
+      if (approve && isTransientApprovalNetworkError(err)) {
+        // Request may have timed out at a reverse proxy after the backend already started execution;
+        // pin the plan and poll backend truth instead of reporting false interruption.
+        setPinnedPlanIds((prev) => (prev.includes(ap.id) ? prev : [...prev, ap.id]));
+        setRecoveryWatchIds((prev) => (prev.includes(ap.id) ? prev : [...prev, ap.id]));
+        setSyncWarning('批准请求响应超时或网络短暂波动，正在向后台确认审批单实时执行状态...');
+        onNotify('批准请求响应超时或网络波动，已自动持续轮询后台真实执行状态，请勿重复提交');
+        void api
+          .getExternalApproval(ap.id)
+          .then((single) => {
+            if (!mountedRef.current || !single?.approval) return;
+            pollSeqRef.current++;
+            setExternalApprovals((prev) =>
+              prev.map((item) => (item.id === single.approval.id ? single.approval : item))
+            );
+            setSyncWarning('');
+            setRecoveryWatchIds((prev) => prev.filter((id) => id !== ap.id));
+          })
+          .catch(() => {
+            // Keep fast polling via recoveryWatchIds
+          })
+          .finally(() => {
+            if (mountedRef.current) {
+              void loadApprovals(true);
+            }
+          });
+      } else {
+        onNotify(err?.message || '处理外部 AI 变更计划失败');
+      }
     } finally {
       setResolvingId('');
     }
@@ -549,11 +616,19 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
     setCancellingId(ap.id);
     try {
       const res = await api.cancelExternalApproval(ap.id);
+      pollSeqRef.current++;
       setExternalApprovals(res.approvals || []);
+      setSyncWarning('');
       syncCounts(res.pending_count || 0, res.running_count || 0, stats.pendingSess);
       onNotify(`已请求中止变更计划「${ap.title || '外部 AI 计划'}」的后续执行`);
     } catch (err: any) {
-      onNotify(err?.message || '中止变更计划失败');
+      if (isTransientApprovalNetworkError(err)) {
+        setRecoveryWatchIds((prev) => (prev.includes(ap.id) ? prev : [...prev, ap.id]));
+        onNotify('中止请求网络波动，正在自动同步后台真实状态...');
+        void loadApprovals(true);
+      } else {
+        onNotify(err?.message || '中止变更计划失败');
+      }
     } finally {
       setCancellingId('');
     }
@@ -589,6 +664,14 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
     ).length;
     const progressPct =
       totalSteps > 0 ? Math.min(100, Math.round((doneStepsCount / totalSteps) * 100)) : 0;
+    const planElapsedMs = computeElapsedMs(
+      ap.started_at,
+      ap.resolved_at,
+      ap.duration_ms,
+      nowMs,
+      isRunning
+    );
+    const planElapsedText = formatDurationMs(planElapsedMs, isRunning);
 
     return (
       <div
@@ -676,7 +759,11 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                       }`}
                 </span>
                 <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                  {ap.duration_ms ? `总耗时 ${ap.duration_ms}ms` : `${progressPct}%`}
+                  {isRunning
+                    ? `${planElapsedText ? `已运行 ${planElapsedText} · ` : ''}${doneStepsCount}/${totalSteps} 步 (${progressPct}%)`
+                    : planElapsedText
+                    ? `总耗时 ${planElapsedText}`
+                    : `${progressPct}%`}
                 </span>
               </div>
               <div className="mcp-plan-progress-track">
@@ -744,6 +831,15 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                 .filter(Boolean)
                 .join(' ');
 
+              const stepElapsedMs = computeElapsedMs(
+                st.started_at,
+                st.completed_at,
+                st.duration_ms,
+                nowMs,
+                st.status === 'running'
+              );
+              const stepElapsedText = formatDurationMs(stepElapsedMs, st.status === 'running');
+
               return (
                 <div key={st.id} className={stepCls} data-step-id={st.id} data-step-status={st.status}>
                   <div className="mcp-plan-step-head">
@@ -805,7 +901,17 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                         )}
                         {st.blocked && <Lock size={10} style={{ marginRight: 3 }} />}
                         {stepMeta.label}
-                        {st.duration_ms ? ` · ${st.duration_ms}ms` : ''}
+                        {st.status === 'running'
+                          ? stepElapsedText
+                            ? ` · ${stepElapsedText}${
+                                st.tool_name === 'exec_ssh_command' && st.timeout_sec
+                                  ? ` / ${st.timeout_sec}s`
+                                  : ''
+                              }`
+                            : ''
+                          : stepElapsedText
+                          ? ` · ${stepElapsedText}`
+                          : ''}
                       </span>
                     </div>
                   </div>
@@ -893,13 +999,18 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                 type="button"
                 className="btn btn-teal btn-sm"
                 disabled={
-                  resolvingId === ap.id || executableSteps.length === 0 || selectedCount === 0
+                  resolvingId === ap.id ||
+                  recoveryWatchIds.includes(ap.id) ||
+                  executableSteps.length === 0 ||
+                  selectedCount === 0
                 }
                 onClick={() => void handleResolveExternalApproval(ap, true)}
               >
                 <ShieldCheck size={13} />
                 {resolvingId === ap.id
                   ? '正在启动按序执行...'
+                  : recoveryWatchIds.includes(ap.id)
+                  ? '正在确认后台状态...'
                   : executableSteps.length === 0
                   ? '全部步骤已安全拦截，无法批准'
                   : selectedCount === executableSteps.length && blockedCount === 0
@@ -910,11 +1021,25 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                 type="button"
                 className="btn btn-sm"
                 style={{ color: 'var(--danger-text)' }}
-                disabled={resolvingId === ap.id}
+                disabled={resolvingId === ap.id || recoveryWatchIds.includes(ap.id)}
                 onClick={() => void handleResolveExternalApproval(ap, false)}
               >
                 <XCircle size={13} /> 拒绝整份计划
               </button>
+              {recoveryWatchIds.includes(ap.id) && (
+                <span
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--amber-text)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                  }}
+                >
+                  <Loader2 size={12} className="spin-icon" />
+                  网络响应超时，正在自动向后台核实审批单真实状态...
+                </span>
+              )}
               {blockedCount > 0 && executableSteps.length > 0 && (
                 <span style={{ fontSize: 12, color: 'var(--danger-text)' }}>
                   注：{blockedCount} 个红框锁定步骤将强制跳过，不会执行
@@ -926,14 +1051,15 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
               <span
                 style={{
                   fontSize: 12.5,
-                  color: 'var(--accent-teal)',
+                  color: syncWarning ? 'var(--amber-text)' : 'var(--accent-teal)',
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
                 }}
               >
                 <Loader2 size={13} className="spin-icon" />
-                后台按序执行中，页面每 1.5 秒自动同步各步状态与实时回显...
+                {syncWarning ||
+                  '后台按序执行中，页面每 1.5 秒自动同步各步状态与实时耗时（支持长耗时步骤，不随页面断连中断）...'}
               </span>
               <button
                 type="button"
@@ -950,9 +1076,9 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
             <div className="mcp-plan-terminal-footer">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <strong>{statusMeta.label}</strong>
-                {ap.duration_ms ? (
+                {planElapsedText ? (
                   <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                    总耗时 {ap.duration_ms}ms
+                    总耗时 {planElapsedText}
                   </span>
                 ) : null}
                 {ap.resolved_at && (

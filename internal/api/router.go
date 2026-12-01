@@ -146,15 +146,6 @@ func NewServer(cfg Config) *Server {
 }
 
 func (s *Server) Close() {
-	if s.cfg.Updater != nil {
-		s.cfg.Updater.Close()
-	}
-	if s.cfg.Vuln != nil {
-		s.cfg.Vuln.Close()
-	}
-	if s.cfg.QQBot != nil {
-		s.cfg.QQBot.Close()
-	}
 	if s.mcpLoopback != nil {
 		s.mcpLoopback.Close()
 	}
@@ -163,6 +154,15 @@ func (s *Server) Close() {
 	}
 	if s.cfg.Monitor != nil {
 		s.cfg.Monitor.Close()
+	}
+	if s.cfg.Updater != nil {
+		s.cfg.Updater.Close()
+	}
+	if s.cfg.Vuln != nil {
+		s.cfg.Vuln.Close()
+	}
+	if s.cfg.QQBot != nil {
+		s.cfg.QQBot.Close()
 	}
 	if s.cfg.SSH != nil {
 		s.cfg.SSH.CloseAllSessions()
@@ -362,6 +362,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/ai/mcp/tokens/{id}", s.requireAuth(s.handleDeleteMCPToken))
 	s.mux.HandleFunc("GET /api/ai/approvals", s.requireAuth(s.handleListUnifiedApprovals))
 	s.mux.HandleFunc("GET /api/ai/external-approvals", s.requireAuth(s.handleListExternalApprovals))
+	s.mux.HandleFunc("GET /api/ai/external-approvals/{id}", s.requireAuth(s.handleGetExternalApproval))
 	s.mux.HandleFunc("POST /api/ai/external-approvals/{id}/resolve", s.requireAuth(s.handleResolveExternalApproval))
 	s.mux.HandleFunc("POST /api/ai/external-approvals/{id}/cancel", s.requireAuth(s.handleCancelExternalApproval))
 

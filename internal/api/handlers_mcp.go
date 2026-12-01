@@ -248,6 +248,19 @@ func (s *Server) handleListExternalApprovals(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+func (s *Server) handleGetExternalApproval(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	ap, err := s.cfg.Store.GetExternalApproval(id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"approval": ap,
+	})
+}
+
 func (s *Server) handleResolveExternalApproval(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {

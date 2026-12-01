@@ -1243,6 +1243,12 @@ export const api = {
       `/api/ai/external-approvals?status=${encodeURIComponent(status)}&limit=${limit}`
     ),
 
+  getExternalApproval: (id: string) =>
+    requestJSON<{ ok: boolean; approval: ExternalApproval }>(
+      'GET',
+      `/api/ai/external-approvals/${encodeURIComponent(id)}`
+    ),
+
   resolveExternalApproval: (id: string, approve: boolean, selectedStepIds?: string[]) =>
     requestJSON<{
       ok: boolean;

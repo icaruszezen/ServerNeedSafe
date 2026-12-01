@@ -127,6 +127,12 @@ func NewStore(dataDirOrFile string) (*Store, error) {
 	}
 
 	go s.flushLoop()
+	s.rtMu.RLock()
+	needInitialFlush := s.dirtyAIOps || s.dirtyMonitor || s.dirtyAudit || s.dirtyVuln
+	s.rtMu.RUnlock()
+	if needInitialFlush {
+		s.triggerFlush()
+	}
 	return s, nil
 }
 
@@ -204,6 +210,9 @@ func (s *Store) loadRuntimeFilesBestEffort() {
 		var a AIOpsRuntimeState
 		if json.Unmarshal(raw, &a) == nil {
 			ensureAIOpsRuntimeDefaults(&a)
+			if recoverOrphanedExternalApprovals(&a, time.Now().UTC()) {
+				s.dirtyAIOps = true
+			}
 			s.aiopsRT = &a
 			s.aiopsFileSize = int64(len(raw))
 		} else {
@@ -1020,6 +1029,7 @@ func (s *Store) ApplySyncSnapshot(bundle *BackupBundle, includeRuntime bool, ini
 		}
 		if bundle.Runtime.ExternalApprovals != nil {
 			s.aiopsRT.ExternalApprovals = cloneExternalApprovals(bundle.Runtime.ExternalApprovals)
+			recoverOrphanedExternalApprovals(s.aiopsRT, time.Now().UTC())
 		}
 		if bundle.Runtime.AuditLogs != nil {
 			s.auditRT.AuditLogs = slices.Clone(bundle.Runtime.AuditLogs)
@@ -1251,6 +1261,9 @@ func ensureMonitorRuntimeDefaults(m *MonitorRuntimeState) {
 	}
 }
 
+// ensureAIOpsRuntimeDefaults performs pure, idempotent nil-slice/map initialization and legacy schema
+// normalization on AIOpsRuntimeState. It MUST NEVER mutate live in-flight ("running") external approval
+// plans because it may be invoked during live runtime operations.
 func ensureAIOpsRuntimeDefaults(a *AIOpsRuntimeState) {
 	if a == nil {
 		return
@@ -1276,40 +1289,58 @@ func ensureAIOpsRuntimeDefaults(a *AIOpsRuntimeState) {
 	if a.ExternalApprovals == nil {
 		a.ExternalApprovals = []ExternalApproval{}
 	} else {
-		now := time.Now().UTC()
 		for i := range a.ExternalApprovals {
-			ap := &a.ExternalApprovals[i]
-			NormalizeExternalApproval(ap)
-			// Recover any approval plan orphaned in "running" state across a daemon restart
-			if ap.Status == "running" {
-				for si := range ap.Steps {
-					st := &ap.Steps[si]
-					switch st.Status {
-					case "running":
-						st.Status = "failed"
-						st.ExecutionError = "服务重启导致步骤执行中断"
-						st.CompletedAt = &now
-					case "pending":
-						if st.Selected && !st.Blocked {
-							st.Status = "cancelled"
-							st.ExecutionError = "服务重启导致前序执行中断，剩余步骤未执行"
-						}
-					}
-				}
-				ap.RecalculateSummary()
-				if ap.CompletedSteps > 0 {
-					ap.Status = "partial_failed"
-				} else {
-					ap.Status = "failed"
-				}
-				ap.ExecutionError = "服务重启导致顺序执行中断"
-				ap.ResolvedAt = &now
-			}
+			NormalizeExternalApproval(&a.ExternalApprovals[i])
 		}
 	}
 	if a.MCPTokenUsage == nil {
 		a.MCPTokenUsage = make(map[string]MCPTokenRuntimeUsage)
 	}
+}
+
+// recoverOrphanedExternalApprovals transitions any external change plan left in "running" state
+// across a real daemon restart or imported runtime snapshot into a terminal interrupted state.
+// It MUST ONLY be called on cold startup disk load or full-runtime snapshot import — NEVER on live state.
+func recoverOrphanedExternalApprovals(a *AIOpsRuntimeState, now time.Time) bool {
+	if a == nil || len(a.ExternalApprovals) == 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	recovered := false
+	for i := range a.ExternalApprovals {
+		ap := &a.ExternalApprovals[i]
+		NormalizeExternalApproval(ap)
+		if ap.Status != "running" {
+			continue
+		}
+		recovered = true
+		for si := range ap.Steps {
+			st := &ap.Steps[si]
+			switch st.Status {
+			case "running":
+				st.Status = "failed"
+				st.ExecutionError = "服务重启导致步骤执行中断"
+				st.CompletedAt = &now
+			case "pending":
+				if st.Selected && !st.Blocked {
+					st.Status = "cancelled"
+					st.ExecutionError = "服务重启导致前序执行中断，剩余步骤未执行"
+					st.CompletedAt = &now
+				}
+			}
+		}
+		ap.RecalculateSummary()
+		if ap.CompletedSteps > 0 {
+			ap.Status = "partial_failed"
+		} else {
+			ap.Status = "failed"
+		}
+		ap.ExecutionError = "服务重启导致顺序执行中断"
+		ap.ResolvedAt = &now
+	}
+	return recovered
 }
 
 func cloneServersWithoutRuntime(servers []ServerConfig) []ServerConfig {
