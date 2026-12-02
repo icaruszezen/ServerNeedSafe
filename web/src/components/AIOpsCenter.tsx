@@ -151,15 +151,37 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   const [sessionMode, setSessionMode] = useState<AIExecutionMode>('standard');
   const [promptInput, setPromptInput] = useState(initialDraft?.prompt || '');
   const [streaming, setStreaming] = useState(false);
+  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
+  const [streamError, setStreamError] = useState('');
   const [pendingUserMessage, setPendingUserMessage] = useState('');
   const [streamDelta, setStreamDelta] = useState('');
   const [streamReasoning, setStreamReasoning] = useState('');
   const [streamTools, setStreamTools] = useState<AIToolCallRecord[]>([]);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const syncedErrorInTurnRef = useRef<boolean>(false);
   const preferBlankDraftRef = useRef<boolean>(Boolean(initialDraft));
   const consumedDraftNonceRef = useRef<number>(0);
   const pendingInitialSessionIdRef = useRef<string>(initialSessionId || '');
+
+  useEffect(() => {
+    if (!streaming) {
+      setStreamElapsedSec(0);
+      return;
+    }
+    setStreamElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setStreamElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
+
+  const formatStreamElapsed = (sec: number) => {
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
+  };
 
   useEffect(() => {
     if (initialTab) {
@@ -485,6 +507,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     if (streaming) {
       streamAbortRef.current?.abort();
     }
+    setStreamError('');
     setMobileSessionsOpen(false);
     setActiveSessionId(summary.id);
     try {
@@ -504,6 +527,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     if (streaming) {
       streamAbortRef.current?.abort();
     }
+    setStreamError('');
     setMobileSessionsOpen(false);
     try {
       const sids =
@@ -615,9 +639,15 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
           break;
         case 'tool_result':
           if (ev.tool) {
-            setStreamTools((prev) =>
-              prev.map((t) => (t.id === ev.tool.id ? ev.tool : t))
-            );
+            setStreamTools((prev) => {
+              const idx = prev.findIndex((t) => t.id === ev.tool.id);
+              if (idx >= 0) {
+                const cp = [...prev];
+                cp[idx] = ev.tool;
+                return cp;
+              }
+              return [...prev, ev.tool];
+            });
           }
           break;
         case 'memory_updated':
@@ -649,6 +679,12 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
           break;
         case 'session_sync':
           if (ev.session) {
+            const msgs = ev.session.messages || [];
+            const lastMsg = msgs[msgs.length - 1];
+            if (lastMsg?.role === 'assistant' && lastMsg?.is_error) {
+              syncedErrorInTurnRef.current = true;
+              setStreamError('');
+            }
             setActiveSession(ev.session);
             setPendingUserMessage('');
             setStreamDelta('');
@@ -659,6 +695,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
         case 'error':
           if (ev.error) {
             onNotify(ev.error);
+            if (!syncedErrorInTurnRef.current) {
+              setStreamError(ev.error);
+            }
           }
           break;
       }
@@ -684,6 +723,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     }
 
     if (!overridePrompt) setPromptInput('');
+    syncedErrorInTurnRef.current = false;
+    setStreamError('');
     setPendingUserMessage(text);
     setStreaming(true);
     setStreamDelta('');
@@ -710,7 +751,11 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
       if (err?.name === 'AbortError') {
         onNotify('已停止本次 AI 生成');
       } else {
-        onNotify(err?.message || 'AI 诊断对话中断');
+        const msg = err?.message || 'AI 诊断对话中断';
+        onNotify(msg);
+        if (!syncedErrorInTurnRef.current) {
+          setStreamError(msg);
+        }
       }
       await loadOverview(sess.id);
       onApprovalsMutated?.();
@@ -729,6 +774,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   const handleResolveApproval = async (approvalId: string, approve: boolean) => {
     if (!activeSession || streaming) return;
     const sessId = activeSession.id;
+    syncedErrorInTurnRef.current = false;
+    setStreamError('');
     setStreaming(true);
     setStreamDelta('');
     setStreamReasoning('');
@@ -749,7 +796,11 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
       if (err?.name === 'AbortError') {
         onNotify('已停止本次 AI 生成');
       } else {
-        onNotify(err?.message || '处理变更审批失败');
+        const msg = err?.message || '处理变更审批失败';
+        onNotify(msg);
+        if (!syncedErrorInTurnRef.current) {
+          setStreamError(msg);
+        }
       }
       await loadOverview(sessId);
       onApprovalsMutated?.();
@@ -1314,7 +1365,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                 <div className="empty-state">正在读取加密会话与排障上下文...</div>
               ) : (!activeSession || activeSession.messages.length === 0) &&
                 !streaming &&
-                !pendingUserMessage ? (
+                !pendingUserMessage &&
+                !streamError ? (
                 <div className="empty-state" style={{ margin: 'auto' }}>
                   <div className="empty-state-icon">
                     <Bot size={22} style={{ color: 'var(--accent-teal)' }} />
@@ -1400,7 +1452,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                             )}
 
                             {msg.content && (
-                              <div className="ai-msg-bubble">
+                              <div className={`ai-msg-bubble${msg.is_error ? ' is-error' : ''}`}>
                                 <FormattedMarkdownText text={msg.content} />
                               </div>
                             )}
@@ -1496,13 +1548,39 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           <FormattedMarkdownText text={streamDelta} />
                         ) : streamReasoning ? (
                           <span style={{ color: 'var(--text-muted)' }}>
-                            深度思考进行中，即将输出诊断结果...
+                            深度思考进行中，即将输出诊断结果（已耗时 {formatStreamElapsed(streamElapsedSec)}）...
+                          </span>
+                        ) : streamTools.length > 0 ? (
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            正在深度推理与取证中（已执行 {streamTools.length} 步工具 · 已耗时{' '}
+                            {formatStreamElapsed(streamElapsedSec)}）...
                           </span>
                         ) : (
                           <span style={{ color: 'var(--text-muted)' }}>
-                            正在连接远程探针并推理诊断方案...
+                            正在连接远程探针并推理诊断方案
+                            {streamElapsedSec > 0 ? `（已耗时 ${formatStreamElapsed(streamElapsedSec)}）` : ''}
+                            ...
                           </span>
                         )}
+                      </div>
+                    </div>
+                  )}
+                  {!streaming && streamError && (
+                    <div className="ai-msg-row assistant">
+                      <div className="ai-stream-error-banner" role="alert">
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minWidth: 0 }}>
+                          <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                          <span>{streamError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
+                          onClick={() => setStreamError('')}
+                          aria-label="关闭错误提示"
+                        >
+                          <X size={13} />
+                        </button>
                       </div>
                     </div>
                   )}

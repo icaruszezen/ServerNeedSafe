@@ -355,6 +355,52 @@ func isSegmentReadOnly(seg string) (bool, string) {
 			return true, ""
 		}
 		return false, "iptables 防火墙规则修改需人工审批"
+	case "nft":
+		if len(args) > 0 && args[0] == "list" {
+			for _, a := range args[1:] {
+				switch a {
+				case "add", "delete", "flush", "replace", "insert", "create", "destroy", "-f", "--file":
+					return false, "nft 防火墙规则修改需人工审批"
+				}
+			}
+			return true, ""
+		}
+		return false, "nft 防火墙规则修改需人工审批"
+	case "ipset":
+		if len(args) > 0 && args[0] == "list" {
+			for _, a := range args[1:] {
+				switch a {
+				case "add", "del", "destroy", "flush", "create", "restore", "swap", "rename":
+					return false, "ipset 集合修改操作需人工审批"
+				}
+			}
+			return true, ""
+		}
+		return false, "ipset 集合修改操作需人工审批"
+	case "fail2ban-client":
+		if len(args) > 0 {
+			sub := ""
+			for _, a := range args {
+				if !strings.HasPrefix(a, "-") {
+					sub = a
+					break
+				}
+			}
+			switch sub {
+			case "status", "banned", "ping", "version", "get":
+				for _, a := range args {
+					switch a {
+					case "set", "banip", "unbanip", "unban", "reload", "restart", "start", "stop", "add", "del", "delete", "flushlogs":
+						return false, "fail2ban-client 状态变更或封禁修改操作需人工审批"
+					}
+				}
+				return true, ""
+			}
+			if sub == "" && (slices.Contains(args, "--version") || slices.Contains(args, "-V")) {
+				return true, ""
+			}
+		}
+		return false, "fail2ban-client 状态变更或封禁修改操作需人工审批"
 	case "nginx":
 		if len(args) == 1 && (args[0] == "-t" || args[0] == "-T" || args[0] == "-v" || args[0] == "-V") {
 			return true, ""

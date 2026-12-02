@@ -3,6 +3,7 @@ package aiops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -250,16 +251,76 @@ func (s *Service) runAntigravityChatTurn(
 	}
 
 	if runErr != nil {
-		// Persist any captured conversation_id / pending approvals before surfacing error.
-		if len(newApprovals) > 0 || (res != nil && res.ConversationID != "") {
+		// Preserve any completed/in-flight tool traces, partial response, and a durable error notice
+		// in the conversation timeline so a timeout or CLI failure never leaves the chat blank.
+		var toolCalls []vault.AIToolCallRecord
+		var partialResp string
+		var partialReason string
+		var usage *vault.AITokenUsage
+		if res != nil {
+			toolCalls = slices.Clone(res.ToolCalls)
+			for i := range toolCalls {
+				if toolCalls[i].Status == "running" {
+					toolCalls[i].Status = "interrupted"
+					if strings.TrimSpace(toolCalls[i].Output) == "" {
+						toolCalls[i].Output = "本轮无头执行因超时或中断而中止，未收到该步完整返回"
+					}
+				}
+			}
+			partialResp = strings.TrimSpace(res.Response)
+			partialReason = strings.TrimSpace(res.ReasoningContent)
+			usage = res.Usage
+		}
+
+		isUserCancel := errors.Is(runErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		hasPartialProgress := partialResp != "" || partialReason != "" || len(toolCalls) > 0 || len(newApprovals) > 0
+
+		if !isUserCancel || hasPartialProgress {
+			var content strings.Builder
+			if partialResp != "" {
+				content.WriteString(partialResp)
+				content.WriteString("\n\n---\n\n")
+			}
+			if isUserCancel {
+				content.WriteString("⚠️ **本次无头生成已中止**：已保留上方已完成的取证轨迹。")
+			} else {
+				content.WriteString("⚠️ **Antigravity CLI 无头执行中断**\n\n")
+				content.WriteString(runErr.Error())
+				var hlErr *AntigravityHeadlessError
+				if errors.As(runErr, &hlErr) && hlErr.TimedOut && sess.AntigravityConversationID != "" {
+					content.WriteString("\n\n> 提示：已保留本轮会话上下文与上述已执行工具轨迹，您可以直接回复「继续」让其基于已有取证继续输出最终结论。")
+				}
+			}
+
+			sess.Messages = append(sess.Messages, vault.AIChatMessage{
+				ID:               uuid.NewString(),
+				Role:             "assistant",
+				Content:          content.String(),
+				ReasoningContent: partialReason,
+				Usage:            usage,
+				ToolCalls:        toolCalls,
+				IsError:          true,
+				Timestamp:        time.Now().UTC(),
+			})
+			if err := s.store.SaveAISession(*sess); err == nil {
+				emit(StreamEvent{Type: "session_sync", Session: sess, Usage: usage})
+			}
+		} else if len(newApprovals) > 0 || (res != nil && res.ConversationID != "") {
 			_ = s.store.SaveAISession(*sess)
 		}
 		return runErr
 	}
 
 	assistantText := strings.TrimSpace(res.Response)
-	if assistantText == "" && len(newApprovals) > 0 {
-		assistantText = "已生成待审批变更卡片，请确认后点击「批准执行」或「拒绝」。"
+	if assistantText == "" {
+		switch {
+		case len(newApprovals) > 0:
+			assistantText = "已生成待审批变更卡片，请确认后点击「批准执行」或「拒绝」。"
+		case len(res.ToolCalls) > 0:
+			assistantText = "已完成上述工具取证操作，但 Antigravity CLI 未返回最终文本总结；您可以直接回复「请汇总上述排查结论」继续。"
+		default:
+			assistantText = "Antigravity CLI 已完成运行但未返回文本内容，请检查模型配置或重试。"
+		}
 	}
 
 	assistantMsg := vault.AIChatMessage{
@@ -398,7 +459,7 @@ func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault
 
 	patrolTimeout := time.Duration(cfg.PatrolTimeoutSec) * time.Second
 	if patrolTimeout < 60*time.Second {
-		patrolTimeout = 300 * time.Second
+		patrolTimeout = 480 * time.Second
 	}
 
 	res, runErr := s.agy.RunHeadless(ctx, cfg, AntigravityRunRequest{

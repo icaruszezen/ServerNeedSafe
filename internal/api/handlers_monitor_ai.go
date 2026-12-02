@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -702,10 +703,12 @@ func (s *Server) handleDeleteAISession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func prepareSSEWriter(w http.ResponseWriter) (func(aiops.StreamEvent), bool) {
+var sseHeartbeatInterval = 15 * time.Second
+
+func prepareSSEWriter(ctx context.Context, w http.ResponseWriter) (func(aiops.StreamEvent), func(), bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -715,17 +718,54 @@ func prepareSSEWriter(w http.ResponseWriter) (func(aiops.StreamEvent), bool) {
 	flusher.Flush()
 
 	var mu sync.Mutex
+	closed := false
 	emit := func(ev aiops.StreamEvent) {
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			return
 		}
 		mu.Lock()
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
-		flusher.Flush()
+		if !closed {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
+			flusher.Flush()
+		}
 		mu.Unlock()
 	}
-	return emit, true
+
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(sseHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				mu.Lock()
+				if !closed {
+					_, _ = io.WriteString(w, ": keepalive\n\n")
+					flusher.Flush()
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			mu.Lock()
+			closed = true
+			mu.Unlock()
+			close(stopCh)
+			<-doneCh
+		})
+	}
+	return emit, stop, true
 }
 
 func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
@@ -741,11 +781,12 @@ func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	emit, ok := prepareSSEWriter(w)
+	emit, stopSSE, ok := prepareSSEWriter(r.Context(), w)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
 		return
 	}
+	defer stopSSE()
 
 	if err := s.cfg.AI.RunChatStream(r.Context(), aiops.ChatRequest{
 		SessionID:       req.SessionID,
@@ -770,11 +811,12 @@ func (s *Server) handleStreamAIApproval(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	emit, ok := prepareSSEWriter(w)
+	emit, stopSSE, ok := prepareSSEWriter(r.Context(), w)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
 		return
 	}
+	defer stopSSE()
 
 	if err := s.cfg.AI.ResolveApprovalStream(r.Context(), req.SessionID, req.ApprovalID, req.Approve, extractClientIP(r), emit); err != nil {
 		emit(aiops.StreamEvent{Type: "error", Error: err.Error()})
