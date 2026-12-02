@@ -20,6 +20,7 @@ type ExternalPatrolReportInput struct {
 	RootCause       string
 	Recommendations []string
 	DeepEvidence    []string
+	AISource        string // optional override (defaults to "external_mcp")
 	ExternalClient  string
 	AIModel         string
 	DispatchWebhook *bool
@@ -90,10 +91,14 @@ func (s *Service) SubmitExternalPatrolReport(ctx context.Context, in ExternalPat
 		modelName = clientName
 	}
 
+	aiSource := strings.TrimSpace(in.AISource)
+	if aiSource == "" {
+		aiSource = "external_mcp"
+	}
 	markUnread := existing.Status != "healthy"
 	updated, err := s.store.UpdatePatrolRecordAnalysis(recID, vault.PatrolAnalysisUpdate{
 		AnalysisState:     "completed",
-		AISource:          "external_mcp",
+		AISource:          aiSource,
 		ExternalClient:    clientName,
 		AIModel:           modelName,
 		AISummary:         in.Summary,

@@ -455,11 +455,17 @@ func (s *Server) handleGetAIOverview(w http.ResponseWriter, r *http.Request) {
 	mcpCfg, _ := s.cfg.Store.GetMCPConfigView()
 	mcpRuntime := s.buildMCPRuntimeStatus(r, mcpCfg)
 	extApprovals, pendingExtAp, _ := s.cfg.Store.ListExternalApprovals("all", 60)
+	agyCfg, _ := s.cfg.Store.GetAntigravityCLIConfig()
+	agyCtx, agyCancel := context.WithTimeout(r.Context(), 5*time.Second)
+	agyStatus := s.cfg.AI.GetAntigravityCLIStatus(agyCtx, false)
+	agyCancel()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"active_provider_id":         activeID,
 		"default_mode":               defaultMode,
 		"providers":                  providers,
+		"antigravity_cli":            agyCfg,
+		"antigravity_cli_status":     agyStatus,
 		"presets":                    aiops.BuiltinProviderPresets(),
 		"model_catalog":              s.cfg.AI.GetModelCatalogOverview(),
 		"agents_md":                  agentsMD,
@@ -689,6 +695,9 @@ func (s *Server) handleDeleteAISession(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.DeleteAISession(id, extractClientIP(r)); err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	if s.cfg.AI != nil {
+		s.cfg.AI.CleanupAntigravitySession(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

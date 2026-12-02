@@ -942,8 +942,66 @@ export interface WebhookChannelView {
   enabled: boolean;
 }
 
-export type PatrolAnalysisMode = 'builtin' | 'external' | 'external_with_fallback';
+export type PatrolAnalysisMode =
+  | 'builtin'
+  | 'external'
+  | 'external_with_fallback'
+  | 'antigravity_cli'
+  | 'antigravity_cli_with_fallback';
 export type MCPTokenScope = 'patrol_readonly' | 'ops_propose';
+
+export const ACTIVE_PROVIDER_ANTIGRAVITY_CLI = 'antigravity_cli';
+
+export interface AntigravityCLIConfig {
+  enabled: boolean;
+  binary_path?: string;
+  model?: string;
+  effort?: AIReasoningEffort;
+  timeout_sec: number;
+  patrol_timeout_sec: number;
+  max_concurrent_runs: number;
+  disable_slash_commands: boolean;
+  dangerously_skip_permissions?: boolean;
+  updated_at?: string;
+}
+
+export interface AntigravityModelOption {
+  id: string;
+  name: string;
+}
+
+export interface AntigravityCLIStatus {
+  installed: boolean;
+  binary_path?: string;
+  version?: string;
+  in_docker: boolean;
+  workspace_root: string;
+  settings_path: string;
+  settings_exists: boolean;
+  mcp_permission_allowed: boolean;
+  workspace_trusted: boolean;
+  auth_mode_hint: 'native_account' | 'gemini_api_key' | 'gcp_adc' | 'api_key_missing' | string;
+  auth_summary: string;
+  required_permission_rule: string;
+  active_runs: number;
+  max_concurrent_runs: number;
+  last_circuit_break_at?: string;
+  last_circuit_break_reason?: string;
+  issues?: string[];
+  ready: boolean;
+  models?: AntigravityModelOption[];
+}
+
+export interface AntigravityCLITestResult {
+  ok: boolean;
+  latency_ms: number;
+  reply: string;
+  model?: string;
+  version?: string;
+  binary_path?: string;
+  conversation_id?: string;
+  usage?: AITokenUsage;
+}
 
 export interface PatrolConfigView {
   enabled: boolean;
@@ -1303,6 +1361,7 @@ export interface AIChatSessionSummary {
   id: string;
   title: string;
   scope: 'center' | 'terminal';
+  engine?: string;
   server_ids: string[];
   mode: AIExecutionMode;
   message_count: number;
@@ -1316,6 +1375,8 @@ export interface AIChatSession {
   id: string;
   title: string;
   scope: 'center' | 'terminal';
+  engine?: string;
+  antigravity_conversation_id?: string;
   server_ids: string[];
   mode: AIExecutionMode;
   messages: AIChatMessage[];
@@ -1421,6 +1482,8 @@ export interface AIOverviewResponse {
   active_provider_id: string;
   default_mode: AIExecutionMode;
   providers: AIProviderView[];
+  antigravity_cli?: AntigravityCLIConfig;
+  antigravity_cli_status?: AntigravityCLIStatus;
   presets: ProviderPreset[];
   model_catalog?: AIModelCatalogOverview;
   agents_md: AgentsMDConfig;
