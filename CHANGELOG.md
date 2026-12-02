@@ -3,6 +3,44 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.11.1 (2026-12-02)
+
+## 中文更新说明
+
+> 提升 Antigravity CLI 多主机排查的可靠性与可续聊体验，改进 MCP 工具识别、SSE 保活和流式步骤展示。
+
+### 🐛 问题修复与稳定性提升
+- 超时或异常中断时，保存已完成的工具轨迹、部分输出、用量和错误提示，并提供可续聊的会话记录；同时延长进程退出宽限时间，改善长时间排查的可靠性。(#41)
+- SSE 流新增定期心跳，减少长时间静默期间连接中断；前端对快速完成的工具步骤进行更新或补录，避免步骤未显示。(#41)
+- 修复 Antigravity CLI 模型选择与 `--effort` 参数组合导致执行立即失败的问题。(#41)
+
+### ✨ AI Ops 体验改进
+- 识别并解包 Antigravity CLI 通过 `call_mcp_tool` 封装的 MCP 调用，使工具名称、参数和执行轨迹更易读，也有助于审批关联。(#41)
+- 在 AI Ops 和终端 Copilot 中保留中断错误提示，并展示流式执行耗时与工具步骤进度；错误消息采用更醒目的呈现方式。(#41)
+
+---
+
+## English Release Notes
+
+> Makes Antigravity CLI multi-host investigations more reliable and resumable, with clearer MCP tool tracking, SSE keepalives, and streaming progress.
+
+### 🐛 Bug Fixes & Reliability
+- Preserve completed tool traces, partial output, usage, and clear error details when a run times out or is interrupted, leaving a resumable session record. The longer process shutdown grace period also improves reliability during extended investigations. (#41)
+- Add periodic SSE keepalives to reduce disconnects during quiet periods, and upsert quickly completed tool steps so they are not lost from the UI. (#41)
+- Fix Antigravity CLI runs that failed immediately when model selection was combined with the `--effort` option. (#41)
+
+### ✨ AI Ops Experience
+- Unwrap MCP calls nested inside Antigravity CLI's `call_mcp_tool` wrapper, making tool names, arguments, and execution traces clearer and helping associate calls with approvals. (#41)
+- Keep interruption errors visible in AI Ops and Terminal Copilot, show elapsed time and tool-step progress while streaming, and make error messages more prominent. (#41)
+
+---
+
+### Included Changes / 包含的变更
+
+- #41 fix(aiops): preserve Antigravity CLI headless timeout progress, unwrap MCP tools, and harden SSE streaming (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.11.0...v2.11.1
+
 ## v2.11.0 (2026-12-02)
 
 ## 中文更新说明
