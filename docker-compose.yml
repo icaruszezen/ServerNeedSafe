@@ -4,6 +4,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      # 可选：构建时预装官方 Antigravity CLI (`agy`) 以启用无头 AI 运维
+      # args:
+      #   INSTALL_AGY: "1"
     container_name: serverneedsafe
     restart: unless-stopped
     ports:
@@ -17,6 +20,14 @@ services:
       # 未设置时首次启动会在 /data/master.key (0600) 自动生成随机 256-bit 主密钥。
       # 建议仅在内网受控主机或启用了 HTTPS/防火墙的安全宿主机上部署。
       # - SNS_MASTER_KEY=${SNS_MASTER_KEY}
+      #
+      # 可选：Antigravity CLI 无头模式容器内官方合规认证方式（任选其一，严禁提取或跨用户共享 OAuth 凭据）：
+      # 方式 A (推荐个人/企业账号)：挂载下方 /home/sns/.gemini 卷后执行 `docker exec -it serverneedsafe agy` 完成官方远程 OAuth 登录
+      # 方式 B (Google Cloud ADC)：挂载 ADC JSON 并取消以下注释
+      # - AGY_ADC_AUTH=true
+      # - GOOGLE_APPLICATION_CREDENTIALS=/home/sns/.config/gcloud/application_default_credentials.json
+      # 方式 C (Gemini API Key)：在 /home/sns/.gemini/antigravity-cli/settings.json 设置 {"modelProvider":"gemini"} 并注入
+      # - GEMINI_API_KEY=${GEMINI_API_KEY}
     volumes:
       # 持久化分层存储目录：
       # - secrets.enc / master.key : XChaCha20-Poly1305 加密凭据与配置（仅配置变更时写入）
@@ -24,5 +35,8 @@ services:
       # - aiops_runtime.json       : AI 会话记录、主机记忆、Runbook 与巡检历史
       # - audit_logs.json          : 操作审计日志
       - ./data:/data
+      # 可选：持久化官方 Antigravity CLI 登录配置与二进制目录（配合 `agy` 无头模式使用）
+      # - ./agy-home/.gemini:/home/sns/.gemini
+      # - ./agy-home/.local/bin:/home/sns/.local/bin
     security_opt:
       - no-new-privileges:true

@@ -399,15 +399,20 @@ func (w WebhookChannel) ToView() WebhookChannelView {
 type PatrolAnalysisMode string
 
 const (
-	PatrolAnalysisBuiltin              PatrolAnalysisMode = "builtin"                // Default: built-in HTTP LLM provider
-	PatrolAnalysisExternal             PatrolAnalysisMode = "external"               // External MCP AI takeover only (zero built-in API cost)
-	PatrolAnalysisExternalWithFallback PatrolAnalysisMode = "external_with_fallback" // External MCP AI first; fallback to built-in LLM on timeout
+	PatrolAnalysisBuiltin                     PatrolAnalysisMode = "builtin"                      // Default: built-in HTTP LLM provider
+	PatrolAnalysisExternal                    PatrolAnalysisMode = "external"                     // External MCP AI takeover only (zero built-in API cost)
+	PatrolAnalysisExternalWithFallback        PatrolAnalysisMode = "external_with_fallback"       // External MCP AI first; fallback to built-in LLM on timeout
+	PatrolAnalysisAntigravityCLI              PatrolAnalysisMode = "antigravity_cli"              // Official Antigravity CLI (`agy`) headless agent via internal loopback MCP
+	PatrolAnalysisAntigravityCLIWithFallback  PatrolAnalysisMode = "antigravity_cli_with_fallback" // Official `agy` headless agent first; fallback to built-in HTTP LLM on error/quota
 )
 
 // NormalizePatrolAnalysisMode validates and normalizes a PatrolAnalysisMode value.
 func NormalizePatrolAnalysisMode(m PatrolAnalysisMode) PatrolAnalysisMode {
 	switch m {
-	case PatrolAnalysisExternal, PatrolAnalysisExternalWithFallback:
+	case PatrolAnalysisExternal,
+		PatrolAnalysisExternalWithFallback,
+		PatrolAnalysisAntigravityCLI,
+		PatrolAnalysisAntigravityCLIWithFallback:
 		return m
 	default:
 		return PatrolAnalysisBuiltin
@@ -831,16 +836,85 @@ type AIMemoryConfig struct {
 	Initialized               bool    `json:"initialized,omitempty"`
 }
 
+const (
+	// ActiveProviderAntigravityCLI is the sentinel ActiveProviderID selecting the official Antigravity CLI headless runtime.
+	ActiveProviderAntigravityCLI = "antigravity_cli"
+	// AntigravityHeadlessMCPServerName is the dedicated MCP server key written to the isolated agy headless workspace.
+	AntigravityHeadlessMCPServerName = "serverneedsafe_headless"
+)
+
+// AntigravityCLIConfig stores non-credential execution settings for running the official unmodified
+// Antigravity CLI (`agy`) in headless mode. ServerNeedSafe NEVER reads, stores, or proxies Google OAuth tokens.
+type AntigravityCLIConfig struct {
+	Enabled                    bool              `json:"enabled"`
+	BinaryPath                 string            `json:"binary_path,omitempty"`                  // Optional custom binary path; empty auto-discovers official `agy`
+	Model                      string            `json:"model,omitempty"`                        // Optional model slug from `agy models`; empty follows CLI default
+	Effort                     AIReasoningEffort `json:"effort,omitempty"`                       // "", "low", "medium", "high", "max" (mapped to xhigh/max)
+	TimeoutSec                 int               `json:"timeout_sec,omitempty"`                  // Per-turn chat timeout in seconds (30..900, default 180)
+	PatrolTimeoutSec           int               `json:"patrol_timeout_sec,omitempty"`           // Patrol run timeout in seconds (60..1200, default 300)
+	MaxConcurrentRuns          int               `json:"max_concurrent_runs,omitempty"`          // Anti-abuse concurrency limit (1..2, default 1)
+	DisableSlashCommands       bool              `json:"disable_slash_commands"`                 // Default true: prevents prompts starting with `/` from invoking CLI slash commands
+	DangerouslySkipPermissions bool              `json:"dangerously_skip_permissions,omitempty"` // Default false; explicit advanced opt-in only
+	Initialized                bool              `json:"initialized,omitempty"`
+	UpdatedAt                  time.Time         `json:"updated_at,omitempty"`
+}
+
+// DefaultAntigravityCLIConfig returns compliant, rate-limited, least-privilege defaults for `agy` headless mode.
+func DefaultAntigravityCLIConfig() AntigravityCLIConfig {
+	return AntigravityCLIConfig{
+		Enabled:                    false,
+		BinaryPath:                 "",
+		Model:                      "",
+		Effort:                     AIReasoningDefault,
+		TimeoutSec:                 180,
+		PatrolTimeoutSec:           300,
+		MaxConcurrentRuns:          1,
+		DisableSlashCommands:       true,
+		DangerouslySkipPermissions: false,
+		Initialized:                true,
+	}
+}
+
+// SanitizeAntigravityCLIConfig clamps numeric limits and normalizes string fields into safe operational bounds.
+func SanitizeAntigravityCLIConfig(in AntigravityCLIConfig) AntigravityCLIConfig {
+	def := DefaultAntigravityCLIConfig()
+	out := in
+	out.BinaryPath = strings.TrimSpace(out.BinaryPath)
+	out.Model = strings.TrimSpace(out.Model)
+	out.Effort = NormalizeAIReasoningEffort(out.Effort)
+	if out.Effort == AIReasoningOff {
+		out.Effort = AIReasoningDefault
+	}
+	if out.TimeoutSec < 30 || out.TimeoutSec > 900 {
+		out.TimeoutSec = def.TimeoutSec
+	}
+	if out.PatrolTimeoutSec < 60 || out.PatrolTimeoutSec > 1200 {
+		out.PatrolTimeoutSec = def.PatrolTimeoutSec
+	}
+	if out.MaxConcurrentRuns < 1 {
+		out.MaxConcurrentRuns = def.MaxConcurrentRuns
+	} else if out.MaxConcurrentRuns > 2 {
+		out.MaxConcurrentRuns = 2
+	}
+	if !out.Initialized && out.TimeoutSec == def.TimeoutSec && !out.Enabled && out.BinaryPath == "" && out.Model == "" {
+		out.DisableSlashCommands = true
+	}
+	out.Initialized = true
+	return out
+}
+
 // AISettings holds global single-active LLM selection, providers, default HITL mode, patrol rules,
-// MCP external AI gateway configuration, global AGENTS.md charter, and memory/context budget preferences.
+// MCP external AI gateway configuration, Antigravity CLI headless runtime config, global AGENTS.md charter,
+// and memory/context budget preferences.
 type AISettings struct {
-	ActiveProviderID string             `json:"active_provider_id"`
-	DefaultMode      AIExecutionMode    `json:"default_mode"`
-	Providers        []AIProviderConfig `json:"providers"`
-	Patrol           PatrolConfig       `json:"patrol"`
-	MCP              MCPConfig          `json:"mcp"`
-	AgentsMD         AgentsMDConfig     `json:"agents_md"`
-	MemoryConfig     AIMemoryConfig     `json:"memory_config"`
+	ActiveProviderID string               `json:"active_provider_id"`
+	DefaultMode      AIExecutionMode      `json:"default_mode"`
+	Providers        []AIProviderConfig   `json:"providers"`
+	AntigravityCLI   AntigravityCLIConfig `json:"antigravity_cli"`
+	Patrol           PatrolConfig         `json:"patrol"`
+	MCP              MCPConfig            `json:"mcp"`
+	AgentsMD         AgentsMDConfig       `json:"agents_md"`
+	MemoryConfig     AIMemoryConfig       `json:"memory_config"`
 }
 
 // HostMemory stores objective server environment facts automatically learned by AI or synced from
@@ -985,21 +1059,23 @@ type AIChatMessage struct {
 
 // AIChatSession stores an encrypted AI Ops troubleshooting or Terminal Copilot conversation.
 type AIChatSession struct {
-	ID                  string               `json:"id"`
-	Title               string               `json:"title"`
-	Scope               string               `json:"scope"` // "center" or "terminal"
-	ServerIDs           []string             `json:"server_ids"`
-	Mode                AIExecutionMode      `json:"mode"`
-	Messages            []AIChatMessage      `json:"messages"`
-	PendingApprovals    []AIPendingApproval  `json:"pending_approvals"`
-	RunbookProposals    []AIRunbookProposal  `json:"runbook_proposals"`
-	AgentsMDProposals   []AIAgentsMDProposal `json:"agents_md_proposals"`
-	CompactedSummary    string               `json:"compacted_summary,omitempty"`
-	CompactedUntilCount int                  `json:"compacted_until_count,omitempty"`
-	CompactedAt         *time.Time           `json:"compacted_at,omitempty"`
-	CompactionCount     int                  `json:"compaction_count,omitempty"`
-	CreatedAt           time.Time            `json:"created_at"`
-	UpdatedAt           time.Time            `json:"updated_at"`
+	ID                        string               `json:"id"`
+	Title                     string               `json:"title"`
+	Scope                     string               `json:"scope"` // "center" or "terminal"
+	Engine                    string               `json:"engine,omitempty"` // "" / "http" or "antigravity_cli"
+	AntigravityConversationID string               `json:"antigravity_conversation_id,omitempty"`
+	ServerIDs                 []string             `json:"server_ids"`
+	Mode                      AIExecutionMode      `json:"mode"`
+	Messages                  []AIChatMessage      `json:"messages"`
+	PendingApprovals          []AIPendingApproval  `json:"pending_approvals"`
+	RunbookProposals          []AIRunbookProposal  `json:"runbook_proposals"`
+	AgentsMDProposals         []AIAgentsMDProposal `json:"agents_md_proposals"`
+	CompactedSummary          string               `json:"compacted_summary,omitempty"`
+	CompactedUntilCount       int                  `json:"compacted_until_count,omitempty"`
+	CompactedAt               *time.Time           `json:"compacted_at,omitempty"`
+	CompactionCount           int                  `json:"compaction_count,omitempty"`
+	CreatedAt                 time.Time            `json:"created_at"`
+	UpdatedAt                 time.Time            `json:"updated_at"`
 }
 
 // AIChatSessionSummary is a lightweight list item for session history sidebars.
@@ -1007,6 +1083,7 @@ type AIChatSessionSummary struct {
 	ID                           string          `json:"id"`
 	Title                        string          `json:"title"`
 	Scope                        string          `json:"scope"`
+	Engine                       string          `json:"engine,omitempty"`
 	ServerIDs                    []string        `json:"server_ids"`
 	Mode                         AIExecutionMode `json:"mode"`
 	MessageCount                 int             `json:"message_count"`
@@ -1038,6 +1115,7 @@ func (cs AIChatSession) ToSummary() AIChatSessionSummary {
 		ID:                           cs.ID,
 		Title:                        cs.Title,
 		Scope:                        cs.Scope,
+		Engine:                       cs.Engine,
 		ServerIDs:                    sids,
 		Mode:                         cs.Mode,
 		MessageCount:                 len(cs.Messages),
@@ -1286,6 +1364,11 @@ func EnsureStateDefaults(st *VaultState) {
 		st.AISettings.MemoryConfig = DefaultAIMemoryConfig()
 	} else if clean := SanitizeAIMemoryConfig(st.AISettings.MemoryConfig); clean != st.AISettings.MemoryConfig {
 		st.AISettings.MemoryConfig = clean
+	}
+	if !st.AISettings.AntigravityCLI.Initialized && !st.AISettings.AntigravityCLI.Enabled && st.AISettings.AntigravityCLI.TimeoutSec == 0 {
+		st.AISettings.AntigravityCLI = DefaultAntigravityCLIConfig()
+	} else {
+		st.AISettings.AntigravityCLI = SanitizeAntigravityCLIConfig(st.AISettings.AntigravityCLI)
 	}
 	if st.HostMemories == nil {
 		st.HostMemories = []HostMemory{}

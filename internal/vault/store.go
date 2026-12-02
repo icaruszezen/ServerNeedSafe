@@ -1224,6 +1224,11 @@ func ensureSecretsDefaults(sec *SecretsState) {
 	} else {
 		sec.AISettings.MemoryConfig = SanitizeAIMemoryConfig(sec.AISettings.MemoryConfig)
 	}
+	if !sec.AISettings.AntigravityCLI.Initialized && !sec.AISettings.AntigravityCLI.Enabled && sec.AISettings.AntigravityCLI.TimeoutSec == 0 {
+		sec.AISettings.AntigravityCLI = DefaultAntigravityCLIConfig()
+	} else {
+		sec.AISettings.AntigravityCLI = SanitizeAntigravityCLIConfig(sec.AISettings.AntigravityCLI)
+	}
 	sec.VulnSettings = NormalizeVulnSettings(sec.VulnSettings)
 	sec.QQBotSettings = NormalizeQQBotSettings(sec.QQBotSettings)
 }

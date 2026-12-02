@@ -25,17 +25,18 @@ import {
   Square,
 } from 'lucide-react';
 import { api } from '../api';
-import type {
-  AIChatSession,
-  AIChatSessionSummary,
-  AIExecutionMode,
-  AIOverviewResponse,
-  AIRunbook,
-  AIToolCallRecord,
-  PatrolAnalysisMode,
-  PatrolRecord,
-  ServerView,
-  SessionContextInspection,
+import {
+  ACTIVE_PROVIDER_ANTIGRAVITY_CLI,
+  type AIChatSession,
+  type AIChatSessionSummary,
+  type AIExecutionMode,
+  type AIOverviewResponse,
+  type AIRunbook,
+  type AIToolCallRecord,
+  type PatrolAnalysisMode,
+  type PatrolRecord,
+  type ServerView,
+  type SessionContextInspection,
 } from '../types';
 import {
   AgentsMDProposalCard,
@@ -390,13 +391,28 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [activeSession?.messages.length, streamDelta, streamReasoning, streamTools.length]);
 
+  const agyConfig = overview?.antigravity_cli || null;
+  const agyEnabled = Boolean(agyConfig?.enabled);
+  const isAgyActive = useMemo(() => {
+    if (!agyEnabled) return false;
+    if (overview?.active_provider_id === ACTIVE_PROVIDER_ANTIGRAVITY_CLI) return true;
+    return !overview?.active_provider_id && (overview?.providers?.length || 0) === 0;
+  }, [agyEnabled, overview?.active_provider_id, overview?.providers?.length]);
+
   const activeProvider = useMemo(() => {
+    if (isAgyActive) return null;
     if (!overview?.providers?.length) return null;
     return (
       overview.providers.find((p) => p.id === overview.active_provider_id) ||
       overview.providers[0]
     );
-  }, [overview]);
+  }, [isAgyActive, overview]);
+
+  const hasActiveEngine = Boolean(isAgyActive || activeProvider);
+  const totalEngineChoices = (overview?.providers?.length || 0) + (agyEnabled ? 1 : 0);
+  const activeEngineSelectValue = isAgyActive
+    ? ACTIVE_PROVIDER_ANTIGRAVITY_CLI
+    : activeProvider?.id || '';
 
   const refreshSessionContext = useCallback(async (sessionId?: string) => {
     const sid = sessionId ?? activeSessionId;
@@ -654,8 +670,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     const text = (overridePrompt ?? promptInput).trim();
     if (!text || streaming) return;
 
-    if (!activeProvider) {
-      onNotify('请先在「模型与网关配置」中添加并激活大模型 API');
+    if (!hasActiveEngine) {
+      onNotify('请先在「模型与网关配置」中启用 Antigravity CLI 无头运行时或添加大模型 API');
       setSubTab('providers');
       return;
     }
@@ -844,18 +860,24 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   };
 
   const handleQuickSwitchProvider = async (providerId: string) => {
-    if (!providerId || providerId === overview?.active_provider_id || switchingProvider) return;
+    if (!providerId || providerId === activeEngineSelectValue || switchingProvider) return;
     setSwitchingProvider(true);
     try {
       await api.setActiveAIProvider(providerId);
-      const target = overview?.providers?.find((p) => p.id === providerId);
-      onNotify(`已切换全局激活模型为 ${target ? `${target.name} · ${target.model}` : providerId}`);
+      if (providerId === ACTIVE_PROVIDER_ANTIGRAVITY_CLI) {
+        onNotify(
+          `已切换全局激活引擎为 Antigravity CLI 无头运行时 (${agyConfig?.model || 'agy 默认模型'})`
+        );
+      } else {
+        const target = overview?.providers?.find((p) => p.id === providerId);
+        onNotify(`已切换全局激活模型为 ${target ? `${target.name} · ${target.model}` : providerId}`);
+      }
       await loadOverview(activeSessionId);
       if (activeSession?.id) {
         void refreshSessionContext(activeSession.id);
       }
     } catch (err: any) {
-      onNotify(err?.message || '切换激活模型失败');
+      onNotify(err?.message || '切换激活引擎失败');
     } finally {
       setSwitchingProvider(false);
     }
@@ -898,18 +920,23 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
             }}
           >
             <h2>AI 智能运维与安全诊断中心</h2>
-            {activeProvider ? (
-              (overview?.providers?.length || 0) > 1 ? (
+            {hasActiveEngine ? (
+              totalEngineChoices > 1 ? (
                 <div className="ai-provider-quick-switcher">
                   <Sparkles size={11.5} style={{ color: 'var(--accent-teal)', flexShrink: 0 }} />
                   <select
-                    aria-label="快捷切换全局激活大模型"
+                    aria-label="快捷切换全局激活 AI 引擎"
                     className="ai-provider-quick-select"
-                    value={activeProvider.id}
+                    value={activeEngineSelectValue}
                     disabled={switchingProvider || streaming}
                     onChange={(e) => void handleQuickSwitchProvider(e.target.value)}
-                    title="直接切换全局激活大模型"
+                    title="直接切换全局激活 AI 引擎（支持 Antigravity CLI 无头模式与 HTTP 模型）"
                   >
+                    {agyEnabled && (
+                      <option value={ACTIVE_PROVIDER_ANTIGRAVITY_CLI}>
+                        Antigravity CLI 无头 · {agyConfig?.model || '默认模型'}
+                      </option>
+                    )}
                     {(overview?.providers || []).map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} · {p.model}
@@ -921,7 +948,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     className="btn btn-ghost btn-sm btn-icon"
                     style={{ width: 22, height: 22 }}
                     onClick={() => setSubTab('providers')}
-                    title="管理模型与网关配置"
+                    title="管理模型与引擎配置"
                   >
                     <Sliders size={11.5} />
                   </button>
@@ -933,12 +960,16 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   style={{
                     border: 'none',
                     cursor: 'pointer',
-                    maxWidth: 'min(100%, 310px)',
+                    maxWidth: 'min(100%, 330px)',
                     minWidth: 0,
                     flexShrink: 1,
                   }}
                   onClick={() => setSubTab('providers')}
-                  title={`${activeProvider.name} · ${activeProvider.model}（点击切换或管理全局激活大模型）`}
+                  title={
+                    isAgyActive
+                      ? `Antigravity CLI 无头运行时 · ${agyConfig?.model || '默认模型'}（点击管理配置）`
+                      : `${activeProvider?.name} · ${activeProvider?.model}（点击切换或管理全局激活大模型）`
+                  }
                 >
                   <Sparkles size={11.5} style={{ marginRight: 4, flexShrink: 0 }} />
                   <span
@@ -949,7 +980,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       minWidth: 0,
                     }}
                   >
-                    {activeProvider.name} · {activeProvider.model}
+                    {isAgyActive
+                      ? `Antigravity CLI 无头 · ${agyConfig?.model || '默认模型'}`
+                      : `${activeProvider?.name} · ${activeProvider?.model}`}
                   </span>
                 </button>
               )
@@ -1392,6 +1425,30 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     });
                   })()}
 
+                  {/* Fallback: render any session approvals not matched to an assistant tool_call_id */}
+                  {(() => {
+                    const matchedIds = new Set<string>();
+                    for (const m of activeSession?.messages || []) {
+                      for (const tc of m.tool_calls || []) {
+                        if (approvalByToolCallId.has(tc.id)) {
+                          matchedIds.add(approvalByToolCallId.get(tc.id).id);
+                        }
+                      }
+                    }
+                    const unmatched = (activeSession?.pending_approvals || []).filter(
+                      (ap) => !matchedIds.has(ap.id)
+                    );
+                    return unmatched.map((ap) => (
+                      <div key={ap.id} className="ai-msg-row assistant">
+                        <HITLApprovalCard
+                          approval={ap}
+                          busy={streaming}
+                          onDecide={(id, ok) => void handleResolveApproval(id, ok)}
+                        />
+                      </div>
+                    ));
+                  })()}
+
                   {/* Render AGENTS.md Revision Proposals attached to this session */}
                   {(activeSession?.agents_md_proposals || []).map((prop) => (
                     <div key={prop.id} className="ai-msg-row assistant">
@@ -1569,6 +1626,10 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       ? '研判引擎：外部 AI 接管 (MCP)'
                       : overview?.patrol_config.analysis_mode === 'external_with_fallback'
                       ? `研判引擎：外部 AI 优先 (${overview.patrol_config.external_fallback_minutes || 15}m 兜底)`
+                      : overview?.patrol_config.analysis_mode === 'antigravity_cli'
+                      ? '研判引擎：Antigravity CLI 无头自主取证'
+                      : overview?.patrol_config.analysis_mode === 'antigravity_cli_with_fallback'
+                      ? '研判引擎：Antigravity CLI 无头优先（异常回退内置模型）'
                       : '研判引擎：内置大模型'}
                   </span>
                   {(overview?.patrol_status?.pending_external_count || 0) > 0 && (
@@ -1671,10 +1732,10 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           ? '外部 AI 主动触发 (MCP)'
                           : '管理员手动触发'}
                       </span>
-                      {rec.ai_source === 'external_mcp' && rec.ai_analyzed && (
+                      {(rec.ai_source === 'external_mcp' || rec.ai_source === 'antigravity_cli') && rec.ai_analyzed && (
                         <span className="tag-chip teal">
                           <PlugZap size={11} style={{ marginRight: 3 }} />
-                          由 {rec.external_client || '外部 AI'} 深度研判
+                          由 {rec.ai_source === 'antigravity_cli' ? 'Antigravity CLI 无头模式' : rec.external_client || '外部 AI'} 深度研判
                           {rec.ai_model && rec.ai_model !== rec.external_client ? ` · ${rec.ai_model}` : ''}
                         </span>
                       )}
@@ -1840,7 +1901,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     >
                       <div style={{ fontWeight: 620, marginBottom: 4, color: 'var(--accent-teal)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <span>
-                          {rec.ai_source === 'external_mcp'
+                          {rec.ai_source === 'antigravity_cli'
+                            ? 'Antigravity CLI 无头深度研判摘要：'
+                            : rec.ai_source === 'external_mcp'
                             ? `${rec.external_client || '外部 AI'} 深度研判摘要：`
                             : 'AI 根因诊断摘要：'}
                           {rec.ai_summary}
@@ -1980,6 +2043,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       onChange={(e) => setPatrolAnalysisMode(e.target.value as PatrolAnalysisMode)}
                     >
                       <option value="builtin">内置 HTTP 大模型（按需唤醒配置供应商）</option>
+                      <option value="antigravity_cli">Antigravity CLI 无头巡检（官方 agy 自主只读取证 + 回写报告）</option>
+                      <option value="antigravity_cli_with_fallback">Antigravity CLI 无头优先（异常/限流自动回退内置 HTTP 模型）</option>
                       <option value="external">纯外部 AI 接管 (MCP · 异常先推速报并入队，零内置 API 消耗)</option>
                       <option value="external_with_fallback">外部 AI 优先 + 超时自动回退内置模型</option>
                     </select>

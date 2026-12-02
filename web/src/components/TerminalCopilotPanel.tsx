@@ -98,7 +98,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   const loadBoundSession = useCallback(async () => {
     try {
       const ov = await api.getAIOverview('terminal');
-      setHasProvider((ov.providers || []).length > 0);
+      setHasProvider((ov.providers || []).length > 0 || Boolean(ov.antigravity_cli?.enabled));
       if (preferredSessionId) {
         try {
           const detail = await api.getAISession(preferredSessionId);
@@ -258,7 +258,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
     const text = (overrideMsg ?? input).trim();
     if (!text || streaming) return;
     if (!hasProvider) {
-      onNotify('请先配置并激活大模型 API');
+      onNotify('请先启用 Antigravity CLI 无头运行时或配置大模型 API');
       onNavigateAIConfig();
       return;
     }
@@ -627,6 +627,33 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                   </React.Fragment>
                 );
               });
+            })()}
+
+            {(() => {
+              const matchedIds = new Set<string>();
+              for (const m of session?.messages || []) {
+                for (const tc of m.tool_calls || []) {
+                  if (approvalByToolCallId.has(tc.id)) {
+                    matchedIds.add(approvalByToolCallId.get(tc.id).id);
+                  }
+                }
+              }
+              const unmatched = (session?.pending_approvals || []).filter(
+                (ap) => !matchedIds.has(ap.id)
+              );
+              return unmatched.map((ap) => (
+                <div key={ap.id} className="ai-msg-row assistant">
+                  <HITLApprovalCard
+                    approval={ap}
+                    busy={streaming}
+                    onDecide={(id, ok) => void handleApproval(id, ok)}
+                    onInjectTerminal={(cmd) => {
+                      onInjectCommand(cmd);
+                      onNotify('已将待执行命令发送至当前终端');
+                    }}
+                  />
+                </div>
+              ));
             })()}
 
             {(session?.agents_md_proposals || []).map((prop) => (

@@ -363,11 +363,22 @@ func (s *Store) UpsertAIProvider(in AIProviderMutationInput, clientIP string) (*
 	return &outView, outActive, nil
 }
 
-// SetActiveAIProvider updates the global single active model and default execution mode.
+// SetActiveAIProvider updates the global single active AI engine/model and default execution mode.
+// Accepts either a configured HTTP provider ID or ActiveProviderAntigravityCLI ("antigravity_cli").
 func (s *Store) SetActiveAIProvider(providerID string, defaultMode AIExecutionMode, clientIP string) error {
 	var switchedName string
 	err := s.mutateSecrets(func(sec *SecretsState) error {
-		if providerID != "" {
+		if providerID == ActiveProviderAntigravityCLI {
+			if !sec.AISettings.AntigravityCLI.Enabled {
+				return fmt.Errorf("%w: 请先启用 Antigravity CLI 无头运行时，再将其切换为默认引擎", ErrInvalidInput)
+			}
+			sec.AISettings.ActiveProviderID = ActiveProviderAntigravityCLI
+			modelLabel := strings.TrimSpace(sec.AISettings.AntigravityCLI.Model)
+			if modelLabel == "" {
+				modelLabel = "默认模型"
+			}
+			switchedName = "Antigravity CLI 无头运行时 (" + modelLabel + ")"
+		} else if providerID != "" {
 			found := false
 			for _, p := range sec.AISettings.Providers {
 				if p.ID == providerID {
@@ -390,9 +401,109 @@ func (s *Store) SetActiveAIProvider(providerID string, defaultMode AIExecutionMo
 		return err
 	}
 	if switchedName != "" {
-		s.RecordAudit("ai.provider_switch", switchedName, "切换全局激活大模型", clientIP, true)
+		s.RecordAudit("ai.provider_switch", switchedName, "切换全局激活 AI 运维引擎", clientIP, true)
 	}
 	return nil
+}
+
+// AntigravityCLIMutationInput carries user-editable runtime settings for the official `agy` headless CLI.
+type AntigravityCLIMutationInput struct {
+	Enabled                    bool              `json:"enabled"`
+	BinaryPath                 string            `json:"binary_path"`
+	Model                      string            `json:"model"`
+	Effort                     AIReasoningEffort `json:"effort"`
+	TimeoutSec                 int               `json:"timeout_sec"`
+	PatrolTimeoutSec           int               `json:"patrol_timeout_sec"`
+	MaxConcurrentRuns          int               `json:"max_concurrent_runs"`
+	DisableSlashCommands       *bool             `json:"disable_slash_commands,omitempty"`
+	DangerouslySkipPermissions bool              `json:"dangerously_skip_permissions"`
+	SetActive                  bool              `json:"set_active,omitempty"`
+}
+
+// GetAntigravityCLIConfig returns a sanitized copy of the Antigravity CLI headless configuration.
+func (s *Store) GetAntigravityCLIConfig() (AntigravityCLIConfig, error) {
+	s.secMu.RLock()
+	defer s.secMu.RUnlock()
+	if s.secrets == nil {
+		return DefaultAntigravityCLIConfig(), ErrVaultLocked
+	}
+	cfg := s.secrets.AISettings.AntigravityCLI
+	if !cfg.Initialized && !cfg.Enabled && cfg.TimeoutSec == 0 {
+		return DefaultAntigravityCLIConfig(), nil
+	}
+	return SanitizeAntigravityCLIConfig(cfg), nil
+}
+
+// IsAntigravityCLIActive reports whether the global active AI engine is currently Antigravity CLI headless mode.
+func (s *Store) IsAntigravityCLIActive() bool {
+	s.secMu.RLock()
+	defer s.secMu.RUnlock()
+	if s.secrets == nil {
+		return false
+	}
+	if !s.secrets.AISettings.AntigravityCLI.Enabled {
+		return false
+	}
+	if s.secrets.AISettings.ActiveProviderID == ActiveProviderAntigravityCLI {
+		return true
+	}
+	return s.secrets.AISettings.ActiveProviderID == "" && len(s.secrets.AISettings.Providers) == 0
+}
+
+// UpdateAntigravityCLIConfig persists non-credential Antigravity CLI headless runtime settings in secrets.enc.
+func (s *Store) UpdateAntigravityCLIConfig(in AntigravityCLIMutationInput, clientIP string) (AntigravityCLIConfig, string, error) {
+	var outCfg AntigravityCLIConfig
+	var outActive string
+	err := s.mutateSecrets(func(sec *SecretsState) error {
+		cur := sec.AISettings.AntigravityCLI
+		if !cur.Initialized && !cur.Enabled && cur.TimeoutSec == 0 {
+			cur = DefaultAntigravityCLIConfig()
+		}
+		disableSlash := cur.DisableSlashCommands
+		if in.DisableSlashCommands != nil {
+			disableSlash = *in.DisableSlashCommands
+		}
+		next := SanitizeAntigravityCLIConfig(AntigravityCLIConfig{
+			Enabled:                    in.Enabled,
+			BinaryPath:                 in.BinaryPath,
+			Model:                      in.Model,
+			Effort:                     in.Effort,
+			TimeoutSec:                 in.TimeoutSec,
+			PatrolTimeoutSec:           in.PatrolTimeoutSec,
+			MaxConcurrentRuns:          in.MaxConcurrentRuns,
+			DisableSlashCommands:       disableSlash,
+			DangerouslySkipPermissions: in.DangerouslySkipPermissions,
+			Initialized:                true,
+			UpdatedAt:                  time.Now().UTC(),
+		})
+		sec.AISettings.AntigravityCLI = next
+
+		if next.Enabled {
+			if in.SetActive || (sec.AISettings.ActiveProviderID == "" && len(sec.AISettings.Providers) == 0) {
+				sec.AISettings.ActiveProviderID = ActiveProviderAntigravityCLI
+			}
+		} else if sec.AISettings.ActiveProviderID == ActiveProviderAntigravityCLI {
+			if len(sec.AISettings.Providers) > 0 {
+				sec.AISettings.ActiveProviderID = sec.AISettings.Providers[0].ID
+			} else {
+				sec.AISettings.ActiveProviderID = ""
+			}
+		}
+		outCfg = next
+		outActive = sec.AISettings.ActiveProviderID
+		return nil
+	})
+	if err != nil {
+		return AntigravityCLIConfig{}, "", err
+	}
+	s.RecordAudit(
+		"ai.antigravity_cli_config",
+		"antigravity_cli",
+		fmt.Sprintf("更新 Antigravity CLI 无头配置 (启用=%v, 模型=%s, 并发=%d)", outCfg.Enabled, outCfg.Model, outCfg.MaxConcurrentRuns),
+		clientIP,
+		true,
+	)
+	return outCfg, outActive, nil
 }
 
 // DeleteAIProvider deletes an AI provider and reassigns ActiveProviderID if needed.
@@ -407,6 +518,8 @@ func (s *Store) DeleteAIProvider(id, clientIP string) (string, error) {
 				if sec.AISettings.ActiveProviderID == id {
 					if len(sec.AISettings.Providers) > 0 {
 						sec.AISettings.ActiveProviderID = sec.AISettings.Providers[0].ID
+					} else if sec.AISettings.AntigravityCLI.Enabled {
+						sec.AISettings.ActiveProviderID = ActiveProviderAntigravityCLI
 					} else {
 						sec.AISettings.ActiveProviderID = ""
 					}

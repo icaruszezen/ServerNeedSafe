@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { AntigravityCLIConfigPanel } from './AntigravityCLIConfigPanel';
 import type {
   AIAuthMode,
   AICustomHeader,
@@ -496,6 +497,13 @@ export const AIProviderConfigTab: React.FC<AIProviderConfigTabProps> = ({
 
   return (
     <div className="page-body">
+      {/* Official Antigravity CLI Headless Runtime Panel */}
+      <AntigravityCLIConfigPanel
+        overview={overview}
+        onReloadOverview={onReloadOverview}
+        onNotify={onNotify}
+      />
+
       {/* Model Default Catalog Sync Bar */}
       <div className="ai-catalog-sync-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>

@@ -1005,6 +1005,60 @@ export const api = {
       custom_url ? { custom_url } : {}
     ),
 
+  getAntigravityCLIStatus: (includeModels = false) =>
+    requestJSON<{
+      ok: boolean;
+      config: import('./types').AntigravityCLIConfig;
+      status: import('./types').AntigravityCLIStatus;
+      active_provider_id: string;
+      is_active: boolean;
+    }>('GET', `/api/ai/antigravity-cli/status${includeModels ? '?include_models=1' : ''}`),
+
+  updateAntigravityCLIConfig: (payload: {
+    enabled: boolean;
+    binary_path?: string;
+    model?: string;
+    effort?: AIReasoningEffort;
+    timeout_sec?: number;
+    patrol_timeout_sec?: number;
+    max_concurrent_runs?: number;
+    disable_slash_commands?: boolean;
+    dangerously_skip_permissions?: boolean;
+    set_active?: boolean;
+  }) =>
+    requestJSON<{
+      ok: boolean;
+      config: import('./types').AntigravityCLIConfig;
+      status: import('./types').AntigravityCLIStatus;
+      active_provider_id: string;
+      is_active: boolean;
+    }>('PUT', '/api/ai/antigravity-cli/config', payload),
+
+  listAntigravityCLIModels: (binary_path = '') =>
+    requestJSON<{
+      ok: boolean;
+      count: number;
+      models: import('./types').AntigravityModelOption[];
+    }>('POST', '/api/ai/antigravity-cli/models', binary_path ? { binary_path } : {}),
+
+  testAntigravityCLI: (payload?: {
+    binary_path?: string;
+    model?: string;
+    effort?: AIReasoningEffort;
+  }) =>
+    requestJSON<import('./types').AntigravityCLITestResult>(
+      'POST',
+      '/api/ai/antigravity-cli/test',
+      payload || {}
+    ),
+
+  applyAntigravityCLIPermissions: () =>
+    requestJSON<{
+      ok: boolean;
+      settings_path: string;
+      status: import('./types').AntigravityCLIStatus;
+    }>('POST', '/api/ai/antigravity-cli/permissions/apply', {}),
+
   updateAgentsMD: (payload: { enabled: boolean; content: string; reset_default?: boolean }) =>
     requestJSON<{ ok: boolean; agents_md: AgentsMDConfig }>('PUT', '/api/ai/agents-md', payload),
 

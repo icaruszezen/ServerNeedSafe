@@ -121,6 +121,9 @@ func NewServer(cfg Config) *Server {
 		mcpServer:   mcp.NewServer(cfg.Store, cfg.SSH, cfg.Monitor, cfg.AI),
 		mcpLoopback: newDesktopMCPLoopback(),
 	}
+	if s.cfg.AI != nil && s.mcpServer != nil {
+		s.cfg.AI.SetHeadlessMCPBridge(mcp.NewHeadlessBridge(s.mcpServer))
+	}
 	if s.cfg.Monitor != nil {
 		s.cfg.Monitor.Start()
 	}
@@ -328,6 +331,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/ai/test-provider", s.requireAuth(s.handleTestAIProvider))
 	s.mux.HandleFunc("POST /api/ai/provider-models", s.requireAuth(s.handleFetchAIProviderModels))
 	s.mux.HandleFunc("POST /api/ai/model-catalog/sync", s.requireAuth(s.handleSyncAIModelCatalog))
+	s.mux.HandleFunc("GET /api/ai/antigravity-cli/status", s.requireAuth(s.handleGetAntigravityCLIStatus))
+	s.mux.HandleFunc("PUT /api/ai/antigravity-cli/config", s.requireAuth(s.handleUpdateAntigravityCLIConfig))
+	s.mux.HandleFunc("POST /api/ai/antigravity-cli/models", s.requireAuth(s.handleListAntigravityCLIModels))
+	s.mux.HandleFunc("POST /api/ai/antigravity-cli/test", s.requireAuth(s.handleTestAntigravityCLI))
+	s.mux.HandleFunc("POST /api/ai/antigravity-cli/permissions/apply", s.requireAuth(s.handleApplyAntigravityCLIPermissions))
 	s.mux.HandleFunc("PUT /api/ai/agents-md", s.requireAuth(s.handleUpdateAgentsMD))
 	s.mux.HandleFunc("PUT /api/ai/memory-config", s.requireAuth(s.handleUpdateAIMemoryConfig))
 	s.mux.HandleFunc("POST /api/ai/agents-md-proposals/resolve", s.requireAuth(s.handleResolveAgentsMDProposal))

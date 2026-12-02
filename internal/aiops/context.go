@@ -298,7 +298,13 @@ func (s *Service) assembleSessionPrompt(sess *vault.AIChatSession) assembledProm
 	}
 
 	var prov vault.AIProviderConfig
-	if p, err := s.store.GetActiveAIProviderSecret(); err == nil && p != nil {
+	if s.store.IsAntigravityCLIActive() {
+		agyCfg, _ := s.store.GetAntigravityCLIConfig()
+		prov = vault.AIProviderConfig{
+			Name:  "Antigravity CLI (无头模式)",
+			Model: nonEmpty(agyCfg.Model, "agy 默认模型"),
+		}
+	} else if p, err := s.store.GetActiveAIProviderSecret(); err == nil && p != nil {
 		prov = *p
 	}
 
@@ -927,7 +933,10 @@ func (s *Service) CompactSessionNow(ctx context.Context, sessionID string, reset
 		}, &after, nil
 	}
 
-	prov, _ := s.store.GetActiveAIProviderSecret()
+	var prov *vault.AIProviderConfig
+	if !s.store.IsAntigravityCLIActive() {
+		prov, _ = s.store.GetActiveAIProviderSecret()
+	}
 	info, err := s.runCompactionOnSession(ctx, sess, prov, memCfg.CompactionKeepRecent, true)
 	if err != nil {
 		return nil, nil, nil, err

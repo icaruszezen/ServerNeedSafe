@@ -337,6 +337,7 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 
 	mode := vault.NormalizePatrolAnalysisMode(cfg.AnalysisMode)
 	needsAI := (overall != "healthy" || forceAI) && len(targets) > 0
+	alreadyPersisted := false
 
 	if trigger == "external_mcp" && len(targets) > 0 {
 		// External MCP client initiated the patrol and is actively analyzing it now.
@@ -359,6 +360,39 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 			}
 			deadline := now.Add(time.Duration(fallbackMins) * time.Minute)
 			rec.ExternalDeadlineAt = &deadline
+		case vault.PatrolAnalysisAntigravityCLI, vault.PatrolAnalysisAntigravityCLIWithFallback:
+			// Persist initial patrol record first so official `agy -p` can claim/update it via loopback MCP.
+			rec.AnalysisState = "claimed"
+			rec.AISource = "antigravity_cli"
+			rec.ClaimedBy = "Antigravity CLI (Headless)"
+			rec.ClaimedAt = &now
+			if err := s.store.AppendPatrolRecord(rec); err != nil {
+				return nil, err
+			}
+			alreadyPersisted = true
+
+			if agyErr := s.enrichPatrolWithAntigravityCLI(ctx, &rec); agyErr != nil {
+				s.store.RecordAudit("ai.patrol_agy_failed", rec.ID, fmt.Sprintf("Antigravity CLI 无头巡检研判失败: %s", truncateStr(agyErr.Error(), 240)), "patrol-antigravity-cli", false)
+				if mode == vault.PatrolAnalysisAntigravityCLIWithFallback {
+					if prov, pErr := s.store.GetActiveAIProviderSecret(); pErr == nil && prov != nil {
+						s.enrichPatrolWithLLM(ctx, *prov, &rec)
+						if rec.AIAnalyzed {
+							markUnread := rec.Status != "healthy"
+							if updated, uErr := s.store.UpdatePatrolRecordAnalysis(rec.ID, vault.PatrolAnalysisUpdate{
+								AnalysisState:     "fallback_completed",
+								AISource:          "builtin",
+								AIModel:           rec.AIModel,
+								AISummary:         rec.AISummary,
+								AIRootCause:       rec.AIRootCause,
+								AIRecommendations: rec.AIRecommendations,
+								MarkUnread:        &markUnread,
+							}, "patrol-fallback"); uErr == nil && updated != nil {
+								rec = *updated
+							}
+						}
+					}
+				}
+			}
 		default:
 			if prov, pErr := s.store.GetActiveAIProviderSecret(); pErr == nil && prov != nil {
 				s.enrichPatrolWithLLM(ctx, *prov, &rec)
@@ -382,10 +416,15 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 		if notified && rec.AIAnalyzed {
 			rec.AIWebhookNotified = true
 		}
+		if alreadyPersisted && notified {
+			s.store.MarkPatrolWebhookNotified(rec.ID)
+		}
 	}
 
-	if err := s.store.AppendPatrolRecord(rec); err != nil {
-		return nil, err
+	if !alreadyPersisted {
+		if err := s.store.AppendPatrolRecord(rec); err != nil {
+			return nil, err
+		}
 	}
 	s.notifyPersist()
 	return &rec, nil

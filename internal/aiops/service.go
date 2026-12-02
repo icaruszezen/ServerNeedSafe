@@ -59,33 +59,36 @@ type ChatRequest struct {
 	ClientIP        string                `json:"-"`
 }
 
-// Service coordinates the pure-Go AI Ops ReAct agent, HITL gating, hybrid memory, and background patrol.
+// Service coordinates the pure-Go AI Ops ReAct agent, official Antigravity CLI headless runner,
+// HITL gating, hybrid memory, and background patrol.
 type Service struct {
 	store *vault.Store
 	ssh   *sshmanager.Manager
 	llm   *LLMClient
+	agy   *AntigravityRunner
 
-	mu               sync.Mutex
-	patrolRunning    bool
-	lastPatrolAt     *time.Time
-	nextPatrolAt     *time.Time
+	mu                 sync.Mutex
+	headlessBridge     HeadlessMCPBridge
+	patrolRunning      bool
+	lastPatrolAt       *time.Time
+	nextPatrolAt       *time.Time
 	patrolWakeCh       chan struct{}
 	stopCh             chan struct{}
 	onPersist          func()
 	patrolNotifyHook   func(ctx context.Context, rec vault.PatrolRecord) bool
 	approvalNotifyHook func(ctx context.Context, ap vault.ExternalApproval) bool
 	sessionLocksMu     sync.Mutex
-	sessionLocks     map[string]*sync.Mutex
-	extApprovalMu    sync.Mutex
-	extApprovalLocks map[string]*sync.Mutex
-	baseCtx          context.Context
-	baseCancel       context.CancelCauseFunc
-	extExecMu        sync.Mutex
-	extExecClosing   bool
-	extExecCancel    map[string]context.CancelCauseFunc
-	extExecWG        sync.WaitGroup
-	extSubMu         sync.Mutex
-	extSubs          map[string]map[chan struct{}]struct{}
+	sessionLocks       map[string]*sync.Mutex
+	extApprovalMu      sync.Mutex
+	extApprovalLocks   map[string]*sync.Mutex
+	baseCtx            context.Context
+	baseCancel         context.CancelCauseFunc
+	extExecMu          sync.Mutex
+	extExecClosing     bool
+	extExecCancel      map[string]context.CancelCauseFunc
+	extExecWG          sync.WaitGroup
+	extSubMu           sync.Mutex
+	extSubs            map[string]map[chan struct{}]struct{}
 }
 
 func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
@@ -96,6 +99,7 @@ func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 		store:            store,
 		ssh:              sshMgr,
 		llm:              llmClient,
+		agy:              NewAntigravityRunner(store.DataDir()),
 		patrolWakeCh:     make(chan struct{}, 1),
 		stopCh:           make(chan struct{}),
 		sessionLocks:     make(map[string]*sync.Mutex),
@@ -197,15 +201,19 @@ func (s *Service) notifyPersist() {
 	}
 }
 
-// CompleteTextPrompt executes a single-turn text completion using the currently active AI provider.
+// CompleteTextPrompt executes a single-turn text completion using the currently active AI engine
+// (either official Antigravity CLI headless mode or the configured HTTP LLM provider).
 // Used by on-demand features such as Vulnerability Monitor Chinese advisory explanation.
 func (s *Service) CompleteTextPrompt(ctx context.Context, systemPrompt, userPrompt string) (string, string, error) {
 	if s == nil || s.store == nil {
 		return "", "", fmt.Errorf("AI 服务尚未就绪")
 	}
+	if s.store.IsAntigravityCLIActive() {
+		return s.completeTextPromptWithAntigravity(ctx, systemPrompt, userPrompt)
+	}
 	prov, err := s.store.GetActiveAIProviderSecret()
 	if err != nil || prov == nil {
-		return "", "", fmt.Errorf("尚未配置可用的 AI 模型服务商，请先前往「AI 智能运维 -> 模型配置」添加一个服务商")
+		return "", "", fmt.Errorf("尚未配置可用的 AI 模型服务商或 Antigravity CLI 无头运行时，请先前往「AI 智能运维 -> 模型与引擎配置」完成配置")
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -223,6 +231,9 @@ func (s *Service) Close() {
 	case <-s.stopCh:
 	default:
 		close(s.stopCh)
+	}
+	if bridge := s.getHeadlessMCPBridge(); bridge != nil {
+		bridge.Close()
 	}
 	s.extExecMu.Lock()
 	s.extExecClosing = true
@@ -375,7 +386,8 @@ func (s *Service) FetchProviderModels(ctx context.Context, prov vault.AIProvider
 	return FetchProviderModels(ctx, s.llm.Transport(), prov, s.store.GetModelCatalogCache())
 }
 
-// RunChatStream appends a user turn and runs the ReAct tool-calling loop, streaming SSE events via emit.
+// RunChatStream appends a user turn and executes either the official Antigravity CLI headless
+// agent runtime (via internal loopback MCP) or the built-in Go HTTP ReAct loop, streaming SSE events via emit.
 func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(StreamEvent)) error {
 	if emit == nil {
 		emit = func(StreamEvent) {}
@@ -385,9 +397,21 @@ func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(
 		return fmt.Errorf("请输入运维指令或问题描述")
 	}
 
-	prov, err := s.store.GetActiveAIProviderSecret()
-	if err != nil || prov == nil {
-		return fmt.Errorf("尚未配置可用的大模型供应商，请先前往「模型与网关配置」添加并激活模型")
+	useAgy := s.store.IsAntigravityCLIActive()
+	var prov *vault.AIProviderConfig
+	var agyCfg vault.AntigravityCLIConfig
+	if useAgy {
+		var err error
+		agyCfg, err = s.store.GetAntigravityCLIConfig()
+		if err != nil || !agyCfg.Enabled {
+			return fmt.Errorf("Antigravity CLI 无头运行时未启用，请先前往「模型与引擎配置」开启并自检")
+		}
+	} else {
+		var err error
+		prov, err = s.store.GetActiveAIProviderSecret()
+		if err != nil || prov == nil {
+			return fmt.Errorf("尚未配置可用的大模型供应商或 Antigravity CLI 无头运行时，请先前往「模型与引擎配置」添加并激活")
+		}
 	}
 
 	unlock := s.lockSession(req.SessionID)
@@ -442,10 +466,18 @@ func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(
 		Content:   userContent,
 		Timestamp: now,
 	})
+	if useAgy {
+		sess.Engine = vault.ActiveProviderAntigravityCLI
+	} else {
+		sess.Engine = "http"
+	}
 	if err := s.store.SaveAISession(*sess); err != nil {
 		return err
 	}
 
+	if useAgy {
+		return s.runAntigravityChatTurn(ctx, sess, agyCfg, userContent, req.ClientIP, emit)
+	}
 	return s.continueAgentLoop(ctx, sess, *prov, req.ClientIP, emit)
 }
 
@@ -556,6 +588,27 @@ func (s *Service) ResolveApprovalStream(
 			emit(StreamEvent{Type: "session_sync", Session: sess})
 			emit(StreamEvent{Type: "done", Session: sess})
 			return nil
+		}
+	}
+
+	// Resume with Antigravity CLI headless conversation if this session is running on Antigravity CLI.
+	if sess.Engine == vault.ActiveProviderAntigravityCLI || s.store.IsAntigravityCLIActive() {
+		if agyCfg, aErr := s.store.GetAntigravityCLIConfig(); aErr == nil && agyCfg.Enabled && s.getHeadlessMCPBridge() != nil {
+			decisionLabel := "批准并已执行"
+			if !approve {
+				decisionLabel = "已拒绝执行"
+			} else if isErr {
+				decisionLabel = "批准执行但返回错误"
+			}
+			followUp := fmt.Sprintf(
+				"【HITL 审批结果回执】管理员对操作 `%s`（目标：%s，说明：%s）的决策为：**%s**。\n执行回显如下：\n```text\n%s\n```\n请根据上述结果验证变更是否生效并给出后续建议（切勿重复提交已被拒绝的相同变更）。",
+				ap.ToolName,
+				nonEmpty(strings.Join(ap.ServerNames, ", "), "目标主机"),
+				nonEmpty(ap.Reason, "无"),
+				decisionLabel,
+				truncateStr(toolOut, 8000),
+			)
+			return s.runAntigravityChatTurn(ctx, sess, agyCfg, followUp, clientIP, emit)
 		}
 	}
 
