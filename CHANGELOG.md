@@ -3,6 +3,46 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.11.0 (2026-12-02)
+
+## 中文更新说明
+
+> 新增 Google Antigravity CLI 无头运行时，支持 AI 运维对话与巡检，并通过隔离工作区、审批和高危操作拦截强化安全边界。
+
+### ✨ 新功能与核心增强
+- 新增 Google Antigravity CLI（`agy`）无头运行时，可在无需配置 HTTP 模型供应商的情况下运行 AI 运维对话，并接入 7×24 自动巡检；支持动态模型发现、运行状态诊断、连通性测试及多轮会话续接。 (#39)
+- 增加 Antigravity CLI 配置面板与执行引擎切换，可配置并发限制和超时、应用最小权限 MCP 白名单，并查看 Docker/容器登录指引。 (#39)
+- 将 AI 运维聊天、巡检和漏洞库文本提示集成到该运行时，并支持 `suggest`、`standard`、`autonomous` 三种运维模式及审批结果上下文续接。 (#39)
+
+### 🔒 安全与权限加固
+- MCP 工具通过仅监听环回地址的私有桥接服务提供，使用单次运行临时令牌；运行后清理凭据，且公网 MCP 接口拒绝内部令牌。运行时不读取、提取或缓存 OAuth Token 或系统 Keyring 凭据。 (#39)
+- 将 AI 工作区与密钥文件隔离，并提供仅追加必要 MCP 配置和工作区信任的最小权限助手；不会自动启用 `--dangerously-skip-permissions`。 (#39)
+- 高危毁灭性命令和敏感文件操作即使在自主模式下仍会被拦截并记录审计信息；同时加入并发限制、超时控制，以及认证、配额和 429 错误的快速熔断。 (#39)
+
+---
+
+## English Release Notes
+
+> Adds a Google Antigravity CLI headless runtime for AI operations chat and patrols, with workspace isolation, approval workflows, and safeguards for high-risk actions.
+
+### ✨ New Features & Highlights
+- Adds a Google Antigravity CLI (`agy`) headless runtime for AI operations chat without an HTTP model-provider configuration, and brings it into 24/7 automated patrols. Includes runtime diagnostics, dynamic model discovery, connectivity testing, and multi-turn conversation continuation. (#39)
+- Adds an Antigravity CLI configuration panel and execution-engine switching, with concurrency and timeout settings, a least-privilege MCP allowlist helper, and Docker/container login guidance. (#39)
+- Integrates AI operations chat, patrols, and vulnerability-database text prompts with the runtime. Supports `suggest`, `standard`, and `autonomous` modes, with approval outcomes carried forward as conversation context. (#39)
+
+### 🔒 Security & Hardening
+- Serves MCP tools through a private bridge bound to loopback, using a per-run temporary token that is cleared afterward; the public MCP endpoint rejects internal tokens. The runtime does not read, extract, or cache OAuth tokens or system keyring credentials. (#39)
+- Isolates the AI workspace from key files and provides a least-privilege helper that only appends the required MCP configuration and workspace trust. It does not automatically enable `--dangerously-skip-permissions`. (#39)
+- Blocks destructive high-risk commands and sensitive-file operations even in autonomous mode, while recording audit information. Adds concurrency limits, timeouts, and fast circuit breaking for authentication, quota, and HTTP 429 errors. (#39)
+
+---
+
+### Included Changes / 包含的变更
+
+- #39 feat(aiops): integrate compliant Antigravity CLI headless mode runtime (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.10.1...v2.11.0
+
 ## v2.10.1 (2026-11-29)
 
 ## 中文更新说明
