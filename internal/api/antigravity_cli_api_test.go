@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 )
@@ -375,5 +376,217 @@ print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status"
 	}
 	if !strings.Contains(patrolRec["ai_summary"].(string), "Antigravity CLI 无头巡检") {
 		t.Fatalf("unexpected patrol ai_summary: %+v", patrolRec["ai_summary"])
+	}
+}
+
+// TestAntigravityCLITimeoutPersistsProgressAndSSEKeepalive verifies that when an official `agy`
+// headless turn hits `--print-timeout`:
+// - `--effort` is omitted when the configured model slug already encodes an effort tier
+// - SSE `: keepalive` heartbeats are flushed during long silent periods
+// - `call_mcp_tool` steps are unwrapped to their real MCP tool names & arguments
+// - Completed and in-flight tool traces, accumulated step token usage, and a durable `is_error`
+//   assistant message (with resume guidance) are persisted onto the session and synced via SSE.
+func TestAntigravityCLITimeoutPersistsProgressAndSSEKeepalive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell stub test")
+	}
+
+	origHeartbeat := sseHeartbeatInterval
+	sseHeartbeatInterval = 30 * time.Millisecond
+	t.Cleanup(func() { sseHeartbeatInterval = origHeartbeat })
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	stubBin := filepath.Join(t.TempDir(), "agy-timeout-stub")
+	stubScript := `#!/usr/bin/env python3
+import json, os, sys, time
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("agy 1.5.21-stub")
+    sys.exit(0)
+
+# Real ` + "`agy`" + ` fails with exit 1 if --effort is passed alongside a suffixed model slug!
+if "--model" in args and "--effort" in args:
+    model_val = args[args.index("--model") + 1]
+    effort_val = args[args.index("--effort") + 1]
+    if model_val.endswith("-xhigh") or "orchestrator" in model_val:
+        err = f'invalid model selection (--model "{model_val}" --effort "{effort_val}"): conflicts with --effort={effort_val}'
+        print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": err}}), flush=True)
+        sys.exit(1)
+
+cid = "conv-timeout-e2e"
+print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "model": "gemini-4-neon-xhigh"}}), flush=True)
+# Simulate silent thinking period long enough for SSE heartbeat to fire
+time.sleep(0.09)
+print(json.dumps({"event": "step_update", "step_update": {
+    "conversation_id": cid, "step_index": 1, "state": "DONE", "step_type": "agent_response",
+    "duration_seconds": 1.2,
+    "usage": {"input_tokens": 4200, "output_tokens": 250, "thinking_tokens": 200, "total_tokens": 4450}
+}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {
+    "conversation_id": cid, "step_index": 2, "state": "DONE", "step_type": "tool",
+    "tool_name": "call_mcp_tool", "duration_seconds": 0.35,
+    "tool_info": {
+        "name": "call_mcp_tool",
+        "parameters": {"ServerName": "serverneedsafe_headless", "ToolName": "sftp_read_file", "Arguments": {"path": "/etc/fail2ban/jail.local", "server_id": "s1"}},
+        "output": "[sshd]\nenabled = true"
+    }
+}}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {
+    "conversation_id": cid, "step_index": 3, "state": "ACTIVE", "step_type": "tool",
+    "tool_name": "call_mcp_tool",
+    "tool_info": {
+        "name": "call_mcp_tool",
+        "parameters": {"ServerName": "serverneedsafe_headless", "ToolName": "exec_readonly_ssh", "Arguments": {"command": "fail2ban-client status sshd"}}
+    }
+}}), flush=True)
+print(json.dumps({"event": "result", "result": {
+    "conversation_id": cid, "status": "ERROR", "response": "",
+    "error": "print timeout after 3m0s with the turn still in progress; the response is partial",
+    "finished_reason": "print_timeout",
+    "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0}
+}}), flush=True)
+sys.exit(3)
+`
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		DeployMode:             "server",
+		Store:                  store,
+		DisableAutoUpdateCheck: true,
+		DisableAutoVulnSync:    true,
+		DisableAutoQQBot:       true,
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	setupBody, _ := json.Marshal(map[string]string{"password": "TestAdmin#Pass2026!"})
+	resp, err := http.Post(ts.URL+"/api/auth/setup", "application/json", bytes.NewReader(setupBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
+	_ = resp.Body.Close()
+
+	doJSON := func(method, path string, payload any) (int, map[string]any) {
+		var bodyReader io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			bodyReader = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, bodyReader)
+		req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		defer r.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		return r.StatusCode, out
+	}
+
+	code, _ := doJSON("PUT", "/api/ai/antigravity-cli/config", map[string]any{
+		"enabled":     true,
+		"binary_path": stubBin,
+		"model":       "gemini-4-neon-xhigh",
+		"effort":      "high", // must be omitted automatically to prevent CLI conflict
+		"timeout_sec": 180,
+		"set_active":  true,
+	})
+	if code != 200 {
+		t.Fatalf("update agy config failed: %d", code)
+	}
+
+	code, sessRes := doJSON("POST", "/api/ai/sessions", map[string]any{
+		"title": "超时保留轨迹回归测试",
+		"scope": "center",
+		"mode":  "standard",
+	})
+	if code != 200 {
+		t.Fatalf("create session failed: %d", code)
+	}
+	sessionID := sessRes["session"].(map[string]any)["id"].(string)
+
+	b, _ := json.Marshal(map[string]any{
+		"session_id": sessionID,
+		"message":    "只读排查 fail2ban 配置",
+		"mode":       "standard",
+	})
+	req, _ := http.NewRequest("POST", ts.URL+"/api/ai/chat/stream", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Content-Type", "application/json")
+	sseResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("SSE chat stream failed: %v", err)
+	}
+	rawSSE, _ := io.ReadAll(sseResp.Body)
+	_ = sseResp.Body.Close()
+	sseText := string(rawSSE)
+
+	if !strings.Contains(sseText, ": keepalive\n\n") {
+		t.Fatalf("expected SSE keepalive heartbeat during silent period, got:\n%s", sseText)
+	}
+	if !strings.Contains(sseText, `"name":"sftp_read_file"`) {
+		t.Fatalf("expected unwrapped MCP tool name in SSE stream, got:\n%s", sseText)
+	}
+	syncIdx := strings.Index(sseText, `"type":"session_sync"`)
+	errIdx := strings.Index(sseText, `"type":"error"`)
+	if syncIdx < 0 || errIdx < 0 || syncIdx > errIdx {
+		t.Fatalf("expected session_sync emitted before error event, got:\n%s", sseText)
+	}
+
+	// Verify durable persistence of interrupted turn so reloading UI never goes blank!
+	code, gotSess := doJSON("GET", "/api/ai/sessions/"+sessionID, nil)
+	if code != 200 {
+		t.Fatalf("get session failed: %d", code)
+	}
+	sessObj := gotSess["session"].(map[string]any)
+	if sessObj["antigravity_conversation_id"] != "conv-timeout-e2e" {
+		t.Fatalf("expected conversation id preserved, got %+v", sessObj["antigravity_conversation_id"])
+	}
+	msgs := sessObj["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 persisted messages (user + interrupted assistant), got %d", len(msgs))
+	}
+	asst := msgs[1].(map[string]any)
+	if asst["role"] != "assistant" || asst["is_error"] != true {
+		t.Fatalf("expected persisted assistant message with is_error=true, got %+v", asst)
+	}
+	contentStr := asst["content"].(string)
+	if !strings.Contains(contentStr, "超时") || !strings.Contains(contentStr, "继续") {
+		t.Fatalf("expected timeout & resume guidance in persisted assistant content, got %q", contentStr)
+	}
+	tcs := asst["tool_calls"].([]any)
+	if len(tcs) != 2 {
+		t.Fatalf("expected 2 persisted tool traces, got %d: %+v", len(tcs), tcs)
+	}
+	tc0 := tcs[0].(map[string]any)
+	tc1 := tcs[1].(map[string]any)
+	if tc0["name"] != "sftp_read_file" || tc0["status"] != "completed" {
+		t.Fatalf("unexpected first persisted tool trace: %+v", tc0)
+	}
+	if tc1["name"] != "exec_readonly_ssh" || tc1["status"] != "interrupted" {
+		t.Fatalf("expected in-flight tool trace marked interrupted, got %+v", tc1)
+	}
+	usageMap, _ := asst["usage"].(map[string]any)
+	if usageMap == nil || int(usageMap["total_tokens"].(float64)) != 4450 {
+		t.Fatalf("expected step usage preserved on timeout message, got %+v", asst["usage"])
 	}
 }

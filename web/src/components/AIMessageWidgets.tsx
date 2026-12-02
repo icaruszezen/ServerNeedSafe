@@ -32,18 +32,32 @@ import type {
 import { copyTextToClipboard } from '../utils/clipboard';
 
 const TOOL_LABELS: Record<string, string> = {
+  list_servers: '列出受管服务器清单',
+  get_monitor_overview: '获取全集群监控总览',
+  get_server_detail: '查询服务器监控详情',
+  list_alerts: '查询活跃监控告警',
+  list_approvals: '查询变更审批队列',
   probe_server: '主机连通与负载探针',
+  exec_readonly_ssh: 'SSH 只读取证命令',
   exec_ssh_command: 'SSH 远程命令调用',
   sftp_list_dir: 'SFTP 目录结构列举',
   sftp_read_file: 'SFTP 读取远程文件',
   sftp_write_file: 'SFTP 修改远程配置',
+  get_ops_context: '加载运维宪章与主机画像',
   update_host_memory: '归档主机环境画像',
   save_memory: '沉淀长期运维记忆',
   delete_memory: '清理过期长期记忆',
   search_memory: '深度检索历史记忆',
   get_runbook: '调阅 Runbook 详情',
+  propose_change_plan: '提交变更计划审批',
   propose_agents_md_update: '提议修订 AGENTS.md',
   propose_runbook: '提炼排障技能草案',
+  submit_patrol_report: '回写巡检研判报告',
+  claim_patrol: '认领后台巡检任务',
+  read_file: '读取工作区上下文',
+  view_file: '读取工作区上下文',
+  update_steps: '更新排障步骤清单',
+  call_mcp_tool: '调用 MCP 工具',
 };
 
 export const MEMORY_CATEGORY_LABELS: Record<string, string> = {
@@ -150,13 +164,24 @@ export const ToolTraceStep: React.FC<{ tool: AIToolCallRecord }> = ({ tool }) =>
     const parsed = JSON.parse(tool.arguments || '{}');
     if (parsed.command) argSummary = parsed.command;
     else if (parsed.path) argSummary = parsed.path;
-    else if (parsed.title) argSummary = parsed.title;
+    else if (parsed.Path) {
+      const parts = String(parsed.Path).split(/[\\/]/);
+      argSummary = parts[parts.length - 1] || String(parsed.Path);
+    } else if (parsed.title) argSummary = parsed.title;
     else if (parsed.query) argSummary = parsed.query;
     else if (parsed.runbook_id) argSummary = parsed.runbook_id;
     else if (parsed.memory_id) argSummary = parsed.memory_id;
     else if (parsed.summary) argSummary = parsed.summary;
+    else if (parsed.server_id) argSummary = parsed.server_id;
+    else if (Array.isArray(parsed.server_ids) && parsed.server_ids.length > 0) {
+      argSummary = `${parsed.server_ids.length} 台主机`;
+    }
   } catch {
     argSummary = '';
+  }
+  const label = TOOL_LABELS[tool.name] || tool.name;
+  if (!argSummary && tool.summary && tool.summary !== label && tool.summary !== `调用工具 ${tool.name}`) {
+    argSummary = tool.summary;
   }
 
   const statusBadge = () => {
@@ -168,6 +193,8 @@ export const ToolTraceStep: React.FC<{ tool: AIToolCallRecord }> = ({ tool }) =>
         return <span className="tag-chip teal">已完成</span>;
       case 'pending_approval':
         return <span className="tag-chip amber">待人工授权</span>;
+      case 'interrupted':
+        return <span className="tag-chip amber">已中断</span>;
       case 'rejected':
         return <span className="tag-chip">已拒绝</span>;
       case 'blocked':

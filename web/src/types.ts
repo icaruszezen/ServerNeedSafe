@@ -1305,7 +1305,15 @@ export interface AIToolCallRecord {
   arguments: string;
   summary?: string;
   risk_level: 'readonly' | 'mutating' | 'blocked';
-  status: 'running' | 'completed' | 'pending_approval' | 'approved' | 'rejected' | 'blocked' | 'error';
+  status:
+    | 'running'
+    | 'completed'
+    | 'pending_approval'
+    | 'approved'
+    | 'rejected'
+    | 'blocked'
+    | 'interrupted'
+    | 'error';
   output?: string;
   duration_ms?: number;
 }

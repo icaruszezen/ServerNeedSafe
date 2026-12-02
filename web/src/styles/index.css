@@ -3297,6 +3297,26 @@ pre,
   border-top-left-radius: 4px;
 }
 
+.ai-msg-row.assistant .ai-msg-bubble.is-error {
+  background: var(--danger-soft, rgba(239, 68, 68, 0.08));
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.ai-stream-error-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--danger-soft, rgba(239, 68, 68, 0.08));
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
 .ai-tool-trace-list {
   display: flex;
   flex-direction: column;

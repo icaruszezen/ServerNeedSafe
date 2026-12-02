@@ -277,3 +277,132 @@ echo '{"conversation_id":"conv-seq","status":"SUCCESS","response":"ok","duration
 		}
 	}
 }
+
+func TestBuildAgyHeadlessArgsEffortConflictGuard(t *testing.T) {
+	hasFlag := func(args []string, flag string) (string, bool) {
+		for i := 0; i < len(args); i++ {
+			if args[i] == flag && i+1 < len(args) {
+				return args[i+1], true
+			}
+		}
+		return "", false
+	}
+
+	cases := []struct {
+		name       string
+		model      string
+		effort     vault.AIReasoningEffort
+		wantEffort string
+		wantHas    bool
+	}{
+		{"suffixed_xhigh_omits_effort", "gemini-4-neon-xhigh", vault.AIReasoningHigh, "", false},
+		{"suffixed_medium_omits_effort", "claude-opus-5-5-medium", vault.AIReasoningMax, "", false},
+		{"orchestrator_omits_effort", "gemini-pro-orchestrator-neon", vault.AIReasoningMax, "", false},
+		{"default_model_passes_effort", "", vault.AIReasoningHigh, "high", true},
+		{"base_model_passes_xhigh", "gemini-4-neon", vault.AIReasoningMax, "xhigh", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := vault.DefaultAntigravityCLIConfig()
+			cfg.Model = tc.model
+			cfg.Effort = tc.effort
+			args := buildAgyHeadlessArgs(cfg, AntigravityRunRequest{Prompt: "ping"}, 360*time.Second)
+			got, ok := hasFlag(args, "--effort")
+			if ok != tc.wantHas || got != tc.wantEffort {
+				t.Fatalf("model=%q effort=%q: got --effort=(%q, %v), want (%q, %v); args=%v",
+					tc.model, tc.effort, got, ok, tc.wantEffort, tc.wantHas, args)
+			}
+		})
+	}
+}
+
+func TestParseAgyStreamJSONCallMCPToolUnwrapAndTimeoutUsage(t *testing.T) {
+	ndjson := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-timeout","init":{"cwd":"/data/agy_workspace","model":"gemini-4-neon-xhigh"}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-timeout","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":12.1,"usage":{"input_tokens":5000,"output_tokens":300,"thinking_tokens":280,"cache_read_tokens":1000,"total_tokens":5300}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-timeout","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"serverneedsafe_headless","ToolName":"sftp_read_file","Arguments":{"path":"/etc/fail2ban/jail.local","server_id":"srv-1"}}}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-timeout","step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","duration_seconds":0.42,"tool_info":{"name":"call_mcp_tool","output":"[sshd]\nenabled = true"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-timeout","step_index":3,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","duration_seconds":0.11,"tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"serverneedsafe_headless","ToolName":"exec_readonly_ssh","Arguments":{"command":"fail2ban-client status sshd","server_ids":["srv-1"]}},"output":"Status for the jail: sshd"}}}`,
+		`{"event":"step_update","step_update":{"conversation_id":"conv-timeout","step_index":4,"state":"ERROR","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"serverneedsafe_headless","ToolName":"sftp_list_dir","Arguments":{"path":"/etc/missing"}},"error":{"type":"mcp_error","message":"no such file"}}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-timeout","status":"ERROR","response":"","error":"print timeout after 3m0s with the turn still in progress; the response is partial","finished_reason":"print_timeout","usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0}}}`,
+	}, "\n")
+
+	var starts []vault.AIToolCallRecord
+	var results []vault.AIToolCallRecord
+
+	res, err := parseAgyStreamJSON(strings.NewReader(ndjson), AntigravityRunRequest{
+		OnToolStart:  func(rec vault.AIToolCallRecord) { starts = append(starts, rec) },
+		OnToolResult: func(rec vault.AIToolCallRecord) { results = append(results, rec) },
+	})
+	if err == nil {
+		t.Fatalf("expected timeout error from result envelope")
+	}
+	if res.FinishedReason != "print_timeout" {
+		t.Fatalf("expected finished_reason=print_timeout, got %q", res.FinishedReason)
+	}
+	if len(res.ToolCalls) != 3 {
+		t.Fatalf("expected 3 tool calls, got %d: %+v", len(res.ToolCalls), res.ToolCalls)
+	}
+	if res.ToolCalls[0].Name != "sftp_read_file" || !strings.Contains(res.ToolCalls[0].Arguments, "/etc/fail2ban/jail.local") || res.ToolCalls[0].Summary != "读取远程文件 /etc/fail2ban/jail.local" {
+		t.Fatalf("expected unwrapped sftp_read_file preserved across DONE without params, got %+v", res.ToolCalls[0])
+	}
+	if res.ToolCalls[1].Name != "exec_readonly_ssh" || res.ToolCalls[1].Status != "completed" {
+		t.Fatalf("expected DONE-only unwrapped exec_readonly_ssh, got %+v", res.ToolCalls[1])
+	}
+	if res.ToolCalls[2].Name != "sftp_list_dir" || res.ToolCalls[2].Status != "error" {
+		t.Fatalf("expected ERROR step marked error, got %+v", res.ToolCalls[2])
+	}
+	if len(starts) != 1 || len(results) != 3 {
+		t.Fatalf("unexpected callback counts: starts=%d results=%d", len(starts), len(results))
+	}
+	if res.Usage == nil || res.Usage.TotalTokens != 5300 || res.Usage.ReasoningTokens != 280 {
+		t.Fatalf("expected per-step usage fallback preserved on timeout zero-usage result, got %+v", res.Usage)
+	}
+}
+
+func TestClassifyRunErrorTimeoutAndModelConflict(t *testing.T) {
+	runner := NewAntigravityRunner(t.TempDir())
+
+	errTimeout := runner.classifyRunError("print timeout after 3m0s with the turn still in progress", "", nil)
+	var hlErr *AntigravityHeadlessError
+	if !errors.As(errTimeout, &hlErr) || !hlErr.TimedOut {
+		t.Fatalf("expected TimedOut AntigravityHeadlessError, got %#v", errTimeout)
+	}
+
+	errConflict := runner.classifyRunError("", `error: invalid model selection (--model "gemini-4-neon-xhigh" --effort "high"): --model gemini-4-neon-xhigh conflicts with --effort=high`, nil)
+	if !errors.As(errConflict, &hlErr) || !strings.Contains(hlErr.Message, "--effort") {
+		t.Fatalf("expected actionable --effort conflict hint, got %#v", errConflict)
+	}
+}
+
+func TestClassifyCommandFail2banAndFirewallReadOnly(t *testing.T) {
+	readOnlyCmds := []string{
+		"fail2ban-client status",
+		"fail2ban-client status && fail2ban-client status sshd",
+		"fail2ban-client get sshd bantime",
+		"fail2ban-client banned",
+		"nft list ruleset",
+		"ipset list ssh-failban",
+	}
+	for _, cmd := range readOnlyCmds {
+		cls, why := ClassifyCommand(cmd)
+		if cls != RiskReadOnly {
+			t.Fatalf("expected %q to be RiskReadOnly, got %s (%s)", cmd, cls, why)
+		}
+	}
+
+	mutatingCmds := []string{
+		"fail2ban-client set sshd banip 1.2.3.4",
+		"fail2ban-client reload",
+		"fail2ban-client unban --all",
+		"nft flush ruleset",
+		"ipset del ssh-failban 1.2.3.4",
+	}
+	for _, cmd := range mutatingCmds {
+		cls, _ := ClassifyCommand(cmd)
+		if cls != RiskMutating {
+			t.Fatalf("expected %q to be RiskMutating, got %s", cmd, cls)
+		}
+	}
+}

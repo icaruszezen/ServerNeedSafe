@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bot,
   X,
   Send,
@@ -67,6 +68,8 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   const [attachPtyContext, setAttachPtyContext] = useState(true);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
+  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
+  const [streamError, setStreamError] = useState('');
   const [pendingUserMessage, setPendingUserMessage] = useState('');
   const [streamDelta, setStreamDelta] = useState('');
   const [streamReasoning, setStreamReasoning] = useState('');
@@ -77,6 +80,26 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   const [compacting, setCompacting] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const syncedErrorInTurnRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (!streaming) {
+      setStreamElapsedSec(0);
+      return;
+    }
+    setStreamElapsedSec(0);
+    const timer = window.setInterval(() => {
+      setStreamElapsedSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [streaming]);
+
+  const formatElapsed = (sec: number) => {
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s`;
+  };
 
   const refreshContext = useCallback(async (sid?: string) => {
     const targetId = sid ?? session?.id;
@@ -131,6 +154,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     setStreaming(false);
+    setStreamError('');
     setPendingUserMessage('');
     setStreamDelta('');
     setStreamReasoning('');
@@ -152,9 +176,10 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [session?.messages.length, streamDelta, streamReasoning, streamTools.length]);
+  }, [session?.messages.length, streamDelta, streamReasoning, streamTools.length, streamError]);
 
   const startFreshSession = async () => {
+    setStreamError('');
     try {
       const res = await api.createAISession({
         title: `终端副驾驶 · ${serverName}`,
@@ -215,7 +240,15 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           break;
         case 'tool_result':
           if (ev.tool) {
-            setStreamTools((prev) => prev.map((t) => (t.id === ev.tool.id ? ev.tool : t)));
+            setStreamTools((prev) => {
+              const i = prev.findIndex((t) => t.id === ev.tool.id);
+              if (i >= 0) {
+                const cp = [...prev];
+                cp[i] = ev.tool;
+                return cp;
+              }
+              return [...prev, ev.tool];
+            });
           }
           break;
         case 'memory_updated':
@@ -239,6 +272,12 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           break;
         case 'session_sync':
           if (ev.session) {
+            const msgs = ev.session.messages || [];
+            const lastMsg = msgs[msgs.length - 1];
+            if (lastMsg?.role === 'assistant' && lastMsg?.is_error) {
+              syncedErrorInTurnRef.current = true;
+              setStreamError('');
+            }
             setSession(ev.session);
             setPendingUserMessage('');
             setStreamDelta('');
@@ -247,7 +286,12 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           }
           break;
         case 'error':
-          if (ev.error) onNotify(ev.error);
+          if (ev.error) {
+            onNotify(ev.error);
+            if (!syncedErrorInTurnRef.current) {
+              setStreamError(ev.error);
+            }
+          }
           break;
       }
     },
@@ -270,6 +314,8 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
     }
 
     if (!overrideMsg) setInput('');
+    syncedErrorInTurnRef.current = false;
+    setStreamError('');
     setPendingUserMessage(text);
     setStreaming(true);
     setStreamDelta('');
@@ -297,7 +343,11 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
       if (err?.name === 'AbortError') {
         onNotify('已停止终端副驾驶本次生成');
       } else {
-        onNotify(err?.message || '终端副驾驶响应中断');
+        const msg = err?.message || '终端副驾驶响应中断';
+        onNotify(msg);
+        if (!syncedErrorInTurnRef.current) {
+          setStreamError(msg);
+        }
       }
       await loadBoundSession();
       onApprovalMutated?.();
@@ -315,6 +365,8 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
 
   const handleApproval = async (approvalId: string, approve: boolean) => {
     if (!session || streaming) return;
+    syncedErrorInTurnRef.current = false;
+    setStreamError('');
     setStreaming(true);
     setStreamDelta('');
     setStreamReasoning('');
@@ -328,7 +380,11 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
       if (err?.name === 'AbortError') {
         onNotify('已停止本次生成');
       } else {
-        onNotify(err?.message || '审批执行失败');
+        const msg = err?.message || '审批执行失败';
+        onNotify(msg);
+        if (!syncedErrorInTurnRef.current) {
+          setStreamError(msg);
+        }
       }
       await loadBoundSession();
       onApprovalMutated?.();
@@ -524,7 +580,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
               前往配置大模型
             </button>
           </div>
-        ) : (!session || session.messages.length === 0) && !streaming && !pendingUserMessage ? (
+        ) : (!session || session.messages.length === 0) && !streaming && !pendingUserMessage && !streamError ? (
           <div className="empty-state" style={{ padding: '36px 14px' }}>
             <TerminalSquare size={22} style={{ marginBottom: 8, color: 'var(--accent-teal)' }} />
             <h3>同屏感知终端上下文与记忆</h3>
@@ -596,7 +652,10 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                         </div>
                       )}
                       {msg.content && (
-                        <div className="ai-msg-bubble" style={{ fontSize: 12.5, padding: '9px 12px' }}>
+                        <div
+                          className={`ai-msg-bubble${msg.is_error ? ' is-error' : ''}`}
+                          style={{ fontSize: 12.5, padding: '9px 12px' }}
+                        >
                           <FormattedMarkdownText text={msg.content} />
                         </div>
                       )}
@@ -717,10 +776,39 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                   {streamDelta ? (
                     <FormattedMarkdownText text={streamDelta} />
                   ) : streamReasoning ? (
-                    <span style={{ color: 'var(--text-muted)' }}>思考完成，正在生成回答...</span>
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      思考完成，正在生成回答（已耗时 {formatElapsed(streamElapsedSec)}）...
+                    </span>
+                  ) : streamTools.length > 0 ? (
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      正在深度推理与取证中（已执行 {streamTools.length} 步工具 · 已耗时{' '}
+                      {formatElapsed(streamElapsedSec)}）...
+                    </span>
                   ) : (
-                    <span style={{ color: 'var(--text-muted)' }}>正在分析终端上下文...</span>
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      正在分析终端上下文
+                      {streamElapsedSec > 0 ? `（已耗时 ${formatElapsed(streamElapsedSec)}）` : ''}...
+                    </span>
                   )}
+                </div>
+              </div>
+            )}
+            {!streaming && streamError && (
+              <div className="ai-msg-row assistant">
+                <div className="ai-stream-error-banner" role="alert">
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7, minWidth: 0 }}>
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                    <span>{streamError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
+                    onClick={() => setStreamError('')}
+                    aria-label="关闭错误提示"
+                  >
+                    <X size={13} />
+                  </button>
                 </div>
               </div>
             )}

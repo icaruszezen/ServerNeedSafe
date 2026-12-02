@@ -850,8 +850,8 @@ type AntigravityCLIConfig struct {
 	BinaryPath                 string            `json:"binary_path,omitempty"`                  // Optional custom binary path; empty auto-discovers official `agy`
 	Model                      string            `json:"model,omitempty"`                        // Optional model slug from `agy models`; empty follows CLI default
 	Effort                     AIReasoningEffort `json:"effort,omitempty"`                       // "", "low", "medium", "high", "max" (mapped to xhigh/max)
-	TimeoutSec                 int               `json:"timeout_sec,omitempty"`                  // Per-turn chat timeout in seconds (30..900, default 180)
-	PatrolTimeoutSec           int               `json:"patrol_timeout_sec,omitempty"`           // Patrol run timeout in seconds (60..1200, default 300)
+	TimeoutSec                 int               `json:"timeout_sec,omitempty"`                  // Per-turn chat timeout in seconds (30..1800, default 360)
+	PatrolTimeoutSec           int               `json:"patrol_timeout_sec,omitempty"`           // Patrol run timeout in seconds (60..1800, default 480)
 	MaxConcurrentRuns          int               `json:"max_concurrent_runs,omitempty"`          // Anti-abuse concurrency limit (1..2, default 1)
 	DisableSlashCommands       bool              `json:"disable_slash_commands"`                 // Default true: prevents prompts starting with `/` from invoking CLI slash commands
 	DangerouslySkipPermissions bool              `json:"dangerously_skip_permissions,omitempty"` // Default false; explicit advanced opt-in only
@@ -866,8 +866,8 @@ func DefaultAntigravityCLIConfig() AntigravityCLIConfig {
 		BinaryPath:                 "",
 		Model:                      "",
 		Effort:                     AIReasoningDefault,
-		TimeoutSec:                 180,
-		PatrolTimeoutSec:           300,
+		TimeoutSec:                 360,
+		PatrolTimeoutSec:           480,
 		MaxConcurrentRuns:          1,
 		DisableSlashCommands:       true,
 		DangerouslySkipPermissions: false,
@@ -885,10 +885,10 @@ func SanitizeAntigravityCLIConfig(in AntigravityCLIConfig) AntigravityCLIConfig 
 	if out.Effort == AIReasoningOff {
 		out.Effort = AIReasoningDefault
 	}
-	if out.TimeoutSec < 30 || out.TimeoutSec > 900 {
+	if out.TimeoutSec < 30 || out.TimeoutSec > 1800 {
 		out.TimeoutSec = def.TimeoutSec
 	}
-	if out.PatrolTimeoutSec < 60 || out.PatrolTimeoutSec > 1200 {
+	if out.PatrolTimeoutSec < 60 || out.PatrolTimeoutSec > 1800 {
 		out.PatrolTimeoutSec = def.PatrolTimeoutSec
 	}
 	if out.MaxConcurrentRuns < 1 {
@@ -991,7 +991,7 @@ type AIToolCallRecord struct {
 	Arguments  string `json:"arguments"`
 	Summary    string `json:"summary,omitempty"`
 	RiskLevel  string `json:"risk_level,omitempty"` // "readonly", "mutating", "blocked"
-	Status     string `json:"status,omitempty"`     // "completed", "pending_approval", "rejected", "blocked", "error"
+	Status     string `json:"status,omitempty"`     // "running", "completed", "pending_approval", "approved", "rejected", "blocked", "interrupted", "error"
 	Output     string `json:"output,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 }

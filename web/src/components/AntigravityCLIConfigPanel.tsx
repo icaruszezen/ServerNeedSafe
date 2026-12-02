@@ -41,6 +41,26 @@ const EFFORT_OPTIONS: { value: AIReasoningEffort; label: string }[] = [
   { value: 'max', label: '极高 (xhigh)' },
 ];
 
+const EFFORT_EMBEDDED_SUFFIXES = [
+  '-low',
+  '-medium',
+  '-high',
+  '-xhigh',
+  '-max',
+  '_low',
+  '_medium',
+  '_high',
+  '_xhigh',
+  '_max',
+];
+
+function modelEmbedsOrForbidsEffort(slug: string): boolean {
+  const low = slug.trim().toLowerCase();
+  if (!low) return false;
+  if (low.includes('orchestrator')) return true;
+  return EFFORT_EMBEDDED_SUFFIXES.some((s) => low.endsWith(s));
+}
+
 export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps> = ({
   overview,
   onReloadOverview,
@@ -51,8 +71,8 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
     binary_path: '',
     model: '',
     effort: '',
-    timeout_sec: 180,
-    patrol_timeout_sec: 300,
+    timeout_sec: 360,
+    patrol_timeout_sec: 480,
     max_concurrent_runs: 1,
     disable_slash_commands: true,
     dangerously_skip_permissions: false,
@@ -62,9 +82,9 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
   const [binaryPath, setBinaryPath] = useState<string>(initialCfg.binary_path || '');
   const [model, setModel] = useState<string>(initialCfg.model || '');
   const [effort, setEffort] = useState<AIReasoningEffort>(initialCfg.effort || '');
-  const [timeoutSecStr, setTimeoutSecStr] = useState<string>(String(initialCfg.timeout_sec || 180));
+  const [timeoutSecStr, setTimeoutSecStr] = useState<string>(String(initialCfg.timeout_sec || 360));
   const [patrolTimeoutSecStr, setPatrolTimeoutSecStr] = useState<string>(
-    String(initialCfg.patrol_timeout_sec || 300)
+    String(initialCfg.patrol_timeout_sec || 480)
   );
   const [maxConcurrentRuns, setMaxConcurrentRuns] = useState<number>(
     initialCfg.max_concurrent_runs === 2 ? 2 : 1
@@ -100,8 +120,8 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
       setBinaryPath(c.binary_path || '');
       setModel(c.model || '');
       setEffort(c.effort || '');
-      setTimeoutSecStr(String(c.timeout_sec || 180));
-      setPatrolTimeoutSecStr(String(c.patrol_timeout_sec || 300));
+      setTimeoutSecStr(String(c.timeout_sec || 360));
+      setPatrolTimeoutSecStr(String(c.patrol_timeout_sec || 480));
       setMaxConcurrentRuns(c.max_concurrent_runs === 2 ? 2 : 1);
       setDisableSlashCommands(c.disable_slash_commands ?? true);
       setDangerouslySkipPermissions(Boolean(c.dangerously_skip_permissions));
@@ -113,6 +133,8 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
       }
     }
   }, [overview?.antigravity_cli, overview?.antigravity_cli_status]);
+
+  const effortLockedByModel = modelEmbedsOrForbidsEffort(model);
 
   const isActive =
     overview?.active_provider_id === ACTIVE_PROVIDER_ANTIGRAVITY_CLI ||
@@ -135,9 +157,9 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
         enabled: nextEnabled,
         binary_path: binaryPath.trim(),
         model: model.trim(),
-        effort,
-        timeout_sec: clampInt(timeoutSecStr, 180, 30, 900),
-        patrol_timeout_sec: clampInt(patrolTimeoutSecStr, 300, 60, 1200),
+        effort: effortLockedByModel ? '' : effort,
+        timeout_sec: clampInt(timeoutSecStr, 360, 30, 1800),
+        patrol_timeout_sec: clampInt(patrolTimeoutSecStr, 480, 60, 1800),
         max_concurrent_runs: maxConcurrentRuns === 2 ? 2 : 1,
         disable_slash_commands: disableSlashCommands,
         dangerously_skip_permissions: dangerouslySkipPermissions,
@@ -206,7 +228,7 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
       const res = await api.testAntigravityCLI({
         binary_path: binaryPath.trim() || undefined,
         model: model.trim() || undefined,
-        effort: effort || undefined,
+        effort: effortLockedByModel ? undefined : effort || undefined,
       });
       const usageTxt = res.usage?.total_tokens ? ` · Tokens ${res.usage.total_tokens}` : '';
       const msg = `连通成功（耗时 ${res.latency_ms}ms · ${res.model || 'agy 默认模型'}${usageTxt}）：${res.reply}`;
@@ -484,6 +506,9 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
                 onChange={(e) => {
                   if (e.target.value !== '__custom__') {
                     setModel(e.target.value);
+                    if (modelEmbedsOrForbidsEffort(e.target.value)) {
+                      setEffort('');
+                    }
                   }
                 }}
               >
@@ -503,7 +528,12 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
                 style={{ width: 170 }}
                 value={model}
                 placeholder="手动输入 slug"
-                onChange={(e) => setModel(e.target.value)}
+                onChange={(e) => {
+                  setModel(e.target.value);
+                  if (modelEmbedsOrForbidsEffort(e.target.value)) {
+                    setEffort('');
+                  }
+                }}
               />
             </div>
           ) : (
@@ -512,7 +542,12 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
               className="input mono"
               value={model}
               placeholder="留空跟随 agy 默认；例如 gemini-4-neon-high"
-              onChange={(e) => setModel(e.target.value)}
+              onChange={(e) => {
+                setModel(e.target.value);
+                if (modelEmbedsOrForbidsEffort(e.target.value)) {
+                  setEffort('');
+                }
+              }}
             />
           )}
         </div>
@@ -521,7 +556,8 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
           <label className="field-label">思考深度 (`--effort`)</label>
           <select
             className="select"
-            value={effort}
+            disabled={effortLockedByModel}
+            value={effortLockedByModel ? '' : effort}
             onChange={(e) => setEffort(e.target.value as AIReasoningEffort)}
           >
             {EFFORT_OPTIONS.map((opt) => (
@@ -530,6 +566,11 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
               </option>
             ))}
           </select>
+          {effortLockedByModel && (
+            <div style={{ marginTop: 4, fontSize: 11.5, color: 'var(--text-muted)' }}>
+              所选模型 Slug 已内置/固定思考深度，运行时将自动省略 <code className="mono">--effort</code> 避免参数冲突。
+            </div>
+          )}
         </div>
       </div>
 
@@ -558,22 +599,22 @@ export const AntigravityCLIConfigPanel: React.FC<AntigravityCLIConfigPanelProps>
           >
             <div className="field-row">
               <div className="field">
-                <label className="field-label">单轮排障超时 (秒, 30–900)</label>
+                <label className="field-label">单轮排障超时 (秒, 30–1800)</label>
                 <input
                   type="number"
                   min={30}
-                  max={900}
+                  max={1800}
                   className="input mono"
                   value={timeoutSecStr}
                   onChange={(e) => setTimeoutSecStr(e.target.value)}
                 />
               </div>
               <div className="field">
-                <label className="field-label">7×24 巡检深度取证超时 (秒, 60–1200)</label>
+                <label className="field-label">7×24 巡检深度取证超时 (秒, 60–1800)</label>
                 <input
                   type="number"
                   min={60}
-                  max={1200}
+                  max={1800}
                   className="input mono"
                   value={patrolTimeoutSecStr}
                   onChange={(e) => setPatrolTimeoutSecStr(e.target.value)}

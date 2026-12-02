@@ -92,12 +92,13 @@ type AntigravityCLITestResult struct {
 	Usage          *vault.AITokenUsage `json:"usage,omitempty"`
 }
 
-// AntigravityHeadlessError distinguishes quota/auth circuit-break failures from generic CLI errors.
+// AntigravityHeadlessError distinguishes quota/auth circuit-break and timeout failures from generic CLI errors.
 type AntigravityHeadlessError struct {
 	Message       string
 	CircuitBroken bool
 	AuthRequired  bool
 	MCPDenied     bool
+	TimedOut      bool
 }
 
 func (e *AntigravityHeadlessError) Error() string {
@@ -132,6 +133,7 @@ type AntigravityRunRequest struct {
 type AntigravityRunResult struct {
 	ConversationID   string
 	Status           string
+	FinishedReason   string
 	Response         string
 	ReasoningContent string
 	StructuredOutput json.RawMessage
@@ -542,7 +544,9 @@ func (r *AntigravityRunner) RunHeadless(ctx context.Context, cfg vault.Antigravi
 		timeout = 15 * time.Second
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
+	// Give `agy` a 30s grace buffer above `--print-timeout` so CLI startup/silent auth/MCP init
+	// overhead never triggers a premature SIGKILL before `agy` flushes its structured timeout result.
+	runCtx, cancel := context.WithTimeout(ctx, timeout+30*time.Second)
 	defer cancel()
 
 	args := buildAgyHeadlessArgs(cfg, req, timeout)
@@ -598,8 +602,11 @@ func (r *AntigravityRunner) RunHeadless(ctx context.Context, cfg vault.Antigravi
 	if ctx.Err() != nil {
 		return parseRes, ctx.Err()
 	}
-	if runCtx.Err() == context.DeadlineExceeded {
-		return parseRes, fmt.Errorf("Antigravity CLI 无头执行超时（超过 %s）", timeout.Round(time.Second))
+	if runCtx.Err() == context.DeadlineExceeded || strings.EqualFold(parseRes.FinishedReason, "print_timeout") {
+		return parseRes, &AntigravityHeadlessError{
+			Message:  fmt.Sprintf("Antigravity CLI 无头执行达到单轮超时上限（%s），当前排查仍在进行中；可在「Antigravity CLI 高级选项」中调大单轮超时或直接发送「继续」接续排查。", timeout.Round(time.Second)),
+			TimedOut: true,
+		}
 	}
 
 	// Check explicit non-success status or process exit error.
@@ -643,8 +650,12 @@ func buildAgyHeadlessArgs(cfg vault.AntigravityCLIConfig, req AntigravityRunRequ
 	if effort == "" {
 		effort = cfg.Effort
 	}
-	if cliEffort := mapEffortToAgyFlag(effort); cliEffort != "" {
-		args = append(args, "--effort", cliEffort)
+	// Official `agy` rejects `--effort` when `--model` already carries an effort tier suffix
+	// (e.g. `gemini-4-neon-xhigh`, `claude-opus-5-5-high`) or is an orchestrator model.
+	if !modelEmbedsOrForbidsEffort(model) {
+		if cliEffort := mapEffortToAgyFlag(effort); cliEffort != "" {
+			args = append(args, "--effort", cliEffort)
+		}
 	}
 	if schema := strings.TrimSpace(req.JSONSchema); schema != "" {
 		args = append(args, "--json-schema", schema)
@@ -659,6 +670,25 @@ func buildAgyHeadlessArgs(cfg vault.AntigravityCLIConfig, req AntigravityRunRequ
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	return args
+}
+
+// modelEmbedsOrForbidsEffort returns true when the selected `agy` model slug already fixes its
+// reasoning effort tier (suffix `-low`/`-medium`/`-high`/`-xhigh`/`-max`) or forbids `--effort`
+// (such as `gemini-pro-orchestrator*`).
+func modelEmbedsOrForbidsEffort(model string) bool {
+	low := strings.ToLower(strings.TrimSpace(model))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "orchestrator") {
+		return true
+	}
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh", "-max", "_low", "_medium", "_high", "_xhigh", "_max"} {
+		if strings.HasSuffix(low, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func mapEffortToAgyFlag(effort vault.AIReasoningEffort) string {
@@ -747,7 +777,7 @@ func buildHeadlessWorkspaceRules(mode vault.AIExecutionMode, agentsMD string, ha
 		default:
 			sb.WriteString("3. **当前执行模式：标准托管模式 (standard)**：无损只读诊断可直接执行；任何状态变更命令（`exec_ssh_command` 非只读命令）或配置文件写入（`sftp_write_file`）会生成对话内 HITL 审批卡片（返回 `pending_approval`）。看到 `pending_approval` 后请立即停止重复调用，向管理员简要说明变更影响与回滚思路，等待管理员点击批准。\n")
 		}
-		sb.WriteString("4. **输出风格**：使用简洁专业的中文 Markdown（结论先行 → 关键证据 → 建议/处置结果），严禁泄露任何敏感凭据或 Token。\n")
+		sb.WriteString("4. **高效取证与输出风格**：核查多台主机或多份配置时，优先使用 `exec_readonly_ssh` 传入多台 `server_ids` 一次性合并采集，避免零散逐文件串行拉取拖长耗时；输出使用简洁专业的中文 Markdown（结论先行 → 关键证据 → 建议/处置结果），严禁泄露任何敏感凭据或 Token。\n")
 	} else {
 		sb.WriteString("2. **纯文本研判任务**：本次调用无需工具执行，请直接依据提示信息输出精准、简洁的中文分析结果。\n")
 	}
@@ -862,6 +892,16 @@ func (r *AntigravityRunner) classifyRunError(errText, stderrText string, waitErr
 		return &AntigravityHeadlessError{Message: msg, CircuitBroken: true}
 	}
 
+	if strings.Contains(low, "print_timeout") || strings.Contains(low, "print timeout after") {
+		msg := fmt.Sprintf("Antigravity CLI 无头执行达到单轮超时上限（%s）；可在「Antigravity CLI 高级选项」中调大单轮超时或直接发送「继续」接续排查。", truncateStr(nonEmpty(errText, stderrText), 200))
+		return &AntigravityHeadlessError{Message: msg, TimedOut: true}
+	}
+
+	if strings.Contains(low, "invalid model selection") || strings.Contains(low, "conflicts with --effort") || strings.Contains(low, "--effort is not supported") {
+		msg := fmt.Sprintf("Antigravity CLI 模型与思考深度参数不兼容：请将「思考深度 (--effort)」保持为「跟随模型默认」或改选受支持的模型 Slug。（详情：%s）", truncateStr(nonEmpty(errText, stderrText), 240))
+		return &AntigravityHeadlessError{Message: msg}
+	}
+
 	if strings.Contains(low, "soft-denied") || (strings.Contains(low, "mcp") && strings.Contains(low, "permission")) {
 		msg := fmt.Sprintf("Antigravity CLI 无头模式拒绝调用 MCP 工具：请先点击「一键写入 MCP 权限白名单」放行 %s。（详情：%s）", agyHeadlessRequiredAllowRule, truncateStr(combined, 220))
 		return &AntigravityHeadlessError{Message: msg, MCPDenied: true}
@@ -901,6 +941,7 @@ func (u *agyUsageWire) toVaultUsage() *vault.AITokenUsage {
 type agyResultWire struct {
 	ConversationID   string          `json:"conversation_id"`
 	Status           string          `json:"status"`
+	FinishedReason   string          `json:"finished_reason"`
 	Response         string          `json:"response"`
 	Error            string          `json:"error"`
 	DurationSeconds  float64         `json:"duration_seconds"`
@@ -968,6 +1009,7 @@ func parseAgyJSONEnvelope(raw []byte) (*AntigravityRunResult, error) {
 	res := &AntigravityRunResult{
 		ConversationID:   strings.TrimSpace(env.ConversationID),
 		Status:           strings.TrimSpace(env.Status),
+		FinishedReason:   strings.TrimSpace(env.FinishedReason),
 		Response:         env.Response,
 		StructuredOutput: env.StructuredOutput,
 		DurationSeconds:  env.DurationSeconds,
@@ -988,6 +1030,9 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 	var textBuf strings.Builder
 	var reasonBuf strings.Builder
 	toolIndexByStep := make(map[int]int)
+	seenUsageSteps := make(map[int]bool)
+	var stepUsage vault.AITokenUsage
+	hasStepUsage := false
 	var explicitErr string
 
 	for sc.Scan() {
@@ -1020,6 +1065,18 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 			stepType := strings.ToLower(strings.TrimSpace(su.StepType))
 			state := strings.ToUpper(strings.TrimSpace(su.State))
 
+			if state == "DONE" && su.Usage != nil && !seenUsageSteps[su.StepIndex] {
+				if u := su.Usage.toVaultUsage(); u != nil {
+					seenUsageSteps[su.StepIndex] = true
+					stepUsage.InputTokens += u.InputTokens
+					stepUsage.OutputTokens += u.OutputTokens
+					stepUsage.ReasoningTokens += u.ReasoningTokens
+					stepUsage.CachedInputTokens += u.CachedInputTokens
+					stepUsage.TotalTokens += u.TotalTokens
+					hasStepUsage = true
+				}
+			}
+
 			switch stepType {
 			case "agent_response", "response", "text":
 				if su.TextDelta != "" {
@@ -1047,24 +1104,28 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 					}
 				}
 
-			case "tool":
+			case "tool", "tool_call", "mcp_tool":
 				rawToolName := strings.TrimSpace(su.ToolName)
-				if su.ToolInfo != nil && strings.TrimSpace(su.ToolInfo.Name) != "" {
-					rawToolName = strings.TrimSpace(su.ToolInfo.Name)
+				var rawParams json.RawMessage
+				if su.ToolInfo != nil {
+					if strings.TrimSpace(su.ToolInfo.Name) != "" {
+						rawToolName = strings.TrimSpace(su.ToolInfo.Name)
+					}
+					rawParams = su.ToolInfo.Parameters
 				}
-				cleanName := normalizeAgyToolName(rawToolName)
+				cleanName, effectiveParams := unwrapAgyMCPToolCall(rawToolName, rawParams)
 				recID := fmt.Sprintf("agy-step-%d", su.StepIndex)
 				rec := vault.AIToolCallRecord{
 					ID:        recID,
 					Name:      cleanName,
-					Summary:   summarizeAgyToolCall(cleanName, su.ToolInfo),
+					Summary:   summarizeAgyToolCall(cleanName, effectiveParams),
 					RiskLevel: string(RiskReadOnly),
 					Status:    "running",
 				}
+				if len(bytes.TrimSpace(effectiveParams)) > 0 {
+					rec.Arguments = string(bytes.TrimSpace(effectiveParams))
+				}
 				if su.ToolInfo != nil {
-					if len(su.ToolInfo.Parameters) > 0 {
-						rec.Arguments = string(su.ToolInfo.Parameters)
-					}
 					if su.ToolInfo.Output != "" {
 						rec.Output = truncateStr(vault.RedactSensitiveText(su.ToolInfo.Output), 4000)
 					}
@@ -1076,24 +1137,42 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 				if su.DurationSeconds > 0 {
 					rec.DurationMs = int64(su.DurationSeconds * 1000)
 				}
-				if state == "DONE" && rec.Status == "running" {
-					rec.Status = "completed"
-					if strings.Contains(rec.Output, `"status": "pending_approval"`) || strings.Contains(rec.Output, `"status":"pending_approval"`) {
-						rec.Status = "pending_approval"
-						rec.RiskLevel = string(RiskMutating)
-					} else if strings.Contains(rec.Output, "安全熔断") {
-						rec.Status = "blocked"
-						rec.RiskLevel = string(RiskBlocked)
+				isTerminal := false
+				switch state {
+				case "DONE":
+					isTerminal = true
+					if rec.Status == "running" {
+						rec.Status = "completed"
+						if strings.Contains(rec.Output, `"status": "pending_approval"`) || strings.Contains(rec.Output, `"status":"pending_approval"`) {
+							rec.Status = "pending_approval"
+							rec.RiskLevel = string(RiskMutating)
+						} else if strings.Contains(rec.Output, "安全熔断") {
+							rec.Status = "blocked"
+							rec.RiskLevel = string(RiskBlocked)
+						}
+					}
+				case "ERROR", "FAILED", "CANCELLED", "CANCELED":
+					isTerminal = true
+					if rec.Status == "running" {
+						rec.Status = "error"
 					}
 				}
 
 				if idx, exists := toolIndexByStep[su.StepIndex]; exists {
-					// Preserve arguments if DONE event omitted parameters
-					if rec.Arguments == "" {
-						rec.Arguments = res.ToolCalls[idx].Arguments
+					prev := res.ToolCalls[idx]
+					// Preserve unwrapped MCP tool name, arguments, and summary if DONE event omitted parameters
+					if (rec.Name == "" || rec.Name == "call_mcp_tool") && prev.Name != "" && prev.Name != "call_mcp_tool" {
+						rec.Name = prev.Name
+						if rec.Arguments == "" {
+							rec.Arguments = prev.Arguments
+						}
+						rec.Summary = prev.Summary
 					}
-					if rec.Summary == "" {
-						rec.Summary = res.ToolCalls[idx].Summary
+					if rec.Arguments == "" {
+						rec.Arguments = prev.Arguments
+					}
+					if rec.Summary == "" || rec.Summary == "调用工具 call_mcp_tool" {
+						rec.Summary = prev.Summary
 					}
 					res.ToolCalls[idx] = rec
 				} else {
@@ -1101,7 +1180,7 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 					res.ToolCalls = append(res.ToolCalls, rec)
 				}
 
-				if state == "DONE" {
+				if isTerminal {
 					if req.OnToolResult != nil {
 						req.OnToolResult(rec)
 					}
@@ -1120,6 +1199,7 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 				res.ConversationID = cid
 			}
 			res.Status = strings.TrimSpace(ev.Result.Status)
+			res.FinishedReason = strings.TrimSpace(ev.Result.FinishedReason)
 			res.DurationSeconds = ev.Result.DurationSeconds
 			res.NumTurns = ev.Result.NumTurns
 			res.StructuredOutput = ev.Result.StructuredOutput
@@ -1141,12 +1221,63 @@ func parseAgyStreamJSON(r io.Reader, req AntigravityRunRequest) (*AntigravityRun
 	if err := sc.Err(); err != nil {
 		return res, fmt.Errorf("读取 agy 流式事件失败: %w", err)
 	}
+	if res.Usage == nil && hasStepUsage {
+		res.Usage = finalizeUsage(&stepUsage)
+	}
 	res.Response = strings.TrimSpace(textBuf.String())
 	res.ReasoningContent = strings.TrimSpace(reasonBuf.String())
 	if explicitErr != "" {
 		return res, errors.New(explicitErr)
 	}
 	return res, nil
+}
+
+// unwrapAgyMCPToolCall extracts the inner MCP tool name and arguments when official `agy`
+// emits a wrapped `call_mcp_tool` step (`{"ServerName":"...","ToolName":"...","Arguments":{...}}`).
+func unwrapAgyMCPToolCall(rawToolName string, rawParams json.RawMessage) (string, json.RawMessage) {
+	trimmedName := strings.TrimSpace(rawToolName)
+	lowName := strings.ToLower(trimmedName)
+	if lowName != "call_mcp_tool" && !strings.HasSuffix(lowName, ".call_mcp_tool") {
+		return normalizeAgyToolName(trimmedName), rawParams
+	}
+	if len(bytes.TrimSpace(rawParams)) == 0 {
+		return "call_mcp_tool", rawParams
+	}
+	var wrapper map[string]json.RawMessage
+	if err := json.Unmarshal(rawParams, &wrapper); err != nil || wrapper == nil {
+		return "call_mcp_tool", rawParams
+	}
+	extractStr := func(keys ...string) string {
+		for _, k := range keys {
+			if raw, ok := wrapper[k]; ok && len(raw) > 0 {
+				var s string
+				if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	innerName := extractStr("ToolName", "tool_name", "toolName", "name")
+	if innerName == "" {
+		return "call_mcp_tool", rawParams
+	}
+	cleanName := normalizeAgyToolName(innerName)
+	for _, k := range []string{"Arguments", "arguments", "args"} {
+		if raw, ok := wrapper[k]; ok && len(bytes.TrimSpace(raw)) > 0 {
+			trimmed := bytes.TrimSpace(raw)
+			if len(trimmed) > 0 && trimmed[0] == '"' {
+				var encoded string
+				if json.Unmarshal(trimmed, &encoded) == nil {
+					if candidate := bytes.TrimSpace([]byte(encoded)); len(candidate) > 0 && json.Valid(candidate) {
+						return cleanName, candidate
+					}
+				}
+			}
+			return cleanName, trimmed
+		}
+	}
+	return cleanName, json.RawMessage(`{}`)
 }
 
 func normalizeAgyToolName(raw string) string {
@@ -1164,18 +1295,10 @@ func normalizeAgyToolName(raw string) string {
 	return s
 }
 
-func summarizeAgyToolCall(cleanName string, info *struct {
-	Name       string          `json:"name"`
-	Parameters json.RawMessage `json:"parameters"`
-	Output     string          `json:"output"`
-	Error      *struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-	} `json:"error"`
-}) string {
+func summarizeAgyToolCall(cleanName string, rawParams json.RawMessage) string {
 	var args map[string]any
-	if info != nil && len(info.Parameters) > 0 {
-		_ = json.Unmarshal(info.Parameters, &args)
+	if len(bytes.TrimSpace(rawParams)) > 0 {
+		_ = json.Unmarshal(rawParams, &args)
 	}
 	switch cleanName {
 	case "list_servers":
@@ -1189,6 +1312,8 @@ func summarizeAgyToolCall(cleanName string, info *struct {
 		return "查询服务器监控详情"
 	case "list_alerts":
 		return "查询活跃监控告警"
+	case "list_approvals":
+		return "查询变更审批队列"
 	case "probe_server":
 		if sid, _ := args["server_id"].(string); sid != "" {
 			return fmt.Sprintf("执行无损 SSH 探针 (%s)", sid)
@@ -1239,6 +1364,17 @@ func summarizeAgyToolCall(cleanName string, info *struct {
 		return "回写巡检研判报告"
 	case "claim_patrol":
 		return "认领巡检任务与上下文"
+	case "read_file", "view_file":
+		p, _ := args["Path"].(string)
+		if p == "" {
+			p, _ = args["path"].(string)
+		}
+		if p != "" {
+			return "读取上下文文件 " + filepath.Base(p)
+		}
+		return "读取工作区上下文"
+	case "update_steps":
+		return "更新排障步骤清单"
 	default:
 		if cleanName != "" {
 			return "调用工具 " + cleanName
