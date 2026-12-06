@@ -1090,6 +1090,9 @@ type AIChatSessionSummary struct {
 	PendingApprovalCount         int             `json:"pending_approval_count"`
 	PendingAgentsMDProposalCount int             `json:"pending_agents_md_proposal_count"`
 	CompactionCount              int             `json:"compaction_count"`
+	Running                      bool            `json:"running,omitempty"`
+	RunStartedAt                 *time.Time      `json:"run_started_at,omitempty"`
+	RunKind                      string          `json:"run_kind,omitempty"`
 	CreatedAt                    time.Time       `json:"created_at"`
 	UpdatedAt                    time.Time       `json:"updated_at"`
 }

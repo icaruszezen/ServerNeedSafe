@@ -900,6 +900,9 @@ func (s *Service) runCompactionOnSession(
 
 // CompactSessionNow allows the user to trigger manual rolling compaction or reset the existing summary.
 func (s *Service) CompactSessionNow(ctx context.Context, sessionID string, reset bool) (*vault.AIChatSession, *CompactionInfo, *SessionContextInspection, error) {
+	if s.IsSessionRunning(sessionID) {
+		return nil, nil, nil, ErrSessionRunActive
+	}
 	unlock := s.lockSession(sessionID)
 	defer unlock()
 

@@ -38,6 +38,10 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 	pendingExtPatrols, _ := s.cfg.Store.CountExternalPending()
 	pendingExtApprovals, runningExtApprovals, pendingSessionApprovals := s.cfg.Store.CountApprovalSummary()
 	vulnUnreadHigh := s.cfg.Store.CountUnreadHighVulns()
+	runningAISessions := 0
+	if s.cfg.AI != nil {
+		runningAISessions = s.cfg.AI.CountActiveSessionRuns()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"servers":                    servers,
@@ -54,6 +58,7 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 		"pending_session_approvals":  pendingSessionApprovals,
 		"pending_approvals_total":    pendingExtApprovals + pendingSessionApprovals,
 		"vuln_unread_high":           vulnUnreadHigh,
+		"running_ai_sessions":        runningAISessions,
 	})
 }
 

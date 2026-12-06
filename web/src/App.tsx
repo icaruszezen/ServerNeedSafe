@@ -102,6 +102,7 @@ export const App: React.FC = () => {
   const [activeAlertsByServer, setActiveAlertsByServer] = useState<Record<string, number>>({});
   const [vulnUnreadHighCount, setVulnUnreadHighCount] = useState<number>(0);
   const [patrolUnreadCount, setPatrolUnreadCount] = useState<number>(0);
+  const [runningAISessions, setRunningAISessions] = useState<number>(0);
   const [pendingExternalApprovals, setPendingExternalApprovals] = useState<number>(0);
   const [runningExternalApprovals, setRunningExternalApprovals] = useState<number>(0);
   const [pendingSessionApprovals, setPendingSessionApprovals] = useState<number>(0);
@@ -183,6 +184,7 @@ export const App: React.FC = () => {
     setActiveAlertsByServer({});
     setVulnUnreadHighCount(0);
     setPatrolUnreadCount(0);
+    setRunningAISessions(0);
     setPendingExternalApprovals(0);
     setRunningExternalApprovals(0);
     setPendingSessionApprovals(0);
@@ -220,6 +222,7 @@ export const App: React.FC = () => {
       setActiveAlertsByServer(boot.active_alerts_by_server || {});
       setVulnUnreadHighCount(boot.vuln_unread_high || 0);
       setPatrolUnreadCount(boot.patrol_unread || 0);
+      setRunningAISessions(boot.running_ai_sessions || 0);
       const nextExt = boot.pending_external_approvals || 0;
       const nextRunning = boot.running_external_approvals || 0;
       const nextSess = boot.pending_session_approvals || 0;
@@ -278,6 +281,9 @@ export const App: React.FC = () => {
         setPendingSessionApprovals(nextSess);
         if (typeof res.patrol_unread === 'number') {
           setPatrolUnreadCount(res.patrol_unread);
+        }
+        if (typeof res.running_ai_sessions === 'number') {
+          setRunningAISessions(res.running_ai_sessions);
         }
       } catch {
         // Ignore transient network errors during background polling
@@ -796,9 +802,13 @@ export const App: React.FC = () => {
             <span className="nav-item-left">
               <Bot size={16} /> AI 智能运维
             </span>
-            {patrolUnreadCount > 0 && (
+            {patrolUnreadCount > 0 ? (
               <span className="nav-badge danger">{patrolUnreadCount}</span>
-            )}
+            ) : runningAISessions > 0 ? (
+              <span className="nav-badge live" title={`${runningAISessions} 个 AI 排障会话正在后台运行`}>
+                {runningAISessions}
+              </span>
+            ) : null}
           </button>
 
           <button
@@ -1077,6 +1087,7 @@ export const App: React.FC = () => {
             onOpenApprovals={handleOpenApprovals}
             onOpenQQBotNotifications={handleOpenQQBotNotifications}
             onApprovalsMutated={() => void refreshApprovalSummary(false)}
+            onRunningSessionsChange={setRunningAISessions}
             onBadgeChange={setPatrolUnreadCount}
             onRefreshWorkspace={loadWorkspaceData}
             onNotify={notify}

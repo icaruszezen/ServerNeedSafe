@@ -16,6 +16,7 @@ import type {
   AIProviderView,
   AIReasoningEffort,
   AIRunbook,
+  AISessionRunSnapshot,
   AIStreamEvent,
   AITokenUsage,
   AppSettings,
@@ -171,22 +172,10 @@ function parseFilenameFromHeaders(res: Response, fallback: string): string {
   return match?.[1] || fallback;
 }
 
-async function postSSEStream(
-  path: string,
-  payload: Record<string, unknown>,
-  onEvent: (ev: AIStreamEvent) => void,
-  signal?: AbortSignal
+async function readSSEStream(
+  res: Response,
+  onEvent: (ev: AIStreamEvent) => void
 ): Promise<void> {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify(payload),
-    credentials: 'same-origin',
-    signal,
-  });
   if (!res.ok) {
     await parseErrorResponse(res);
   }
@@ -231,6 +220,41 @@ async function postSSEStream(
   } finally {
     reader.releaseLock();
   }
+}
+
+async function postSSEStream(
+  path: string,
+  payload: Record<string, unknown>,
+  onEvent: (ev: AIStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(payload),
+    credentials: 'same-origin',
+    signal,
+  });
+  await readSSEStream(res, onEvent);
+}
+
+async function getSSEStream(
+  path: string,
+  onEvent: (ev: AIStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch(path, {
+    method: 'GET',
+    headers: {
+      Accept: 'text/event-stream',
+    },
+    credentials: 'same-origin',
+    signal,
+  });
+  await readSSEStream(res, onEvent);
 }
 
 // ============================================================================
@@ -1090,7 +1114,10 @@ export const api = {
   }) => requestJSON<{ session: AIChatSession }>('POST', '/api/ai/sessions', payload),
 
   getAISession: (id: string) =>
-    requestJSON<{ session: AIChatSession }>('GET', `/api/ai/sessions/${encodeURIComponent(id)}`),
+    requestJSON<{ session: AIChatSession; active_run?: AISessionRunSnapshot }>(
+      'GET',
+      `/api/ai/sessions/${encodeURIComponent(id)}`
+    ),
 
   updateAISessionMode: (
     id: string,
@@ -1118,6 +1145,48 @@ export const api = {
       compaction: CompactionInfo;
       context: SessionContextInspection;
     }>('POST', `/api/ai/sessions/${encodeURIComponent(id)}/compact`, { reset }),
+
+  startAIChat: (
+    sessionId: string,
+    payload: {
+      message: string;
+      server_ids?: string[];
+      mode?: AIExecutionMode;
+      terminal_context?: string;
+    }
+  ) =>
+    requestJSON<{ ok: boolean; session: AIChatSession; run: AISessionRunSnapshot }>(
+      'POST',
+      '/api/ai/chat/start',
+      {
+        session_id: sessionId,
+        ...payload,
+      }
+    ),
+
+  startAIApproval: (sessionId: string, approvalId: string, approve: boolean) =>
+    requestJSON<{ ok: boolean; session: AIChatSession; run: AISessionRunSnapshot }>(
+      'POST',
+      '/api/ai/approval/start',
+      {
+        session_id: sessionId,
+        approval_id: approvalId,
+        approve,
+      }
+    ),
+
+  attachAISessionStream: (
+    sessionId: string,
+    onEvent: (ev: AIStreamEvent) => void,
+    signal?: AbortSignal
+  ) => getSSEStream(`/api/ai/sessions/${encodeURIComponent(sessionId)}/stream`, onEvent, signal),
+
+  stopAISessionRun: (sessionId: string) =>
+    requestJSON<{ ok: boolean; stopped: boolean }>(
+      'POST',
+      `/api/ai/sessions/${encodeURIComponent(sessionId)}/stop`,
+      {}
+    ),
 
   streamAIChat: (
     sessionId: string,

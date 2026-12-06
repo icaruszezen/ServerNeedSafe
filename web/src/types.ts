@@ -291,6 +291,7 @@ export interface WorkspaceBootstrapResponse {
   pending_session_approvals?: number;
   pending_approvals_total?: number;
   vuln_unread_high?: number;
+  running_ai_sessions?: number;
 }
 
 export interface TerminalReadyInfo {
@@ -1218,6 +1219,7 @@ export interface ApprovalSummaryResponse {
   pending_session_count: number;
   pending_total: number;
   patrol_unread: number;
+  running_ai_sessions?: number;
 }
 
 export interface AgentsMDConfig {
@@ -1365,6 +1367,23 @@ export interface AIChatMessage {
   timestamp: string;
 }
 
+export interface AISessionRunSnapshot {
+  run_id: string;
+  session_id: string;
+  kind: 'chat' | 'approval' | string;
+  status: 'running' | 'completed' | 'cancelled' | 'error' | string;
+  engine?: string;
+  started_at: string;
+  updated_at: string;
+  finished_at?: string;
+  user_message?: string;
+  delta?: string;
+  reasoning?: string;
+  tools?: AIToolCallRecord[];
+  error?: string;
+  cancelled?: boolean;
+}
+
 export interface AIChatSessionSummary {
   id: string;
   title: string;
@@ -1376,6 +1395,9 @@ export interface AIChatSessionSummary {
   pending_approval_count: number;
   pending_agents_md_proposal_count?: number;
   compaction_count?: number;
+  running?: boolean;
+  run_started_at?: string;
+  run_kind?: 'chat' | 'approval' | string;
   updated_at: string;
 }
 
@@ -1509,10 +1531,12 @@ export interface AIOverviewResponse {
   memories: AIMemoryEntry[];
   runbooks: AIRunbook[];
   sessions: AIChatSessionSummary[];
+  active_runs?: AISessionRunSnapshot[];
 }
 
 export interface AIStreamEvent {
   type:
+    | 'run_snapshot'
     | 'delta'
     | 'reasoning_delta'
     | 'tool_start'
@@ -1537,6 +1561,8 @@ export interface AIStreamEvent {
   agents_md_proposal?: AIAgentsMDProposal;
   compaction?: CompactionInfo;
   session?: AIChatSession;
+  run?: AISessionRunSnapshot;
+  cancelled?: boolean;
   error?: string;
 }
 

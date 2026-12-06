@@ -16,9 +16,18 @@ import { api } from '../api';
 import type {
   AIChatSession,
   AIExecutionMode,
-  AIToolCallRecord,
+  AISessionRunSnapshot,
+  AIStreamEvent,
   SessionContextInspection,
 } from '../types';
+import {
+  applyStreamEvent,
+  computeRunElapsedSec,
+  createIdleStreamState,
+  formatRunElapsed,
+  hydrateFromRunSnapshot,
+  type LiveSessionStreamState,
+} from '../utils/aiSessionStream';
 import {
   AgentsMDProposalCard,
   CompactionDivider,
@@ -67,67 +76,202 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   const [mode, setMode] = useState<AIExecutionMode>('standard');
   const [attachPtyContext, setAttachPtyContext] = useState(true);
   const [input, setInput] = useState('');
-  const [streaming, setStreaming] = useState(false);
-  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
-  const [streamError, setStreamError] = useState('');
   const [pendingUserMessage, setPendingUserMessage] = useState('');
-  const [streamDelta, setStreamDelta] = useState('');
-  const [streamReasoning, setStreamReasoning] = useState('');
-  const [streamTools, setStreamTools] = useState<AIToolCallRecord[]>([]);
+  const [startingRun, setStartingRun] = useState(false);
+  const [stoppingRun, setStoppingRun] = useState(false);
+  const [liveStream, setLiveStream] = useState<LiveSessionStreamState>(() =>
+    createIdleStreamState()
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [contextInspection, setContextInspection] = useState<SessionContextInspection | null>(null);
   const [showInspector, setShowInspector] = useState(false);
   const [loadingContext, setLoadingContext] = useState(false);
   const [compacting, setCompacting] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const streamAbortRef = useRef<AbortController | null>(null);
-  const syncedErrorInTurnRef = useRef<boolean>(false);
+  const sessionIdRef = useRef<string>('');
+  const liveStreamRef = useRef<LiveSessionStreamState>(liveStream);
+  const viewStreamAbortRef = useRef<AbortController | null>(null);
+  const viewTokenRef = useRef<number>(0);
+
+  sessionIdRef.current = session?.id || '';
+  liveStreamRef.current = liveStream;
+
+  const streaming = liveStream.streaming;
+  const streamError = liveStream.streamError;
+  const streamDelta = liveStream.delta;
+  const streamReasoning = liveStream.reasoning;
+  const streamTools = liveStream.tools;
+  const streamElapsedSec = computeRunElapsedSec(liveStream.startedAt, nowMs);
+
+  const updateLiveStream = useCallback((next: LiveSessionStreamState) => {
+    liveStreamRef.current = next;
+    setLiveStream(next);
+  }, []);
+
+  const detachViewStream = useCallback(
+    (preserveError = '') => {
+      viewTokenRef.current += 1;
+      if (viewStreamAbortRef.current) {
+        viewStreamAbortRef.current.abort();
+        viewStreamAbortRef.current = null;
+      }
+      setStoppingRun(false);
+      setPendingUserMessage('');
+      updateLiveStream(createIdleStreamState(preserveError));
+    },
+    [updateLiveStream]
+  );
 
   useEffect(() => {
-    if (!streaming) {
-      setStreamElapsedSec(0);
-      return;
-    }
-    setStreamElapsedSec(0);
+    if (!streaming) return;
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
-      setStreamElapsedSec((prev) => prev + 1);
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
   }, [streaming]);
 
-  const formatElapsed = (sec: number) => {
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}m ${s}s`;
-  };
+  const refreshContext = useCallback(
+    async (sid?: string) => {
+      const targetId = sid ?? sessionIdRef.current;
+      if (!targetId) {
+        setContextInspection(null);
+        return;
+      }
+      setLoadingContext(true);
+      try {
+        const { context } = await api.inspectAISessionContext(targetId);
+        if (sessionIdRef.current === targetId) {
+          setContextInspection(context);
+        }
+      } catch {
+        // ignore transient
+      } finally {
+        setLoadingContext(false);
+      }
+    },
+    []
+  );
 
-  const refreshContext = useCallback(async (sid?: string) => {
-    const targetId = sid ?? session?.id;
-    if (!targetId) {
-      setContextInspection(null);
-      return;
-    }
-    setLoadingContext(true);
-    try {
-      const { context } = await api.inspectAISessionContext(targetId);
-      setContextInspection(context);
-    } catch {
-      // ignore transient
-    } finally {
-      setLoadingContext(false);
-    }
-  }, [session?.id]);
+  const attachToSessionRun = useCallback(
+    async (sessionId: string, initialRun?: AISessionRunSnapshot, retryAttempt = 0) => {
+      if (!sessionId) return;
+      detachViewStream();
+      const token = viewTokenRef.current;
+      const ac = new AbortController();
+      viewStreamAbortRef.current = ac;
+
+      const initialState = initialRun
+        ? hydrateFromRunSnapshot(initialRun)
+        : {
+            ...createIdleStreamState(),
+            streaming: true,
+            startedAt: new Date().toISOString(),
+          };
+      updateLiveStream(initialState);
+      setNowMs(Date.now());
+
+      let reachedTerminal = false;
+      const onEvent = (ev: AIStreamEvent) => {
+        if (viewTokenRef.current !== token || sessionIdRef.current !== sessionId) return;
+        const transition = applyStreamEvent(liveStreamRef.current, ev, 'terminal');
+        updateLiveStream(transition.nextState);
+        if (transition.syncedSession) {
+          setSession(transition.syncedSession);
+          setPendingUserMessage('');
+        }
+        if (transition.notice) {
+          onNotify(transition.notice);
+        }
+        if (transition.completed) {
+          reachedTerminal = true;
+          setStoppingRun(false);
+        }
+      };
+
+      try {
+        await api.attachAISessionStream(sessionId, onEvent, ac.signal);
+        if (viewTokenRef.current !== token || sessionIdRef.current !== sessionId) return;
+        if (viewStreamAbortRef.current === ac) {
+          viewStreamAbortRef.current = null;
+        }
+        setStoppingRun(false);
+        if (!reachedTerminal) {
+          updateLiveStream(createIdleStreamState(liveStreamRef.current.streamError));
+        }
+        try {
+          const detail = await api.getAISession(sessionId);
+          if (viewTokenRef.current === token && sessionIdRef.current === sessionId) {
+            setSession(detail.session);
+            if (detail.active_run?.status === 'running' && retryAttempt < 3) {
+              void attachToSessionRun(sessionId, detail.active_run, retryAttempt + 1);
+              return;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        onApprovalMutated?.();
+      } catch (err: any) {
+        if (
+          ac.signal.aborted ||
+          err?.name === 'AbortError' ||
+          viewTokenRef.current !== token ||
+          sessionIdRef.current !== sessionId
+        ) {
+          // Pure local viewer detach (terminal tab switch or drawer close): backend keeps running!
+          return;
+        }
+        if (viewStreamAbortRef.current === ac) {
+          viewStreamAbortRef.current = null;
+        }
+        try {
+          const detail = await api.getAISession(sessionId);
+          if (viewTokenRef.current !== token || sessionIdRef.current !== sessionId) return;
+          setSession(detail.session);
+          if (detail.active_run?.status === 'running' && retryAttempt < 3) {
+            updateLiveStream(hydrateFromRunSnapshot(detail.active_run));
+            window.setTimeout(() => {
+              if (viewTokenRef.current === token && sessionIdRef.current === sessionId) {
+                void attachToSessionRun(sessionId, detail.active_run, retryAttempt + 1);
+              }
+            }, 1000);
+            return;
+          }
+          setStoppingRun(false);
+          updateLiveStream(createIdleStreamState());
+          onApprovalMutated?.();
+        } catch {
+          if (viewTokenRef.current !== token || sessionIdRef.current !== sessionId) return;
+          setStoppingRun(false);
+          const msg = err?.message || '终端副驾驶实时流连接中断';
+          onNotify(msg);
+          updateLiveStream(
+            createIdleStreamState(liveStreamRef.current.syncedErrorInTurn ? '' : msg)
+          );
+        }
+      }
+    },
+    [detachViewStream, onApprovalMutated, onNotify, updateLiveStream]
+  );
 
   const loadBoundSession = useCallback(async () => {
+    const loadToken = viewTokenRef.current;
     try {
       const ov = await api.getAIOverview('terminal');
+      if (viewTokenRef.current !== loadToken) return;
       setHasProvider((ov.providers || []).length > 0 || Boolean(ov.antigravity_cli?.enabled));
       if (preferredSessionId) {
         try {
           const detail = await api.getAISession(preferredSessionId);
+          if (viewTokenRef.current !== loadToken) return;
           if (detail.session) {
+            sessionIdRef.current = detail.session.id;
             setSession(detail.session);
             setMode(detail.session.mode || 'standard');
+            if (detail.active_run?.status === 'running') {
+              void attachToSessionRun(detail.session.id, detail.active_run);
+            }
             return;
           }
         } catch {
@@ -139,32 +283,34 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
       );
       if (matched) {
         const detail = await api.getAISession(matched.id);
+        if (viewTokenRef.current !== loadToken) return;
+        sessionIdRef.current = detail.session.id;
         setSession(detail.session);
         setMode(detail.session.mode || 'standard');
+        if (detail.active_run?.status === 'running') {
+          void attachToSessionRun(detail.session.id, detail.active_run);
+        }
       } else {
+        sessionIdRef.current = '';
         setSession(null);
         setMode(ov.default_mode || 'standard');
       }
     } catch {
       // ignore transient
     }
-  }, [serverId, preferredSessionId, preferredSessionNonce]);
+  }, [attachToSessionRun, serverId, preferredSessionId, preferredSessionNonce]);
 
   useEffect(() => {
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
-    setStreaming(false);
-    setStreamError('');
-    setPendingUserMessage('');
-    setStreamDelta('');
-    setStreamReasoning('');
-    setStreamTools([]);
+    // Switching servers or closing the drawer ONLY detaches the local SSE viewer;
+    // any running terminal copilot turn keeps running safely on the backend!
+    detachViewStream();
     void loadBoundSession();
     return () => {
-      streamAbortRef.current?.abort();
-      streamAbortRef.current = null;
+      viewTokenRef.current += 1;
+      viewStreamAbortRef.current?.abort();
+      viewStreamAbortRef.current = null;
     };
-  }, [loadBoundSession]);
+  }, [detachViewStream, loadBoundSession]);
 
   useEffect(() => {
     if (session?.id) {
@@ -179,7 +325,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   }, [session?.messages.length, streamDelta, streamReasoning, streamTools.length, streamError]);
 
   const startFreshSession = async () => {
-    setStreamError('');
+    detachViewStream();
     try {
       const res = await api.createAISession({
         title: `终端副驾驶 · ${serverName}`,
@@ -187,6 +333,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
         server_ids: [serverId],
         mode,
       });
+      sessionIdRef.current = res.session.id;
       setSession(res.session);
       return res.session;
     } catch (err: any) {
@@ -196,7 +343,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
   };
 
   const handleCompact = async (reset = false) => {
-    if (!session || compacting) return;
+    if (!session || compacting || streaming) return;
     setCompacting(true);
     try {
       const res = await api.compactAISession(session.id, reset);
@@ -216,91 +363,9 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
     }
   };
 
-  const handleStreamEvent = useCallback(
-    (ev: any) => {
-      switch (ev.type) {
-        case 'delta':
-          if (ev.delta) setStreamDelta((prev) => prev + ev.delta);
-          break;
-        case 'reasoning_delta':
-          if (ev.reasoning_delta) setStreamReasoning((prev) => prev + ev.reasoning_delta);
-          break;
-        case 'tool_start':
-          if (ev.tool) {
-            setStreamTools((prev) => {
-              const i = prev.findIndex((t) => t.id === ev.tool.id);
-              if (i >= 0) {
-                const cp = [...prev];
-                cp[i] = ev.tool;
-                return cp;
-              }
-              return [...prev, ev.tool];
-            });
-          }
-          break;
-        case 'tool_result':
-          if (ev.tool) {
-            setStreamTools((prev) => {
-              const i = prev.findIndex((t) => t.id === ev.tool.id);
-              if (i >= 0) {
-                const cp = [...prev];
-                cp[i] = ev.tool;
-                return cp;
-              }
-              return [...prev, ev.tool];
-            });
-          }
-          break;
-        case 'memory_updated':
-          if (ev.memory) onNotify(`AI 已自动更新「${ev.memory.server_name}」主机画像`);
-          break;
-        case 'memory_saved':
-          if (ev.memory_entry) onNotify(`已沉淀长期运维记忆《${ev.memory_entry.title}》`);
-          break;
-        case 'runbook_proposed':
-          if (ev.proposal) onNotify(`AI 已提炼排障技能草案《${ev.proposal.title}》`);
-          break;
-        case 'agents_md_proposed':
-          if (ev.agents_md_proposal) {
-            onNotify(`AI 提议修订全局 AGENTS.md：《${ev.agents_md_proposal.summary}》`);
-          }
-          break;
-        case 'context_compacted':
-          if (ev.compaction?.triggered) {
-            onNotify(`终端副驾驶已自动无损压缩前 ${ev.compaction.compacted_until_count} 条历史`);
-          }
-          break;
-        case 'session_sync':
-          if (ev.session) {
-            const msgs = ev.session.messages || [];
-            const lastMsg = msgs[msgs.length - 1];
-            if (lastMsg?.role === 'assistant' && lastMsg?.is_error) {
-              syncedErrorInTurnRef.current = true;
-              setStreamError('');
-            }
-            setSession(ev.session);
-            setPendingUserMessage('');
-            setStreamDelta('');
-            setStreamReasoning('');
-            setStreamTools([]);
-          }
-          break;
-        case 'error':
-          if (ev.error) {
-            onNotify(ev.error);
-            if (!syncedErrorInTurnRef.current) {
-              setStreamError(ev.error);
-            }
-          }
-          break;
-      }
-    },
-    [onNotify]
-  );
-
   const sendCopilotPrompt = async (overrideMsg?: string, forceAttachPty = false) => {
     const text = (overrideMsg ?? input).trim();
-    if (!text || streaming) return;
+    if (!text || streaming || startingRun) return;
     if (!hasProvider) {
       onNotify('请先启用 Antigravity CLI 无头运行时或配置大模型 API');
       onNavigateAIConfig();
@@ -314,88 +379,110 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
     }
 
     if (!overrideMsg) setInput('');
-    syncedErrorInTurnRef.current = false;
-    setStreamError('');
+    setStartingRun(true);
     setPendingUserMessage(text);
-    setStreaming(true);
-    setStreamDelta('');
-    setStreamReasoning('');
-    setStreamTools([]);
+    updateLiveStream(createIdleStreamState());
 
+    const targetSessionId = cur.id;
     const ptyText = attachPtyContext || forceAttachPty ? getTerminalContext() : '';
-    const ac = new AbortController();
-    streamAbortRef.current = ac;
 
     try {
-      await api.streamAIChat(
-        cur.id,
-        {
-          message: text,
-          server_ids: [serverId],
-          mode,
-          terminal_context: ptyText || undefined,
-        },
-        handleStreamEvent,
-        ac.signal
-      );
-      onApprovalMutated?.();
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        onNotify('已停止终端副驾驶本次生成');
+      const res = await api.startAIChat(targetSessionId, {
+        message: text,
+        server_ids: [serverId],
+        mode,
+        terminal_context: ptyText || undefined,
+      });
+      if (sessionIdRef.current === res.session.id) {
+        setSession(res.session);
+        setPendingUserMessage('');
+        void attachToSessionRun(res.session.id, res.run);
       } else {
-        const msg = err?.message || '终端副驾驶响应中断';
-        onNotify(msg);
-        if (!syncedErrorInTurnRef.current) {
-          setStreamError(msg);
-        }
+        setPendingUserMessage('');
       }
-      await loadBoundSession();
-      onApprovalMutated?.();
-    } finally {
-      if (streamAbortRef.current === ac) {
-        streamAbortRef.current = null;
-      }
-      setStreaming(false);
+    } catch (err: any) {
       setPendingUserMessage('');
-      setStreamDelta('');
-      setStreamReasoning('');
-      setStreamTools([]);
+      if (err?.code === 'SESSION_BUSY') {
+        onNotify(err?.message || '终端副驾驶正在运行中，已重新连接实时输出');
+        if (sessionIdRef.current === targetSessionId) {
+          try {
+            const detail = await api.getAISession(targetSessionId);
+            setSession(detail.session);
+            if (detail.active_run?.status === 'running') {
+              void attachToSessionRun(targetSessionId, detail.active_run);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      const msg = err?.message || '终端副驾驶启动失败';
+      onNotify(msg);
+      if (sessionIdRef.current === targetSessionId) {
+        updateLiveStream(createIdleStreamState(msg));
+      }
+    } finally {
+      setStartingRun(false);
     }
   };
 
   const handleApproval = async (approvalId: string, approve: boolean) => {
-    if (!session || streaming) return;
-    syncedErrorInTurnRef.current = false;
-    setStreamError('');
-    setStreaming(true);
-    setStreamDelta('');
-    setStreamReasoning('');
-    setStreamTools([]);
-    const ac = new AbortController();
-    streamAbortRef.current = ac;
+    if (!session || streaming || startingRun) return;
+    const sessId = session.id;
+    setStartingRun(true);
+    updateLiveStream(createIdleStreamState());
     try {
-      await api.streamAIApproval(session.id, approvalId, approve, handleStreamEvent, ac.signal);
+      const res = await api.startAIApproval(sessId, approvalId, approve);
+      if (sessionIdRef.current === sessId) {
+        setSession(res.session);
+        void attachToSessionRun(sessId, res.run);
+      }
       onApprovalMutated?.();
     } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        onNotify('已停止本次生成');
-      } else {
-        const msg = err?.message || '审批执行失败';
-        onNotify(msg);
-        if (!syncedErrorInTurnRef.current) {
-          setStreamError(msg);
+      if (err?.code === 'SESSION_BUSY') {
+        onNotify(err?.message || '终端副驾驶当前正在运行中，已重新连接实时输出');
+        if (sessionIdRef.current === sessId) {
+          try {
+            const detail = await api.getAISession(sessId);
+            setSession(detail.session);
+            if (detail.active_run?.status === 'running') {
+              void attachToSessionRun(sessId, detail.active_run);
+            }
+          } catch {
+            // ignore
+          }
         }
+        return;
+      }
+      const msg = err?.message || '审批执行失败';
+      onNotify(msg);
+      if (sessionIdRef.current === sessId) {
+        updateLiveStream(createIdleStreamState(msg));
       }
       await loadBoundSession();
       onApprovalMutated?.();
     } finally {
-      if (streamAbortRef.current === ac) {
-        streamAbortRef.current = null;
+      setStartingRun(false);
+    }
+  };
+
+  const handleStopCopilot = async () => {
+    const sid = sessionIdRef.current;
+    if (!sid || !liveStreamRef.current.streaming || stoppingRun) return;
+    setStoppingRun(true);
+    try {
+      const res = await api.stopAISessionRun(sid);
+      if (!res.stopped && sessionIdRef.current === sid) {
+        detachViewStream();
+        const detail = await api.getAISession(sid);
+        if (sessionIdRef.current === sid) {
+          setSession(detail.session);
+        }
       }
-      setStreaming(false);
-      setStreamDelta('');
-      setStreamReasoning('');
-      setStreamTools([]);
+    } catch (err: any) {
+      setStoppingRun(false);
+      onNotify(err?.message || '停止终端副驾驶生成失败');
     }
   };
 
@@ -433,7 +520,9 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                 className={`ai-mode-pill copilot-mode-pill ${m === 'autonomous' ? 'autonomous' : ''} ${
                   mode === m ? 'active' : ''
                 }`}
+                disabled={streaming || startingRun}
                 onClick={async () => {
+                  if (streaming || startingRun) return;
                   setMode(m);
                   if (session) {
                     try {
@@ -473,7 +562,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
             <button
               type="button"
               className="btn btn-ghost btn-sm btn-icon"
-              disabled={compacting || streaming}
+              disabled={compacting || streaming || startingRun}
               onClick={() => void handleCompact(false)}
               title="无损滚动压缩当前副驾驶会话历史"
             >
@@ -516,7 +605,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           <button
             type="button"
             className="ai-quick-prompt-btn"
-            disabled={streaming}
+            disabled={streaming || startingRun}
             onClick={() =>
               void sendCopilotPrompt(
                 '请分析当前终端最近输出中的报错或异常原因，并给出精确的修复命令。',
@@ -530,7 +619,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           <button
             type="button"
             className="ai-quick-prompt-btn"
-            disabled={streaming}
+            disabled={streaming || startingRun}
             onClick={() =>
               void sendCopilotPrompt('请探测该主机的实时负载、监听端口与异常进程，给出健康小结。')
             }
@@ -674,7 +763,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                         <HITLApprovalCard
                           key={ap.id}
                           approval={ap}
-                          busy={streaming}
+                          busy={streaming || startingRun}
                           onDecide={(id, ok) => void handleApproval(id, ok)}
                           onInjectTerminal={(cmd) => {
                             onInjectCommand(cmd);
@@ -704,7 +793,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                 <div key={ap.id} className="ai-msg-row assistant">
                   <HITLApprovalCard
                     approval={ap}
-                    busy={streaming}
+                    busy={streaming || startingRun}
                     onDecide={(id, ok) => void handleApproval(id, ok)}
                     onInjectTerminal={(cmd) => {
                       onInjectCommand(cmd);
@@ -719,7 +808,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
               <AgentsMDProposalCard
                 key={prop.id}
                 proposal={prop}
-                busy={streaming}
+                busy={streaming || startingRun}
                 onResolve={async (id, accept) => {
                   try {
                     await api.resolveAgentsMDProposal(id, accept);
@@ -736,7 +825,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
               <RunbookProposalCard
                 key={prop.id}
                 proposal={prop}
-                busy={streaming}
+                busy={streaming || startingRun}
                 onResolve={async (id, accept, sync) => {
                   try {
                     await api.resolveRunbookProposal(id, accept, sync);
@@ -777,17 +866,17 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                     <FormattedMarkdownText text={streamDelta} />
                   ) : streamReasoning ? (
                     <span style={{ color: 'var(--text-muted)' }}>
-                      思考完成，正在生成回答（已耗时 {formatElapsed(streamElapsedSec)}）...
+                      思考完成，正在生成回答（已耗时 {formatRunElapsed(streamElapsedSec)}）...
                     </span>
                   ) : streamTools.length > 0 ? (
                     <span style={{ color: 'var(--text-muted)' }}>
                       正在深度推理与取证中（已执行 {streamTools.length} 步工具 · 已耗时{' '}
-                      {formatElapsed(streamElapsedSec)}）...
+                      {formatRunElapsed(streamElapsedSec)}）...
                     </span>
                   ) : (
                     <span style={{ color: 'var(--text-muted)' }}>
                       正在分析终端上下文
-                      {streamElapsedSec > 0 ? `（已耗时 ${formatElapsed(streamElapsedSec)}）` : ''}...
+                      {streamElapsedSec > 0 ? `（已耗时 ${formatRunElapsed(streamElapsedSec)}）` : ''}...
                     </span>
                   )}
                 </div>
@@ -804,7 +893,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
                     type="button"
                     className="btn btn-ghost btn-sm"
                     style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
-                    onClick={() => setStreamError('')}
+                    onClick={() => updateLiveStream({ ...liveStreamRef.current, streamError: '' })}
                     aria-label="关闭错误提示"
                   >
                     <X size={13} />
@@ -839,7 +928,8 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
             style={{ color: 'var(--danger-text)' }}
             title="停止本次生成"
             aria-label="停止本次生成"
-            onClick={() => streamAbortRef.current?.abort()}
+            disabled={stoppingRun}
+            onClick={() => void handleStopCopilot()}
           >
             <Square size={12} />
           </button>
@@ -847,7 +937,7 @@ export const TerminalCopilotPanel: React.FC<TerminalCopilotPanelProps> = ({
           <button
             type="submit"
             className="btn btn-primary btn-sm copilot-composer-send"
-            disabled={!input.trim()}
+            disabled={!input.trim() || startingRun}
           >
             <Send size={13} />
           </button>
