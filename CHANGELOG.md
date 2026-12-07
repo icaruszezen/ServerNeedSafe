@@ -3,6 +3,48 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.12.0 (2026-12-07)
+
+## 中文更新说明
+
+> AI 排障任务现在可在 SSE 断开或切换会话后继续运行，并支持按会话恢复进度、重连和主动停止。
+
+### ✨ AI 运维后台运行与会话切换
+- AI 对话和审批续跑不再绑定 SSE/HTTP 请求的生命周期；断开连接、切换会话或离开页面不会中止后台排障任务，可在之后重新连接并继续接收进度。(#43)
+- 增加按会话追踪运行状态、恢复运行快照及续接实时事件的能力，并支持多个会话并行运行。(#43)
+- 新增 `POST /api/ai/chat/start`、`POST /api/ai/approval/start`、`GET /api/ai/sessions/{id}/stream` 和 `POST /api/ai/sessions/{id}/stop`；原有流式接口保持向后兼容。(#43)
+- AI 运维中心与终端 AI 副驾驶支持后台任务状态跟踪、断线重连及显式停止，让用户切换会话或终端标签时无需中断排障。(#43)
+
+### 🐛 稳定性与运行状态
+- 同一会话已有任务运行时，重复发起对话、修改配置或手动压缩会明确返回 `409 SESSION_BUSY`，避免并发操作冲突。(#43)
+- 删除运行中的会话时会取消并等待任务退出，避免后台写入导致会话被重新创建；手动停止也会正确保存已生成内容并标记为中止。(#43)
+- 在 AI 概览、会话详情、工作区初始化及审批摘要中提供运行状态和活动任务信息，便于掌握后台排障情况。(#43)
+
+---
+
+## English Release Notes
+
+> AI troubleshooting runs can now continue across SSE disconnects and session switches, with per-session recovery, reconnection, and explicit stop controls.
+
+### ✨ Background AI Ops and Session Switching
+- AI chats and approval continuations are no longer tied to the lifetime of an SSE/HTTP request. Runs continue in the background when a connection drops, a session changes, or the user leaves the page, and can be reattached to later. (#43)
+- Added per-session run tracking, snapshot recovery, and seamless continuation of live events, with support for concurrent runs across multiple sessions. (#43)
+- Added `POST /api/ai/chat/start`, `POST /api/ai/approval/start`, `GET /api/ai/sessions/{id}/stream`, and `POST /api/ai/sessions/{id}/stop`; the existing streaming endpoints remain backward-compatible. (#43)
+- The AI Ops Center and Terminal AI Copilot now track background runs, reconnect after disconnections, and provide explicit stop controls, so switching sessions or terminal tabs no longer interrupts troubleshooting. (#43)
+
+### 🐛 Reliability and Run Status
+- Attempts to start another chat, change configuration, or manually compact a session with an active run now return `409 SESSION_BUSY`, preventing conflicting operations. (#43)
+- Deleting a session with an active run cancels and waits for the run to exit, preventing background writes from recreating it; manual stops now correctly save generated content and mark the run as stopped. (#43)
+- AI overview, session details, workspace bootstrap, and approval summaries now expose run status and active-run information for better visibility into background troubleshooting. (#43)
+
+---
+
+### Included Changes / 包含的变更
+
+- #43 fix(aiops): decouple AI troubleshooting runs from SSE disconnects and support background session switching (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.11.1...v2.12.0
+
 ## v2.11.1 (2026-12-02)
 
 ## 中文更新说明
