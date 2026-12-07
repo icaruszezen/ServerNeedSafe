@@ -251,6 +251,9 @@ func (s *Service) runAntigravityChatTurn(
 	}
 
 	if runErr != nil {
+		if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+			return runErr
+		}
 		// Preserve any completed/in-flight tool traces, partial response, and a durable error notice
 		// in the conversation timeline so a timeout or CLI failure never leaves the chat blank.
 		var toolCalls []vault.AIToolCallRecord
@@ -307,8 +310,15 @@ func (s *Service) runAntigravityChatTurn(
 			}
 		} else if len(newApprovals) > 0 || (res != nil && res.ConversationID != "") {
 			_ = s.store.SaveAISession(*sess)
+			emit(StreamEvent{Type: "session_sync", Session: sess, Usage: usage})
+		} else {
+			emit(StreamEvent{Type: "session_sync", Session: sess, Usage: usage})
 		}
 		return runErr
+	}
+
+	if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+		return ctx.Err()
 	}
 
 	assistantText := strings.TrimSpace(res.Response)

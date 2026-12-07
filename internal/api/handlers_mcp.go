@@ -194,12 +194,17 @@ func (s *Server) handleListUnifiedApprovals(w http.ResponseWriter, r *http.Reque
 		}
 		pendingExt, runningExt, pendingSess := s.cfg.Store.CountApprovalSummary()
 		_, patrolUnread, _ := s.cfg.Store.ListPatrolRecords(1, false)
+		runningAISessions := 0
+		if s.cfg.AI != nil {
+			runningAISessions = s.cfg.AI.CountActiveSessionRuns()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"pending_external_count": pendingExt,
 			"running_external_count": runningExt,
 			"pending_session_count":  pendingSess,
 			"pending_total":          pendingExt + pendingSess,
 			"patrol_unread":          patrolUnread,
+			"running_ai_sessions":    runningAISessions,
 		})
 		return
 	}

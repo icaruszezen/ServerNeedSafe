@@ -32,12 +32,23 @@ import {
   type AIExecutionMode,
   type AIOverviewResponse,
   type AIRunbook,
-  type AIToolCallRecord,
+  type AISessionRunSnapshot,
+  type AIStreamEvent,
   type PatrolAnalysisMode,
   type PatrolRecord,
   type ServerView,
   type SessionContextInspection,
 } from '../types';
+import {
+  applyStreamEvent,
+  computeRunElapsedSec,
+  createIdleStreamState,
+  detectCompletedBackgroundSessions,
+  formatRunElapsed,
+  hydrateFromRunSnapshot,
+  patchSessionListRunning,
+  type LiveSessionStreamState,
+} from '../utils/aiSessionStream';
 import {
   AgentsMDProposalCard,
   CompactionDivider,
@@ -77,6 +88,7 @@ interface AIOpsCenterProps {
   onOpenApprovals?: () => void;
   onOpenQQBotNotifications?: () => void;
   onApprovalsMutated?: () => void;
+  onRunningSessionsChange?: (count: number) => void;
   onRefreshWorkspace: () => Promise<void>;
   onBadgeChange?: (unreadCount: number) => void;
   onNotify: (msg: string) => void;
@@ -130,6 +142,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   onOpenApprovals,
   onOpenQQBotNotifications,
   onApprovalsMutated,
+  onRunningSessionsChange,
   onRefreshWorkspace,
   onBadgeChange,
   onNotify,
@@ -142,7 +155,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   const [loading, setLoading] = useState(true);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
 
-  // Active Chat Session State
+  // Active Chat Session & Per-View Live Stream Attachment State
   const [activeSessionId, setActiveSessionId] = useState<string>('');
   const [activeSession, setActiveSession] = useState<AIChatSession | null>(null);
   const [selectedServerIds, setSelectedServerIds] = useState<string[]>(
@@ -150,38 +163,280 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   );
   const [sessionMode, setSessionMode] = useState<AIExecutionMode>('standard');
   const [promptInput, setPromptInput] = useState(initialDraft?.prompt || '');
-  const [streaming, setStreaming] = useState(false);
-  const [streamElapsedSec, setStreamElapsedSec] = useState(0);
-  const [streamError, setStreamError] = useState('');
   const [pendingUserMessage, setPendingUserMessage] = useState('');
-  const [streamDelta, setStreamDelta] = useState('');
-  const [streamReasoning, setStreamReasoning] = useState('');
-  const [streamTools, setStreamTools] = useState<AIToolCallRecord[]>([]);
+  const [startingRun, setStartingRun] = useState(false);
+  const [stoppingRun, setStoppingRun] = useState(false);
+  const [liveStream, setLiveStream] = useState<LiveSessionStreamState>(() =>
+    createIdleStreamState()
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
   const chatEndRef = useRef<HTMLDivElement | null>(null);
-  const streamAbortRef = useRef<AbortController | null>(null);
-  const syncedErrorInTurnRef = useRef<boolean>(false);
+  const activeSessionIdRef = useRef<string>('');
+  const liveStreamRef = useRef<LiveSessionStreamState>(liveStream);
+  const overviewSessionsRef = useRef<AIChatSessionSummary[]>([]);
+  const viewStreamAbortRef = useRef<AbortController | null>(null);
+  const viewTokenRef = useRef<number>(0);
   const preferBlankDraftRef = useRef<boolean>(Boolean(initialDraft));
   const consumedDraftNonceRef = useRef<number>(0);
   const pendingInitialSessionIdRef = useRef<string>(initialSessionId || '');
 
+  activeSessionIdRef.current = activeSessionId;
+  liveStreamRef.current = liveStream;
+  overviewSessionsRef.current = overview?.sessions || [];
+
+  const streaming = liveStream.streaming;
+  const streamError = liveStream.streamError;
+  const streamDelta = liveStream.delta;
+  const streamReasoning = liveStream.reasoning;
+  const streamTools = liveStream.tools;
+  const streamElapsedSec = computeRunElapsedSec(liveStream.startedAt, nowMs);
+
+  const runningSessionsCount = useMemo(
+    () => (overview?.sessions || []).filter((s) => s.running).length,
+    [overview?.sessions]
+  );
+
+  const backgroundRunningSessionsCount = useMemo(
+    () =>
+      (overview?.sessions || []).filter(
+        (s) => s.running && (s.id !== activeSessionId || subTab !== 'diagnosis')
+      ).length,
+    [overview?.sessions, activeSessionId, subTab]
+  );
+
+  const updateLiveStream = useCallback((next: LiveSessionStreamState) => {
+    liveStreamRef.current = next;
+    setLiveStream(next);
+  }, []);
+
+  // Detach ONLY the browser SSE viewer for the currently displayed session.
+  // Backend session runs continue undisturbed until completion or explicit Stop.
+  const detachViewStream = useCallback(
+    (preserveError = '') => {
+      viewTokenRef.current += 1;
+      if (viewStreamAbortRef.current) {
+        viewStreamAbortRef.current.abort();
+        viewStreamAbortRef.current = null;
+      }
+      setStoppingRun(false);
+      setPendingUserMessage('');
+      updateLiveStream(createIdleStreamState(preserveError));
+    },
+    [updateLiveStream]
+  );
+
+  // Tick live elapsed timer whenever either the active session or any background session is running
   useEffect(() => {
-    if (!streaming) {
-      setStreamElapsedSec(0);
+    if (!streaming && runningSessionsCount === 0) {
       return;
     }
-    setStreamElapsedSec(0);
+    setNowMs(Date.now());
     const timer = window.setInterval(() => {
-      setStreamElapsedSec((prev) => prev + 1);
+      setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [streaming]);
+  }, [streaming, runningSessionsCount]);
 
-  const formatStreamElapsed = (sec: number) => {
-    if (sec < 60) return `${sec}s`;
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}m ${s}s`;
-  };
+  // Keep parent nav badge synced with running sessions count
+  useEffect(() => {
+    if (overview) {
+      onRunningSessionsChange?.(runningSessionsCount);
+    }
+  }, [overview, runningSessionsCount, onRunningSessionsChange]);
+
+  // On component unmount (e.g. switching to Monitor/Servers/Alerts), ONLY detach the SSE viewer;
+  // never stop running backend AI sessions!
+  useEffect(() => {
+    return () => {
+      viewTokenRef.current += 1;
+      viewStreamAbortRef.current?.abort();
+      viewStreamAbortRef.current = null;
+    };
+  }, []);
+
+  const refreshCenterSessionSummaries = useCallback(
+    async (notifyCompletedBackground = false) => {
+      try {
+        const { sessions: latest } = await api.listAISessions('center');
+        if (notifyCompletedBackground) {
+          const finishedBg = detectCompletedBackgroundSessions(
+            overviewSessionsRef.current,
+            latest,
+            activeSessionIdRef.current
+          );
+          if (finishedBg.length > 0) {
+            for (const doneSess of finishedBg) {
+              onNotify(
+                doneSess.pending_approval_count > 0
+                  ? `后台排障会话「${doneSess.title}」已生成待审批变更，可切回处理`
+                  : `后台排障会话「${doneSess.title}」已完成诊断`
+              );
+            }
+            onApprovalsMutated?.();
+          }
+        }
+        setOverview((prev) => (prev ? { ...prev, sessions: latest } : prev));
+        onRunningSessionsChange?.(latest.filter((s) => s.running).length);
+      } catch {
+        // ignore transient polling errors
+      }
+    },
+    [onApprovalsMutated, onNotify, onRunningSessionsChange]
+  );
+
+  const attachToSessionRun = useCallback(
+    async (sessionId: string, initialRun?: AISessionRunSnapshot, retryAttempt = 0) => {
+      if (!sessionId) return;
+      detachViewStream();
+      const token = viewTokenRef.current;
+      const ac = new AbortController();
+      viewStreamAbortRef.current = ac;
+
+      const initialState = initialRun
+        ? hydrateFromRunSnapshot(initialRun)
+        : {
+            ...createIdleStreamState(),
+            streaming: true,
+            startedAt: new Date().toISOString(),
+          };
+      updateLiveStream(initialState);
+      setNowMs(Date.now());
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: patchSessionListRunning(prev.sessions, sessionId, true, {
+                startedAt: initialRun?.started_at || initialState.startedAt,
+                kind: initialRun?.kind,
+              }),
+            }
+          : prev
+      );
+
+      let reachedTerminal = false;
+      const onEvent = (ev: AIStreamEvent) => {
+        if (viewTokenRef.current !== token || activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        const transition = applyStreamEvent(liveStreamRef.current, ev, 'center');
+        updateLiveStream(transition.nextState);
+        if (transition.syncedSession) {
+          setActiveSession(transition.syncedSession);
+          setPendingUserMessage('');
+        }
+        if (transition.notice) {
+          onNotify(transition.notice);
+        }
+        if (transition.completed) {
+          reachedTerminal = true;
+          setStoppingRun(false);
+        }
+      };
+
+      try {
+        await api.attachAISessionStream(sessionId, onEvent, ac.signal);
+        if (viewTokenRef.current !== token || activeSessionIdRef.current !== sessionId) {
+          return;
+        }
+        if (viewStreamAbortRef.current === ac) {
+          viewStreamAbortRef.current = null;
+        }
+        setStoppingRun(false);
+        if (!reachedTerminal) {
+          updateLiveStream(createIdleStreamState(liveStreamRef.current.streamError));
+        }
+        // Refresh session detail & sidebar summaries once the run finishes
+        try {
+          const detail = await api.getAISession(sessionId);
+          if (viewTokenRef.current === token && activeSessionIdRef.current === sessionId) {
+            setActiveSession(detail.session);
+            if (detail.active_run?.status === 'running' && retryAttempt < 3) {
+              void attachToSessionRun(sessionId, detail.active_run, retryAttempt + 1);
+              return;
+            }
+          }
+        } catch {
+          // ignore transient reload failure
+        }
+        await refreshCenterSessionSummaries(false);
+        onApprovalsMutated?.();
+      } catch (err: any) {
+        if (
+          ac.signal.aborted ||
+          err?.name === 'AbortError' ||
+          viewTokenRef.current !== token ||
+          activeSessionIdRef.current !== sessionId
+        ) {
+          // Pure local viewer detach (e.g. switched to another session or navigated away):
+          // backend run continues undisturbed — never show an error or "stopped" toast.
+          return;
+        }
+        if (viewStreamAbortRef.current === ac) {
+          viewStreamAbortRef.current = null;
+        }
+        // Unexpected transient network drop: check if backend run is still active and seamlessly reattach!
+        try {
+          const detail = await api.getAISession(sessionId);
+          if (viewTokenRef.current !== token || activeSessionIdRef.current !== sessionId) {
+            return;
+          }
+          setActiveSession(detail.session);
+          if (detail.active_run?.status === 'running' && retryAttempt < 3) {
+            updateLiveStream(hydrateFromRunSnapshot(detail.active_run));
+            window.setTimeout(() => {
+              if (viewTokenRef.current === token && activeSessionIdRef.current === sessionId) {
+                void attachToSessionRun(sessionId, detail.active_run, retryAttempt + 1);
+              }
+            }, 1000);
+            return;
+          }
+          setStoppingRun(false);
+          updateLiveStream(createIdleStreamState());
+          await refreshCenterSessionSummaries(false);
+          onApprovalsMutated?.();
+        } catch {
+          if (viewTokenRef.current !== token || activeSessionIdRef.current !== sessionId) {
+            return;
+          }
+          setStoppingRun(false);
+          const msg = err?.message || 'AI 诊断实时流连接中断，后端任务仍可能继续运行，请稍后刷新查看';
+          onNotify(msg);
+          updateLiveStream(
+            createIdleStreamState(liveStreamRef.current.syncedErrorInTurn ? '' : msg)
+          );
+          await refreshCenterSessionSummaries(false);
+        }
+      }
+    },
+    [
+      detachViewStream,
+      onApprovalsMutated,
+      onNotify,
+      refreshCenterSessionSummaries,
+      updateLiveStream,
+    ]
+  );
+
+  // Lightweight background poller ONLY when at least one non-active session is running in the background
+  useEffect(() => {
+    if (backgroundRunningSessionsCount <= 0) return;
+    const poll = () => {
+      if (document.hidden) return;
+      void refreshCenterSessionSummaries(true);
+    };
+    const timer = window.setInterval(poll, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) {
+        void refreshCenterSessionSummaries(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [backgroundRunningSessionsCount, refreshCenterSessionSummaries]);
 
   useEffect(() => {
     if (initialTab) {
@@ -197,13 +452,16 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     if (!initialSessionId) return;
     pendingInitialSessionIdRef.current = initialSessionId;
     preferBlankDraftRef.current = false;
+    detachViewStream();
+    const token = viewTokenRef.current;
     setSubTab('diagnosis');
+    activeSessionIdRef.current = initialSessionId;
     setActiveSessionId(initialSessionId);
     let cancelled = false;
     void api
       .getAISession(initialSessionId)
-      .then(({ session }) => {
-        if (cancelled) return;
+      .then(({ session, active_run }) => {
+        if (cancelled || viewTokenRef.current !== token) return;
         setActiveSession(session);
         setSelectedServerIds(
           session.server_ids?.length
@@ -213,6 +471,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
             : []
         );
         setSessionMode(session.mode || 'standard');
+        if (active_run?.status === 'running') {
+          void attachToSessionRun(session.id, active_run);
+        }
       })
       .catch((err: any) => {
         if (!cancelled) {
@@ -227,13 +488,22 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [initialSessionId, onConsumeInitialSessionId, onNotify, servers]);
+  }, [
+    attachToSessionRun,
+    detachViewStream,
+    initialSessionId,
+    onConsumeInitialSessionId,
+    onNotify,
+    servers,
+  ]);
 
   useEffect(() => {
     if (initialDraft && consumedDraftNonceRef.current !== initialDraft.nonce) {
       consumedDraftNonceRef.current = initialDraft.nonce;
       preferBlankDraftRef.current = true;
+      detachViewStream();
       setSubTab('diagnosis');
+      activeSessionIdRef.current = '';
       setActiveSessionId('');
       setActiveSession(null);
       if (initialDraft.serverId) {
@@ -242,14 +512,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
       setPromptInput(initialDraft.prompt);
       onConsumeInitialDraft?.();
     }
-  }, [initialDraft, onConsumeInitialDraft]);
-
-  useEffect(() => {
-    return () => {
-      streamAbortRef.current?.abort();
-      streamAbortRef.current = null;
-    };
-  }, []);
+  }, [detachViewStream, initialDraft, onConsumeInitialDraft]);
 
   // Context Inspector & Rolling Compaction State
   const [contextInspection, setContextInspection] = useState<SessionContextInspection | null>(null);
@@ -321,9 +584,13 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
         syncPatrolDraftFromOverview(ov);
 
         onBadgeChange?.(ov.patrol_status?.unread_alerts || 0);
+        onRunningSessionsChange?.(
+          ov.active_runs?.length ?? (ov.sessions || []).filter((s) => s.running).length
+        );
 
         if (preferBlankDraftRef.current && !preferSessionId) {
           preferBlankDraftRef.current = false;
+          activeSessionIdRef.current = '';
           setActiveSessionId('');
           setActiveSession(null);
           setSessionMode(ov.default_mode || 'standard');
@@ -334,13 +601,22 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
           if (pinnedSessionId) {
             pendingInitialSessionIdRef.current = '';
           }
+          const currentId = activeSessionIdRef.current;
           const targetId =
             preferSessionId === null
               ? firstAvailableId
-              : preferSessionId || pinnedSessionId || activeSessionId || firstAvailableId;
+              : preferSessionId || pinnedSessionId || currentId || firstAvailableId;
           if (targetId) {
-            setActiveSessionId(targetId);
-            const { session } = await api.getAISession(targetId);
+            const changedTarget = currentId !== targetId;
+            const loadToken = viewTokenRef.current;
+            if (changedTarget) {
+              activeSessionIdRef.current = targetId;
+              setActiveSessionId(targetId);
+            }
+            const { session, active_run } = await api.getAISession(targetId);
+            if (activeSessionIdRef.current !== targetId || (!changedTarget && viewTokenRef.current !== loadToken)) {
+              return;
+            }
             setActiveSession(session);
             setSelectedServerIds(
               session.server_ids?.length
@@ -350,7 +626,19 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                 : []
             );
             setSessionMode(session.mode || ov.default_mode || 'standard');
+
+            if (active_run?.status === 'running') {
+              const alreadyAttachedSameRun =
+                liveStreamRef.current.streaming &&
+                liveStreamRef.current.runId === active_run.run_id &&
+                Boolean(viewStreamAbortRef.current);
+              if (!alreadyAttachedSameRun) {
+                void attachToSessionRun(session.id, active_run);
+              }
+            }
           } else {
+            detachViewStream();
+            activeSessionIdRef.current = '';
             setActiveSessionId('');
             setActiveSession(null);
             if (servers.length > 0 && selectedServerIds.length === 0) {
@@ -364,7 +652,16 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
         setLoading(false);
       }
     },
-    [activeSessionId, onBadgeChange, onNotify, selectedServerIds.length, servers, syncPatrolDraftFromOverview]
+    [
+      attachToSessionRun,
+      detachViewStream,
+      onBadgeChange,
+      onNotify,
+      onRunningSessionsChange,
+      selectedServerIds.length,
+      servers,
+      syncPatrolDraftFromOverview,
+    ]
   );
 
   useEffect(() => {
@@ -437,7 +734,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     : activeProvider?.id || '';
 
   const refreshSessionContext = useCallback(async (sessionId?: string) => {
-    const sid = sessionId ?? activeSessionId;
+    const sid = sessionId ?? activeSessionIdRef.current;
     if (!sid) {
       setContextInspection(null);
       return;
@@ -445,13 +742,15 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     setLoadingContext(true);
     try {
       const { context } = await api.inspectAISessionContext(sid);
-      setContextInspection(context);
+      if (activeSessionIdRef.current === sid) {
+        setContextInspection(context);
+      }
     } catch {
       // ignore transient
     } finally {
       setLoadingContext(false);
     }
-  }, [activeSessionId]);
+  }, []);
 
   const activeServerIdsKey = (activeSession?.server_ids || []).join(',');
   useEffect(() => {
@@ -460,10 +759,16 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     } else {
       setContextInspection(null);
     }
-  }, [activeSession?.id, activeSession?.messages.length, activeSession?.compaction_count, activeServerIdsKey, refreshSessionContext]);
+  }, [
+    activeSession?.id,
+    activeSession?.messages.length,
+    activeSession?.compaction_count,
+    activeServerIdsKey,
+    refreshSessionContext,
+  ]);
 
   const handleCompactSession = async (reset = false) => {
-    if (!activeSession || compactingContext) return;
+    if (!activeSession || compactingContext || streaming) return;
     setCompactingContext(true);
     try {
       const res = await api.compactAISession(activeSession.id, reset);
@@ -504,19 +809,45 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   };
 
   const handleSelectSession = async (summary: AIChatSessionSummary) => {
-    if (streaming) {
-      streamAbortRef.current?.abort();
-    }
-    setStreamError('');
     setMobileSessionsOpen(false);
+    if (summary.id === activeSessionIdRef.current && activeSession?.id === summary.id) {
+      return;
+    }
+    // Pure local viewer detach: any previously running session keeps executing on the backend!
+    detachViewStream();
+    const selectToken = viewTokenRef.current;
+    activeSessionIdRef.current = summary.id;
     setActiveSessionId(summary.id);
     try {
-      const { session } = await api.getAISession(summary.id);
+      const { session, active_run } = await api.getAISession(summary.id);
+      if (viewTokenRef.current !== selectToken || activeSessionIdRef.current !== summary.id) {
+        return;
+      }
       setActiveSession(session);
       setSelectedServerIds(session.server_ids || []);
       setSessionMode(session.mode || 'standard');
+      const isRunningNow = active_run?.status === 'running';
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: patchSessionListRunning(prev.sessions, session.id, isRunningNow, {
+                startedAt: active_run?.started_at,
+                kind: active_run?.kind,
+                title: session.title,
+                messageCount: session.messages.length,
+                updatedAt: session.updated_at,
+              }),
+            }
+          : prev
+      );
+      if (isRunningNow && active_run) {
+        void attachToSessionRun(session.id, active_run);
+      }
     } catch (err: any) {
-      onNotify(err?.message || '读取会话详情失败');
+      if (viewTokenRef.current === selectToken) {
+        onNotify(err?.message || '读取会话详情失败');
+      }
     }
   };
 
@@ -524,10 +855,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     initialTitle = '新建 AI 运维排障会话',
     serverIds?: string[]
   ): Promise<AIChatSession | null> => {
-    if (streaming) {
-      streamAbortRef.current?.abort();
-    }
-    setStreamError('');
+    // Pure local viewer detach: previously running sessions keep executing in the background.
+    detachViewStream();
     setMobileSessionsOpen(false);
     try {
       const sids =
@@ -543,10 +872,11 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
         server_ids: sids,
         mode: sessionMode,
       });
+      activeSessionIdRef.current = session.id;
       setActiveSessionId(session.id);
       setActiveSession(session);
       setSelectedServerIds(sids);
-      await loadOverview(session.id);
+      await refreshCenterSessionSummaries(false);
       return session;
     } catch (err: any) {
       onNotify(err?.message || '创建会话失败');
@@ -556,17 +886,18 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
 
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const deletingActive = activeSessionId === id;
-    if (deletingActive && streaming) {
-      streamAbortRef.current?.abort();
+    const deletingActive = activeSessionIdRef.current === id;
+    if (deletingActive) {
+      detachViewStream();
     }
     try {
       await api.deleteAISession(id);
       if (deletingActive) {
+        activeSessionIdRef.current = '';
         setActiveSessionId('');
         setActiveSession(null);
       }
-      await loadOverview(deletingActive ? null : activeSessionId);
+      await loadOverview(deletingActive ? null : activeSessionIdRef.current);
       onApprovalsMutated?.();
       onNotify('已删除排障会话记录');
     } catch (err: any) {
@@ -575,6 +906,10 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   };
 
   const handleChangeMode = async (nextMode: AIExecutionMode) => {
+    if (streaming) {
+      onNotify('当前会话运行中，完成后再切换执行安全级别（可切换其他会话并行排查）');
+      return;
+    }
     setSessionMode(nextMode);
     if (activeSession) {
       try {
@@ -583,13 +918,17 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
           server_ids: selectedServerIds,
         });
         setActiveSession(session);
-      } catch {
-        // ignore transient
+      } catch (err: any) {
+        onNotify(err?.message || '更新执行模式失败');
       }
     }
   };
 
   const updateSelectedServers = async (next: string[]) => {
+    if (streaming) {
+      onNotify('当前会话运行中，完成后再调整目标主机（可切换其他会话并行排查）');
+      return;
+    }
     setSelectedServerIds(next);
     if (activeSession) {
       try {
@@ -598,8 +937,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
           server_ids: next,
         });
         setActiveSession(session);
-      } catch {
-        // ignore
+      } catch (err: any) {
+        onNotify(err?.message || '更新诊断目标主机失败');
       }
     }
   };
@@ -611,103 +950,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     await updateSelectedServers(next);
   };
 
-  const processStreamEvents = useCallback(
-    (ev: any) => {
-      switch (ev.type) {
-        case 'delta':
-          if (ev.delta) {
-            setStreamDelta((prev) => prev + ev.delta);
-          }
-          break;
-        case 'reasoning_delta':
-          if (ev.reasoning_delta) {
-            setStreamReasoning((prev) => prev + ev.reasoning_delta);
-          }
-          break;
-        case 'tool_start':
-          if (ev.tool) {
-            setStreamTools((prev) => {
-              const idx = prev.findIndex((t) => t.id === ev.tool.id);
-              if (idx >= 0) {
-                const cp = [...prev];
-                cp[idx] = ev.tool;
-                return cp;
-              }
-              return [...prev, ev.tool];
-            });
-          }
-          break;
-        case 'tool_result':
-          if (ev.tool) {
-            setStreamTools((prev) => {
-              const idx = prev.findIndex((t) => t.id === ev.tool.id);
-              if (idx >= 0) {
-                const cp = [...prev];
-                cp[idx] = ev.tool;
-                return cp;
-              }
-              return [...prev, ev.tool];
-            });
-          }
-          break;
-        case 'memory_updated':
-          if (ev.memory) {
-            onNotify(`AI 已自动更新「${ev.memory.server_name}」主机环境画像`);
-          }
-          break;
-        case 'memory_saved':
-          if (ev.memory_entry) {
-            onNotify(`已沉淀长期运维记忆《${ev.memory_entry.title}》`);
-          }
-          break;
-        case 'runbook_proposed':
-          if (ev.proposal) {
-            onNotify(`AI 已提炼排障技能草案《${ev.proposal.title}》，请确认是否归档`);
-          }
-          break;
-        case 'agents_md_proposed':
-          if (ev.agents_md_proposal) {
-            onNotify(`AI 提议修订全局 AGENTS.md：《${ev.agents_md_proposal.summary}》，请审阅 Diff`);
-          }
-          break;
-        case 'context_compacted':
-          if (ev.compaction?.triggered) {
-            onNotify(
-              `长会话已自动无损压缩前 ${ev.compaction.compacted_until_count} 条历史（${ev.compaction.estimated_tokens_before} → ${ev.compaction.estimated_tokens_after} tokens）`
-            );
-          }
-          break;
-        case 'session_sync':
-          if (ev.session) {
-            const msgs = ev.session.messages || [];
-            const lastMsg = msgs[msgs.length - 1];
-            if (lastMsg?.role === 'assistant' && lastMsg?.is_error) {
-              syncedErrorInTurnRef.current = true;
-              setStreamError('');
-            }
-            setActiveSession(ev.session);
-            setPendingUserMessage('');
-            setStreamDelta('');
-            setStreamReasoning('');
-            setStreamTools([]);
-          }
-          break;
-        case 'error':
-          if (ev.error) {
-            onNotify(ev.error);
-            if (!syncedErrorInTurnRef.current) {
-              setStreamError(ev.error);
-            }
-          }
-          break;
-      }
-    },
-    [onNotify]
-  );
-
   const handleSendMessage = async (overridePrompt?: string, overrideServerIds?: string[]) => {
     const text = (overridePrompt ?? promptInput).trim();
-    if (!text || streaming) return;
+    if (!text || streaming || startingRun) return;
 
     if (!hasActiveEngine) {
       onNotify('请先在「模型与网关配置」中启用 Antigravity CLI 无头运行时或添加大模型 API');
@@ -723,95 +968,137 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     }
 
     if (!overridePrompt) setPromptInput('');
-    syncedErrorInTurnRef.current = false;
-    setStreamError('');
+    setStartingRun(true);
     setPendingUserMessage(text);
-    setStreaming(true);
-    setStreamDelta('');
-    setStreamReasoning('');
-    setStreamTools([]);
+    updateLiveStream(createIdleStreamState());
 
-    const ac = new AbortController();
-    streamAbortRef.current = ac;
-
+    const targetSessionId = sess.id;
     try {
-      await api.streamAIChat(
-        sess.id,
-        {
-          message: text,
-          server_ids: targetServers,
-          mode: sessionMode,
-        },
-        processStreamEvents,
-        ac.signal
+      // Non-abortable start request: even if the user immediately switches sessions,
+      // this run starts cleanly in the background on the server.
+      const res = await api.startAIChat(targetSessionId, {
+        message: text,
+        server_ids: targetServers,
+        mode: sessionMode,
+      });
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: patchSessionListRunning(prev.sessions, res.session.id, true, {
+                startedAt: res.run.started_at,
+                kind: res.run.kind,
+                title: res.session.title,
+                messageCount: res.session.messages.length,
+                updatedAt: res.session.updated_at,
+              }),
+            }
+          : prev
       );
-      await loadOverview(sess.id);
-      onApprovalsMutated?.();
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        onNotify('已停止本次 AI 生成');
+      if (activeSessionIdRef.current === res.session.id) {
+        setActiveSession(res.session);
+        setPendingUserMessage('');
+        void attachToSessionRun(res.session.id, res.run);
       } else {
-        const msg = err?.message || 'AI 诊断对话中断';
-        onNotify(msg);
-        if (!syncedErrorInTurnRef.current) {
-          setStreamError(msg);
-        }
+        setPendingUserMessage('');
+        void refreshCenterSessionSummaries(false);
       }
-      await loadOverview(sess.id);
-      onApprovalsMutated?.();
-    } finally {
-      if (streamAbortRef.current === ac) {
-        streamAbortRef.current = null;
-      }
-      setStreaming(false);
+    } catch (err: any) {
       setPendingUserMessage('');
-      setStreamDelta('');
-      setStreamReasoning('');
-      setStreamTools([]);
+      if (err?.code === 'SESSION_BUSY') {
+        onNotify(err?.message || '该会话正在运行中，已重新连接实时输出');
+        if (activeSessionIdRef.current === targetSessionId) {
+          try {
+            const detail = await api.getAISession(targetSessionId);
+            setActiveSession(detail.session);
+            if (detail.active_run?.status === 'running') {
+              void attachToSessionRun(targetSessionId, detail.active_run);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      const msg = err?.message || '启动 AI 诊断对话失败';
+      onNotify(msg);
+      if (activeSessionIdRef.current === targetSessionId) {
+        updateLiveStream(createIdleStreamState(msg));
+      }
+    } finally {
+      setStartingRun(false);
     }
   };
 
   const handleResolveApproval = async (approvalId: string, approve: boolean) => {
-    if (!activeSession || streaming) return;
+    if (!activeSession || streaming || startingRun) return;
     const sessId = activeSession.id;
-    syncedErrorInTurnRef.current = false;
-    setStreamError('');
-    setStreaming(true);
-    setStreamDelta('');
-    setStreamReasoning('');
-    setStreamTools([]);
-    const ac = new AbortController();
-    streamAbortRef.current = ac;
+    setStartingRun(true);
+    updateLiveStream(createIdleStreamState());
     try {
-      await api.streamAIApproval(
-        sessId,
-        approvalId,
-        approve,
-        processStreamEvents,
-        ac.signal
+      const res = await api.startAIApproval(sessId, approvalId, approve);
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: patchSessionListRunning(prev.sessions, sessId, true, {
+                startedAt: res.run.started_at,
+                kind: res.run.kind,
+              }),
+            }
+          : prev
       );
-      await loadOverview(sessId);
+      if (activeSessionIdRef.current === sessId) {
+        setActiveSession(res.session);
+        void attachToSessionRun(sessId, res.run);
+      }
       onApprovalsMutated?.();
     } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        onNotify('已停止本次 AI 生成');
-      } else {
-        const msg = err?.message || '处理变更审批失败';
-        onNotify(msg);
-        if (!syncedErrorInTurnRef.current) {
-          setStreamError(msg);
+      if (err?.code === 'SESSION_BUSY') {
+        onNotify(err?.message || '该会话当前正在运行中，已重新连接实时输出');
+        if (activeSessionIdRef.current === sessId) {
+          try {
+            const detail = await api.getAISession(sessId);
+            setActiveSession(detail.session);
+            if (detail.active_run?.status === 'running') {
+              void attachToSessionRun(sessId, detail.active_run);
+            }
+          } catch {
+            // ignore
+          }
         }
+        return;
+      }
+      const msg = err?.message || '处理变更审批失败';
+      onNotify(msg);
+      if (activeSessionIdRef.current === sessId) {
+        updateLiveStream(createIdleStreamState(msg));
       }
       await loadOverview(sessId);
       onApprovalsMutated?.();
     } finally {
-      if (streamAbortRef.current === ac) {
-        streamAbortRef.current = null;
+      setStartingRun(false);
+    }
+  };
+
+  const handleStopGeneration = async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || !liveStreamRef.current.streaming || stoppingRun) return;
+    setStoppingRun(true);
+    try {
+      const res = await api.stopAISessionRun(sid);
+      if (!res.stopped && activeSessionIdRef.current === sid) {
+        // Already finished moments earlier: sync latest session cleanly
+        detachViewStream();
+        const detail = await api.getAISession(sid);
+        if (activeSessionIdRef.current === sid) {
+          setActiveSession(detail.session);
+        }
+        await refreshCenterSessionSummaries(false);
       }
-      setStreaming(false);
-      setStreamDelta('');
-      setStreamReasoning('');
-      setStreamTools([]);
+    } catch (err: any) {
+      setStoppingRun(false);
+      onNotify(err?.message || '停止 AI 生成失败');
     }
   };
 
@@ -979,7 +1266,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     aria-label="快捷切换全局激活 AI 引擎"
                     className="ai-provider-quick-select"
                     value={activeEngineSelectValue}
-                    disabled={switchingProvider || streaming}
+                    disabled={switchingProvider}
                     onChange={(e) => void handleQuickSwitchProvider(e.target.value)}
                     title="直接切换全局激活 AI 引擎（支持 Antigravity CLI 无头模式与 HTTP 模型）"
                   >
@@ -1079,6 +1366,11 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
             onClick={() => setSubTab('diagnosis')}
           >
             <Bot size={14} /> 智能排障与体检
+            {runningSessionsCount > 0 && (
+              <span className="nav-badge live" title={`${runningSessionsCount} 个排障会话正在后台运行`}>
+                {runningSessionsCount}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -1144,23 +1436,33 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
             className={`ai-session-rail ${mobileSessionsOpen ? 'mobile-open' : ''}`}
           >
             <div className="ai-session-rail-header">
-              <button
-                type="button"
-                id="ai-new-session-btn"
-                className="btn btn-primary btn-block"
-                style={{ flex: 1 }}
-                onClick={() => void handleCreateSession()}
-              >
-                <Plus size={14} /> 新建排障会话
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm btn-icon ai-session-rail-close-btn"
-                onClick={() => setMobileSessionsOpen(false)}
-                aria-label="关闭会话列表"
-              >
-                <X size={15} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  id="ai-new-session-btn"
+                  className="btn btn-primary btn-block"
+                  style={{ flex: 1 }}
+                  onClick={() => void handleCreateSession()}
+                >
+                  <Plus size={14} /> 新建排障会话
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm btn-icon ai-session-rail-close-btn"
+                  onClick={() => setMobileSessionsOpen(false)}
+                  aria-label="关闭会话列表"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              {runningSessionsCount > 0 && (
+                <div className="ai-session-bg-banner" role="status">
+                  <span className="ai-session-running-dot" />
+                  <span>
+                    {runningSessionsCount} 个会话运行中 · 切换会话不会中断
+                  </span>
+                </div>
+              )}
             </div>
             <div className="ai-session-list">
               {!overview?.sessions?.length ? (
@@ -1168,50 +1470,71 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   暂无排障记录，发送问题即可自动创建加密会话
                 </div>
               ) : (
-                overview.sessions.map((s) => (
-                  <div
-                    key={s.id}
-                    className={`ai-session-item ${activeSessionId === s.id ? 'active' : ''}`}
-                    onClick={() => void handleSelectSession(s)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        void handleSelectSession(s);
-                      }
-                    }}
-                    role="button"
-                    tabIndex={0}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                      <span className="ai-session-item-title">{s.title}</span>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm btn-icon"
-                        style={{ width: 22, height: 22, opacity: 0.65 }}
-                        onClick={(e) => void handleDeleteSession(s.id, e)}
-                        title="删除此会话"
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                overview.sessions.map((s) => {
+                  const isRunning = Boolean(s.running);
+                  const runElapsed = isRunning
+                    ? formatRunElapsed(computeRunElapsedSec(s.run_started_at, nowMs))
+                    : '';
+                  return (
+                    <div
+                      key={s.id}
+                      data-session-id={s.id}
+                      data-running={isRunning ? 'true' : 'false'}
+                      className={`ai-session-item ${activeSessionId === s.id ? 'active' : ''} ${
+                        isRunning ? 'running' : ''
+                      }`}
+                      onClick={() => void handleSelectSession(s)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleSelectSession(s);
+                        }
+                      }}
+                      role="button"
+                      tabIndex={0}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <span className="ai-session-item-title">{s.title}</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm btn-icon"
+                          style={{ width: 22, height: 22, opacity: 0.65 }}
+                          onClick={(e) => void handleDeleteSession(s.id, e)}
+                          title={isRunning ? '停止并删除此会话' : '删除此会话'}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                      <div className="ai-session-item-meta">
+                        <span>{new Date(s.updated_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
+                        {isRunning ? (
+                          <span
+                            className="ai-session-running-pill"
+                            title="该排障会话正在后台运行，切换到其他会话不会中止任务"
+                          >
+                            <span className="ai-session-running-dot" />
+                            <span>
+                              {s.run_kind === 'approval' ? '审批执行中' : '排查中'}
+                              {s.run_started_at ? ` · ${runElapsed}` : ''}
+                            </span>
+                          </span>
+                        ) : s.pending_approval_count > 0 ? (
+                          <span className="tag-chip amber" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                            {s.pending_approval_count} 待授权
+                          </span>
+                        ) : (s.pending_agents_md_proposal_count || 0) > 0 ? (
+                          <span className="tag-chip teal" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                            AGENTS 提案
+                          </span>
+                        ) : (
+                          <span>
+                            {s.message_count} 条{s.compaction_count ? ` · 压缩×${s.compaction_count}` : ''}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="ai-session-item-meta">
-                      <span>{new Date(s.updated_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</span>
-                      {s.pending_approval_count > 0 ? (
-                        <span className="tag-chip amber" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                          {s.pending_approval_count} 待授权
-                        </span>
-                      ) : (s.pending_agents_md_proposal_count || 0) > 0 ? (
-                        <span className="tag-chip teal" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                          AGENTS 提案
-                        </span>
-                      ) : (
-                        <span>
-                          {s.message_count} 条{s.compaction_count ? ` · 压缩×${s.compaction_count}` : ''}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </aside>
@@ -1229,7 +1552,10 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   aria-controls="ai-session-rail"
                 >
                   <MessageSquare size={13} />
-                  <span>会话 ({overview?.sessions?.length || 0})</span>
+                  <span>
+                    会话 ({overview?.sessions?.length || 0}
+                    {runningSessionsCount > 0 ? ` · ${runningSessionsCount} 运行中` : ''})
+                  </span>
                 </button>
                 <span style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 560, flexShrink: 0 }}>
                   诊断目标主机：
@@ -1247,7 +1573,12 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           key={srv.id}
                           type="button"
                           className={`ai-server-chip ${sel ? 'selected' : ''}`}
-                          title={srv.name}
+                          disabled={streaming || startingRun}
+                          title={
+                            streaming
+                              ? '当前会话运行中，完成后可调整目标主机；可切换其他会话并行排查'
+                              : srv.name
+                          }
                           onClick={() => void toggleServerTarget(srv.id)}
                         >
                           <ServerIcon size={11.5} style={{ flexShrink: 0 }} />
@@ -1269,6 +1600,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                         type="button"
                         className="btn btn-ghost btn-sm"
                         style={{ height: 25, fontSize: 11.5, flexShrink: 0 }}
+                        disabled={streaming || startingRun}
                         onClick={() => {
                           const allIds =
                             selectedServerIds.length === servers.length
@@ -1311,7 +1643,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                         id="ai-toolbar-compact-btn"
                         className="btn btn-ghost btn-sm"
                         style={{ height: 27, fontSize: 11.5 }}
-                        disabled={compactingContext || streaming}
+                        disabled={compactingContext || streaming || startingRun}
                         onClick={() => void handleCompactSession(false)}
                         title="无损滚动压缩早期历史，保留完整审计记录"
                       >
@@ -1326,6 +1658,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   <button
                     type="button"
                     className={`ai-mode-pill ${sessionMode === 'suggest' ? 'active' : ''}`}
+                    disabled={streaming || startingRun}
                     onClick={() => void handleChangeMode('suggest')}
                     title="仅分析与生成命令方案，任何远程动作均需人工确认"
                   >
@@ -1334,6 +1667,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   <button
                     type="button"
                     className={`ai-mode-pill ${sessionMode === 'standard' ? 'active' : ''}`}
+                    disabled={streaming || startingRun}
                     onClick={() => void handleChangeMode('standard')}
                     title="推荐：只读探针自动采集，任何远程变更与配置写入均展示 Diff 等待审批"
                   >
@@ -1343,6 +1677,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                   <button
                     type="button"
                     className={`ai-mode-pill autonomous ${sessionMode === 'autonomous' ? 'active' : ''}`}
+                    disabled={streaming || startingRun}
                     onClick={() => void handleChangeMode('autonomous')}
                     title="自动执行排障与常规修复，但毁灭性命令 (rm -rf /、mkfs 等) 仍被底层硬拦截"
                   >
@@ -1381,6 +1716,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                         key={q.label}
                         type="button"
                         className="preset-card"
+                        disabled={streaming || startingRun}
                         onClick={() => void handleSendMessage(q.prompt)}
                       >
                         <span style={{ fontWeight: 600, fontSize: 13, color: 'var(--text-primary)' }}>
@@ -1467,7 +1803,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                               <HITLApprovalCard
                                 key={ap.id}
                                 approval={ap}
-                                busy={streaming}
+                                busy={streaming || startingRun}
                                 onDecide={(id, ok) => void handleResolveApproval(id, ok)}
                               />
                             ))}
@@ -1494,7 +1830,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       <div key={ap.id} className="ai-msg-row assistant">
                         <HITLApprovalCard
                           approval={ap}
-                          busy={streaming}
+                          busy={streaming || startingRun}
                           onDecide={(id, ok) => void handleResolveApproval(id, ok)}
                         />
                       </div>
@@ -1506,7 +1842,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     <div key={prop.id} className="ai-msg-row assistant">
                       <AgentsMDProposalCard
                         proposal={prop}
-                        busy={streaming}
+                        busy={streaming || startingRun}
                         onResolve={(id, accept) => void handleResolveAgentsProposal(id, accept)}
                       />
                     </div>
@@ -1517,13 +1853,13 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     <div key={prop.id} className="ai-msg-row assistant">
                       <RunbookProposalCard
                         proposal={prop}
-                        busy={streaming}
+                        busy={streaming || startingRun}
                         onResolve={(id, accept, sync) => void handleResolveProposal(id, accept, sync)}
                       />
                     </div>
                   ))}
 
-                  {/* Optimistic Pending User Prompt (immediately visible even on Turn 1) */}
+                  {/* Optimistic Pending User Prompt (briefly shown while startAIChat round-trips) */}
                   {pendingUserMessage && (
                     <div className="ai-msg-row user">
                       <div className="ai-msg-bubble">{pendingUserMessage}</div>
@@ -1548,17 +1884,17 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           <FormattedMarkdownText text={streamDelta} />
                         ) : streamReasoning ? (
                           <span style={{ color: 'var(--text-muted)' }}>
-                            深度思考进行中，即将输出诊断结果（已耗时 {formatStreamElapsed(streamElapsedSec)}）...
+                            深度思考进行中，即将输出诊断结果（已耗时 {formatRunElapsed(streamElapsedSec)}）...
                           </span>
                         ) : streamTools.length > 0 ? (
                           <span style={{ color: 'var(--text-muted)' }}>
                             正在深度推理与取证中（已执行 {streamTools.length} 步工具 · 已耗时{' '}
-                            {formatStreamElapsed(streamElapsedSec)}）...
+                            {formatRunElapsed(streamElapsedSec)}）...
                           </span>
                         ) : (
                           <span style={{ color: 'var(--text-muted)' }}>
                             正在连接远程探针并推理诊断方案
-                            {streamElapsedSec > 0 ? `（已耗时 ${formatStreamElapsed(streamElapsedSec)}）` : ''}
+                            {streamElapsedSec > 0 ? `（已耗时 ${formatRunElapsed(streamElapsedSec)}）` : ''}
                             ...
                           </span>
                         )}
@@ -1576,7 +1912,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           type="button"
                           className="btn btn-ghost btn-sm"
                           style={{ height: 22, padding: '0 6px', flexShrink: 0 }}
-                          onClick={() => setStreamError('')}
+                          onClick={() =>
+                            updateLiveStream({ ...liveStreamRef.current, streamError: '' })
+                          }
                           aria-label="关闭错误提示"
                         >
                           <X size={13} />
@@ -1597,7 +1935,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     key={q.label}
                     type="button"
                     className="ai-quick-prompt-btn"
-                    disabled={streaming}
+                    disabled={streaming || startingRun}
                     onClick={() => void handleSendMessage(q.prompt)}
                   >
                     {q.label}
@@ -1636,10 +1974,11 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     id="ai-center-stop-btn"
                     className="btn ai-composer-send-btn"
                     style={{ height: 44, padding: '0 18px', color: 'var(--danger-text)' }}
-                    onClick={() => streamAbortRef.current?.abort()}
+                    disabled={stoppingRun}
+                    onClick={() => void handleStopGeneration()}
                   >
                     <Square size={13} />
-                    停止生成
+                    {stoppingRun ? '停止中...' : '停止生成'}
                   </button>
                 ) : (
                   <button
@@ -1647,10 +1986,10 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     id="ai-center-send-btn"
                     className="btn btn-primary ai-composer-send-btn"
                     style={{ height: 44, padding: '0 18px' }}
-                    disabled={!promptInput.trim()}
+                    disabled={!promptInput.trim() || startingRun}
                   >
                     <Send size={14} />
-                    发送指令
+                    {startingRun ? '启动中...' : '发送指令'}
                   </button>
                 )}
               </form>

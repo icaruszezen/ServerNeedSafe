@@ -449,6 +449,9 @@ func (s *Server) handleGetAIOverview(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if s.cfg.AI != nil {
+		s.cfg.AI.EnrichSessionSummaries(sessions)
+	}
 	records, unread, _ := s.cfg.Store.ListPatrolRecords(20, false)
 	patrolStatus := s.cfg.AI.GetPatrolStatus()
 	patrolStatus.UnreadAlerts = unread
@@ -484,6 +487,7 @@ func (s *Server) handleGetAIOverview(w http.ResponseWriter, r *http.Request) {
 		"memories":                   longMemories,
 		"runbooks":                   runbooks,
 		"sessions":                   sessions,
+		"active_runs":                s.cfg.AI.ListActiveSessionRuns(),
 	})
 }
 
@@ -640,6 +644,9 @@ func (s *Server) handleListAISessions(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
+	if s.cfg.AI != nil {
+		s.cfg.AI.EnrichSessionSummaries(sessions)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
@@ -669,7 +676,13 @@ func (s *Server) handleGetAISession(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+	payload := map[string]any{"session": sess}
+	if s.cfg.AI != nil {
+		if activeRun := s.cfg.AI.GetActiveSessionRunSnapshot(id); activeRun != nil {
+			payload["active_run"] = activeRun
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleUpdateAISession(w http.ResponseWriter, r *http.Request) {
@@ -693,12 +706,16 @@ func (s *Server) handleUpdateAISession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteAISession(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.cfg.Store.DeleteAISession(id, extractClientIP(r)); err != nil {
-		writeDomainError(w, err)
-		return
-	}
 	if s.cfg.AI != nil {
-		s.cfg.AI.CleanupAntigravitySession(id)
+		if err := s.cfg.AI.DeleteSession(id, extractClientIP(r)); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	} else {
+		if err := s.cfg.Store.DeleteAISession(id, extractClientIP(r)); err != nil {
+			writeDomainError(w, err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -768,7 +785,7 @@ func prepareSSEWriter(ctx context.Context, w http.ResponseWriter) (func(aiops.St
 	return emit, stop, true
 }
 
-func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleStartAIChat(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SessionID       string                `json:"session_id"`
 		Message         string                `json:"message"`
@@ -781,6 +798,56 @@ func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sess, run, err := s.cfg.AI.StartChatRun(aiops.ChatRequest{
+		SessionID:       req.SessionID,
+		Message:         req.Message,
+		ServerIDs:       req.ServerIDs,
+		Mode:            req.Mode,
+		TerminalContext: req.TerminalContext,
+		ClientIP:        extractClientIP(r),
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"session": sess,
+		"run":     run.Snapshot(),
+	})
+}
+
+func (s *Server) handleStartAIApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID  string `json:"session_id"`
+		ApprovalID string `json:"approval_id"`
+		Approve    bool   `json:"approve"`
+	}
+	if err := decodeJSON(r, &req, 64*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "审批请求格式错误")
+		return
+	}
+
+	sess, run, err := s.cfg.AI.StartApprovalRun(req.SessionID, req.ApprovalID, req.Approve, extractClientIP(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"session": sess,
+		"run":     run.Snapshot(),
+	})
+}
+
+func (s *Server) handleAttachAISessionStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, err := s.cfg.Store.GetAISession(id)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
 	emit, stopSSE, ok := prepareSSEWriter(r.Context(), w)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
@@ -788,16 +855,70 @@ func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stopSSE()
 
-	if err := s.cfg.AI.RunChatStream(r.Context(), aiops.ChatRequest{
+	if run := s.cfg.AI.GetSessionRun(id); run != nil {
+		run.StreamTo(r.Context(), emit)
+		return
+	}
+
+	// Run already completed right before attach: emit latest persisted session cleanly.
+	if latest, gErr := s.cfg.Store.GetAISession(id); gErr == nil && latest != nil {
+		sess = latest
+	}
+	emit(aiops.StreamEvent{Type: "session_sync", Session: sess})
+	emit(aiops.StreamEvent{Type: "done", Session: sess})
+}
+
+func (s *Server) handleStopAISessionRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.cfg.Store.GetAISession(id); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	stopped := s.cfg.AI.StopSessionRun(id)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"stopped": stopped,
+	})
+}
+
+func (s *Server) handleStreamAIChat(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID       string                `json:"session_id"`
+		Message         string                `json:"message"`
+		ServerIDs       []string              `json:"server_ids,omitempty"`
+		Mode            vault.AIExecutionMode `json:"mode,omitempty"`
+		TerminalContext string                `json:"terminal_context,omitempty"`
+	}
+	if err := decodeJSON(r, &req, 512*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "AI 对话请求格式错误")
+		return
+	}
+	if _, ok := w.(http.Flusher); !ok {
+		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
+		return
+	}
+
+	_, run, launch, err := s.cfg.AI.StartChatRunDeferred(aiops.ChatRequest{
 		SessionID:       req.SessionID,
 		Message:         req.Message,
 		ServerIDs:       req.ServerIDs,
 		Mode:            req.Mode,
 		TerminalContext: req.TerminalContext,
 		ClientIP:        extractClientIP(r),
-	}, emit); err != nil {
-		emit(aiops.StreamEvent{Type: "error", Error: err.Error()})
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
 	}
+
+	emit, stopSSE, ok := prepareSSEWriter(r.Context(), w)
+	if !ok {
+		launch()
+		return
+	}
+	defer stopSSE()
+
+	run.AttachAndStream(r.Context(), emit, launch)
 }
 
 func (s *Server) handleStreamAIApproval(w http.ResponseWriter, r *http.Request) {
@@ -810,17 +931,25 @@ func (s *Server) handleStreamAIApproval(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "BAD_JSON", "审批请求格式错误")
 		return
 	}
+	if _, ok := w.(http.Flusher); !ok {
+		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
+		return
+	}
+
+	_, run, launch, err := s.cfg.AI.StartApprovalRunDeferred(req.SessionID, req.ApprovalID, req.Approve, extractClientIP(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
 
 	emit, stopSSE, ok := prepareSSEWriter(r.Context(), w)
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "当前 HTTP 连接不支持流式响应")
+		launch()
 		return
 	}
 	defer stopSSE()
 
-	if err := s.cfg.AI.ResolveApprovalStream(r.Context(), req.SessionID, req.ApprovalID, req.Approve, extractClientIP(r), emit); err != nil {
-		emit(aiops.StreamEvent{Type: "error", Error: err.Error()})
-	}
+	run.AttachAndStream(r.Context(), emit, launch)
 }
 
 func (s *Server) handleUpsertHostMemory(w http.ResponseWriter, r *http.Request) {

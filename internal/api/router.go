@@ -346,7 +346,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/ai/sessions/{id}", s.requireAuth(s.handleDeleteAISession))
 	s.mux.HandleFunc("GET /api/ai/sessions/{id}/context", s.requireAuth(s.handleInspectAISessionContext))
 	s.mux.HandleFunc("POST /api/ai/sessions/{id}/compact", s.requireAuth(s.handleCompactAISession))
+	s.mux.HandleFunc("GET /api/ai/sessions/{id}/stream", s.requireAuth(s.handleAttachAISessionStream))
+	s.mux.HandleFunc("POST /api/ai/sessions/{id}/stop", s.requireAuth(s.handleStopAISessionRun))
+	s.mux.HandleFunc("POST /api/ai/chat/start", s.requireAuth(s.handleStartAIChat))
 	s.mux.HandleFunc("POST /api/ai/chat/stream", s.requireAuth(s.handleStreamAIChat))
+	s.mux.HandleFunc("POST /api/ai/approval/start", s.requireAuth(s.handleStartAIApproval))
 	s.mux.HandleFunc("POST /api/ai/approval/stream", s.requireAuth(s.handleStreamAIApproval))
 	s.mux.HandleFunc("PUT /api/ai/host-memory/{serverId}", s.requireAuth(s.handleUpsertHostMemory))
 	s.mux.HandleFunc("DELETE /api/ai/host-memory/{serverId}", s.requireAuth(s.handleDeleteHostMemory))
@@ -560,6 +564,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 			"code":     "HOST_KEY_UNTRUSTED",
 			"host_key": hkErr,
 		})
+	case errors.Is(err, aiops.ErrSessionRunActive):
+		writeError(w, http.StatusConflict, "SESSION_BUSY", err.Error())
 	case errors.Is(err, vault.ErrVaultNotInit):
 		writeError(w, http.StatusBadRequest, "VAULT_NOT_INIT", err.Error())
 	case errors.Is(err, vault.ErrVaultAlreadyInit):

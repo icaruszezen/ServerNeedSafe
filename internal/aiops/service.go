@@ -25,7 +25,7 @@ var (
 
 // StreamEvent is serialized as JSON over SSE (text/event-stream) to the browser.
 type StreamEvent struct {
-	Type             string                    `json:"type"` // "delta", "reasoning_delta", "tool_start", "tool_result", "approval_required", "memory_updated", "memory_saved", "runbook_proposed", "agents_md_proposed", "context_compacted", "session_sync", "done", "error"
+	Type             string                    `json:"type"` // "run_snapshot", "delta", "reasoning_delta", "tool_start", "tool_result", "approval_required", "memory_updated", "memory_saved", "runbook_proposed", "agents_md_proposed", "context_compacted", "session_sync", "done", "error"
 	Delta            string                    `json:"delta,omitempty"`
 	ReasoningDelta   string                    `json:"reasoning_delta,omitempty"`
 	Usage            *vault.AITokenUsage       `json:"usage,omitempty"`
@@ -37,6 +37,8 @@ type StreamEvent struct {
 	AgentsMDProposal *vault.AIAgentsMDProposal `json:"agents_md_proposal,omitempty"`
 	Compaction       *CompactionInfo           `json:"compaction,omitempty"`
 	Session          *vault.AIChatSession      `json:"session,omitempty"`
+	Run              *SessionRunSnapshot       `json:"run,omitempty"`
+	Cancelled        bool                      `json:"cancelled,omitempty"`
 	Error            string                    `json:"error,omitempty"`
 }
 
@@ -79,6 +81,10 @@ type Service struct {
 	approvalNotifyHook func(ctx context.Context, ap vault.ExternalApproval) bool
 	sessionLocksMu     sync.Mutex
 	sessionLocks       map[string]*sync.Mutex
+	sessionRunMu       sync.Mutex
+	sessionRuns        map[string]*SessionRun
+	sessionRunsClosed  bool
+	sessionRunWG       sync.WaitGroup
 	extApprovalMu      sync.Mutex
 	extApprovalLocks   map[string]*sync.Mutex
 	baseCtx            context.Context
@@ -103,6 +109,7 @@ func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 		patrolWakeCh:     make(chan struct{}, 1),
 		stopCh:           make(chan struct{}),
 		sessionLocks:     make(map[string]*sync.Mutex),
+		sessionRuns:      make(map[string]*SessionRun),
 		extApprovalLocks: make(map[string]*sync.Mutex),
 		baseCtx:          baseCtx,
 		baseCancel:       baseCancel,
@@ -152,6 +159,9 @@ func (s *Service) lockExternalApproval(approvalID string) func() {
 // UpdateSession safely updates a session's execution mode, target servers, or title while serialized
 // against concurrent chat streams, approval resolutions, and context compactions on the same session.
 func (s *Service) UpdateSession(sessionID string, mode vault.AIExecutionMode, serverIDs *[]string, title *string) (*vault.AIChatSession, error) {
+	if s.IsSessionRunning(sessionID) {
+		return nil, ErrSessionRunActive
+	}
 	unlock := s.lockSession(sessionID)
 	defer unlock()
 
@@ -239,14 +249,23 @@ func (s *Service) Close() {
 	s.extExecClosing = true
 	s.extExecMu.Unlock()
 
+	s.sessionRunMu.Lock()
+	s.sessionRunsClosed = true
+	s.sessionRunMu.Unlock()
+
 	if s.baseCancel != nil {
 		s.baseCancel(errApprovalServiceShutdown)
 	}
 	s.extExecWG.Wait()
+	s.sessionRunWG.Wait()
 
 	s.extExecMu.Lock()
 	clear(s.extExecCancel)
 	s.extExecMu.Unlock()
+
+	s.sessionRunMu.Lock()
+	clear(s.sessionRuns)
+	s.sessionRunMu.Unlock()
 
 	s.extSubMu.Lock()
 	for _, subs := range s.extSubs {
@@ -386,40 +405,12 @@ func (s *Service) FetchProviderModels(ctx context.Context, prov vault.AIProvider
 	return FetchProviderModels(ctx, s.llm.Transport(), prov, s.store.GetModelCatalogCache())
 }
 
-// RunChatStream appends a user turn and executes either the official Antigravity CLI headless
-// agent runtime (via internal loopback MCP) or the built-in Go HTTP ReAct loop, streaming SSE events via emit.
-func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(StreamEvent)) error {
-	if emit == nil {
-		emit = func(StreamEvent) {}
-	}
-	msgText := strings.TrimSpace(req.Message)
-	if msgText == "" {
-		return fmt.Errorf("请输入运维指令或问题描述")
-	}
-
-	useAgy := s.store.IsAntigravityCLIActive()
-	var prov *vault.AIProviderConfig
-	var agyCfg vault.AntigravityCLIConfig
-	if useAgy {
-		var err error
-		agyCfg, err = s.store.GetAntigravityCLIConfig()
-		if err != nil || !agyCfg.Enabled {
-			return fmt.Errorf("Antigravity CLI 无头运行时未启用，请先前往「模型与引擎配置」开启并自检")
-		}
-	} else {
-		var err error
-		prov, err = s.store.GetActiveAIProviderSecret()
-		if err != nil || prov == nil {
-			return fmt.Errorf("尚未配置可用的大模型供应商或 Antigravity CLI 无头运行时，请先前往「模型与引擎配置」添加并激活")
-		}
-	}
-
-	unlock := s.lockSession(req.SessionID)
-	defer unlock()
-
+// prepareChatSessionLocked validates and persists the incoming user prompt onto the session.
+// Caller MUST hold s.lockSession(req.SessionID).
+func (s *Service) prepareChatSessionLocked(req ChatRequest, msgText string, useAgy bool) (*vault.AIChatSession, string, error) {
 	sess, err := s.store.GetAISession(req.SessionID)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 
 	// Auto-reject stale pending approvals when user sends a new instruction, keeping assistant tool records in sync
@@ -472,6 +463,44 @@ func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(
 		sess.Engine = "http"
 	}
 	if err := s.store.SaveAISession(*sess); err != nil {
+		return nil, "", err
+	}
+	return sess, userContent, nil
+}
+
+// RunChatStream appends a user turn and executes either the official Antigravity CLI headless
+// agent runtime (via internal loopback MCP) or the built-in Go HTTP ReAct loop, streaming SSE events via emit.
+func (s *Service) RunChatStream(ctx context.Context, req ChatRequest, emit func(StreamEvent)) error {
+	if emit == nil {
+		emit = func(StreamEvent) {}
+	}
+	msgText := strings.TrimSpace(req.Message)
+	if msgText == "" {
+		return fmt.Errorf("请输入运维指令或问题描述")
+	}
+
+	useAgy := s.store.IsAntigravityCLIActive()
+	var prov *vault.AIProviderConfig
+	var agyCfg vault.AntigravityCLIConfig
+	if useAgy {
+		var err error
+		agyCfg, err = s.store.GetAntigravityCLIConfig()
+		if err != nil || !agyCfg.Enabled {
+			return fmt.Errorf("Antigravity CLI 无头运行时未启用，请先前往「模型与引擎配置」开启并自检")
+		}
+	} else {
+		var err error
+		prov, err = s.store.GetActiveAIProviderSecret()
+		if err != nil || prov == nil {
+			return fmt.Errorf("尚未配置可用的大模型供应商或 Antigravity CLI 无头运行时，请先前往「模型与引擎配置」添加并激活")
+		}
+	}
+
+	unlock := s.lockSession(req.SessionID)
+	defer unlock()
+
+	sess, userContent, err := s.prepareChatSessionLocked(req, msgText, useAgy)
+	if err != nil {
 		return err
 	}
 
@@ -497,6 +526,22 @@ func (s *Service) ResolveApprovalStream(
 	unlock := s.lockSession(sessionID)
 	defer unlock()
 
+	return s.resolveApprovalLocked(ctx, sessionID, approvalID, approve, clientIP, emit)
+}
+
+// resolveApprovalLocked executes a pending approval decision and resumes the agent loop.
+// Caller MUST hold s.lockSession(sessionID).
+func (s *Service) resolveApprovalLocked(
+	ctx context.Context,
+	sessionID string,
+	approvalID string,
+	approve bool,
+	clientIP string,
+	emit func(StreamEvent),
+) error {
+	if emit == nil {
+		emit = func(StreamEvent) {}
+	}
 	sess, err := s.store.GetAISession(sessionID)
 	if err != nil {
 		return err
@@ -548,6 +593,10 @@ func (s *Service) ResolveApprovalStream(
 		ap.ExecutionOut = truncateStr(toolOut, 8000)
 	}
 
+	if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+		return ctx.Err()
+	}
+
 	sess.PendingApprovals[apIdx] = ap
 	updateAssistantToolRecordStatus(sess, ap.ToolCallID, recStatus, truncateStr(toolOut, 4000), durMs)
 
@@ -589,6 +638,12 @@ func (s *Service) ResolveApprovalStream(
 			emit(StreamEvent{Type: "done", Session: sess})
 			return nil
 		}
+	}
+
+	// Sync resolved approval state immediately so viewers see the updated card while follow-up reasoning runs.
+	emit(StreamEvent{Type: "session_sync", Session: sess})
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	// Resume with Antigravity CLI headless conversation if this session is running on Antigravity CLI.
@@ -683,6 +738,10 @@ func (s *Service) continueAgentLoop(
 	}
 
 	for step := 0; step < maxReActIterations; step++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		// Automatically compact older turns into a non-destructive rolling summary when nearing context window
 		if compInfo, compErr := s.runCompactionOnSession(ctx, sess, &prov, memCfg.CompactionKeepRecent, false); compErr == nil && compInfo != nil && compInfo.Triggered {
 			emit(StreamEvent{Type: "context_compacted", Compaction: compInfo})
@@ -700,16 +759,67 @@ func (s *Service) continueAgentLoop(
 		}
 		effectiveHistory := buildEffectiveHistoryForLLM(sess, maxHistTokens)
 
+		var stepDelta strings.Builder
+		var stepReasoning strings.Builder
 		turn, err := s.llm.StreamChat(ctx, prov, assembled.SystemPrompt, effectiveHistory, tools, StreamCallbacks{
 			OnTextDelta: func(chunk string) {
+				stepDelta.WriteString(chunk)
 				emit(StreamEvent{Type: "delta", Delta: chunk})
 			},
 			OnReasoningDelta: func(chunk string) {
+				stepReasoning.WriteString(chunk)
 				emit(StreamEvent{Type: "reasoning_delta", ReasoningDelta: chunk})
 			},
 		})
+		if err == nil && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if err != nil {
+			if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+				return err
+			}
+			isCancelled := errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+			partialResp := strings.TrimSpace(stepDelta.String())
+			if partialResp == "" && turn != nil {
+				partialResp = strings.TrimSpace(turn.Content)
+			}
+			partialReason := strings.TrimSpace(stepReasoning.String())
+			if partialReason == "" && turn != nil {
+				partialReason = strings.TrimSpace(turn.ReasoningContent)
+			}
+			hasPartial := partialResp != "" || partialReason != ""
+
+			if !isCancelled || hasPartial {
+				var content strings.Builder
+				if partialResp != "" {
+					content.WriteString(partialResp)
+					content.WriteString("\n\n---\n\n")
+				}
+				if isCancelled {
+					content.WriteString("⚠️ **本次生成已手动中止**：已保留上方已生成内容。")
+				} else {
+					content.WriteString("⚠️ **AI 诊断请求中断**\n\n")
+					content.WriteString(err.Error())
+				}
+				sess.Messages = append(sess.Messages, vault.AIChatMessage{
+					ID:               uuid.NewString(),
+					Role:             "assistant",
+					Content:          content.String(),
+					ReasoningContent: partialReason,
+					IsError:          true,
+					Timestamp:        time.Now().UTC(),
+				})
+				if sErr := s.store.SaveAISession(*sess); sErr == nil {
+					emit(StreamEvent{Type: "session_sync", Session: sess})
+				}
+			} else {
+				emit(StreamEvent{Type: "session_sync", Session: sess})
+			}
 			return err
+		}
+
+		if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+			return ctx.Err()
 		}
 
 		assistantMsg := vault.AIChatMessage{
@@ -745,8 +855,20 @@ func (s *Service) continueAgentLoop(
 		assistantIdx := len(sess.Messages) - 1
 
 		pausedForApproval := false
+		cancelledDuringTools := false
 
 		for i, tc := range turn.ToolCalls {
+			if ctx.Err() != nil {
+				cancelledDuringTools = true
+				for rem := i; rem < len(turn.ToolCalls); rem++ {
+					sess.Messages[assistantIdx].ToolCalls[rem].Status = "interrupted"
+					if strings.TrimSpace(sess.Messages[assistantIdx].ToolCalls[rem].Output) == "" {
+						sess.Messages[assistantIdx].ToolCalls[rem].Output = "本次生成已手动中止，未继续执行后续工具步骤"
+					}
+				}
+				break
+			}
+
 			emit(StreamEvent{
 				Type: "tool_start",
 				Tool: &vault.AIToolCallRecord{
@@ -785,8 +907,17 @@ func (s *Service) continueAgentLoop(
 			})
 		}
 
+		if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+			return ctx.Err()
+		}
+
 		if err := s.store.SaveAISession(*sess); err != nil {
 			return err
+		}
+
+		if cancelledDuringTools {
+			emit(StreamEvent{Type: "session_sync", Session: sess})
+			return ctx.Err()
 		}
 
 		if pausedForApproval {
@@ -794,6 +925,13 @@ func (s *Service) continueAgentLoop(
 			emit(StreamEvent{Type: "done", Session: sess})
 			return nil
 		}
+
+		// Persist & sync completed tool-step progress so reattaching during subsequent steps never duplicates traces.
+		emit(StreamEvent{Type: "session_sync", Session: sess, Usage: turn.Usage})
+	}
+
+	if errors.Is(context.Cause(ctx), errSessionRunDeleted) {
+		return ctx.Err()
 	}
 
 	const limitNotice = "已达到单轮最大自动工具调用步数上限（8 步），以上为目前采集到的全部诊断与执行结果。如需继续深度排查或执行后续操作，请发送进一步指令。"
