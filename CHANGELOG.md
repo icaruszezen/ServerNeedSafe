@@ -3,6 +3,44 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.12.1 (2026-12-09)
+
+## 中文更新说明
+
+> 巡检改为异步执行并增强失败恢复，避免任务因请求中断或服务重启而卡死，同时修正报告推送状态。
+
+### 🐛 巡检稳定性与恢复
+- SSH 只读探针完成后立即返回巡检结果，由后台独立执行 Antigravity CLI 研判，不再受浏览器关闭、刷新或反向代理超时影响；每条巡检使用独立工作区，并在完成后清理。（#45）
+- 新增明确的研判失败状态和错误原因；启动及保险库就绪时自动回收遗留的研判任务，并修正旧任务中误标的报告通知状态。（#45）
+- 新增重新研判/本机接管与释放外部 MCP 认领的操作，便于恢复失败或断连的任务；状态视图区分正在研判的任务与等待外部 AI 处理的任务。（#45）
+
+### 🔔 报告通知与 AI Ops 体验
+- 仅在 AI 分析成功后标记深度报告已通知，避免未生成报告却显示已推送；改进相关通知处理。（#45）
+- 更新 AI Ops 巡检界面与状态展示，支持查看研判进度、失败信息及恢复操作。（#45）
+
+---
+
+## English Release Notes
+
+> Patrols now run asynchronously with stronger failure recovery, preventing stuck tasks after request interruptions or restarts and correcting report-notification status.
+
+### 🐛 Patrol Reliability & Recovery
+- Patrols now return as soon as the read-only SSH probes finish, while Antigravity CLI analysis continues in the background independently of browser disconnects or proxy timeouts. Each patrol gets its own workspace, which is cleaned up when processing ends. (#45)
+- Added an explicit analysis-failed state with an error reason, automatic recovery of orphaned analyses at startup and when the vault becomes ready, and correction of stale report-notification flags. (#45)
+- Added controls to retry analysis or take over locally, and to release an external MCP claim after a disconnect. Status views now distinguish active analysis from work awaiting external AI review. (#45)
+
+### 🔔 Report Notifications & AI Ops
+- Deep-report notifications are now marked only after successful AI analysis, preventing tasks without a generated report from appearing as notified; related notification handling was also improved. (#45)
+- Updated the AI Ops patrol interface to show analysis progress and failures and provide recovery actions. (#45)
+
+---
+
+### Included Changes / 包含的变更
+
+- #45 fix(patrol): decouple Antigravity CLI headless patrol asynchronously and add failure/stale-claim recovery (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.12.0...v2.12.1
+
 ## v2.12.0 (2026-12-07)
 
 ## 中文更新说明
