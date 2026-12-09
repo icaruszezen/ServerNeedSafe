@@ -45,17 +45,18 @@ type UpdateMCPTokenInput struct {
 
 // PatrolAnalysisUpdate carries an external or fallback AI root-cause report to enrich a PatrolRecord.
 type PatrolAnalysisUpdate struct {
-	AnalysisState     string
-	AISource          string
-	ExternalClient    string
-	AIModel           string
-	AISummary         string
-	AIRootCause       string
-	AIRecommendations []string
-	DeepEvidence      []string
-	AIWebhookNotified *bool
-	MarkUnread        *bool
-	OnlyIfNotAnalyzed bool
+	AnalysisState       string
+	AISource            string
+	ExternalClient      string
+	AIModel             string
+	AISummary           string
+	AIRootCause         string
+	AIRecommendations   []string
+	DeepEvidence        []string
+	ReplaceDeepEvidence bool
+	AIWebhookNotified   *bool
+	MarkUnread          *bool
+	OnlyIfNotAnalyzed   bool
 }
 
 func hashMCPToken(raw string) string {
@@ -422,7 +423,8 @@ func (s *Store) GetPatrolRecord(id string) (*PatrolRecord, error) {
 	return nil, ErrNotFound
 }
 
-// ListPendingExternalPatrols returns patrol records waiting for external AI analysis (pending_external or claimed).
+// ListPendingExternalPatrols returns patrol records waiting for external AI analysis (pending_external or claimed),
+// excluding local headless Antigravity CLI patrols.
 func (s *Store) ListPendingExternalPatrols(limit int) ([]PatrolRecord, error) {
 	if !s.IsReady() {
 		return nil, ErrVaultLocked
@@ -434,7 +436,7 @@ func (s *Store) ListPendingExternalPatrols(limit int) ([]PatrolRecord, error) {
 	}
 	out := make([]PatrolRecord, 0)
 	for _, rec := range s.aiopsRT.PatrolRecords {
-		if rec.AnalysisState == "pending_external" || rec.AnalysisState == "claimed" {
+		if IsExternalPendingPatrol(rec) {
 			out = append(out, cloneSinglePatrolRecord(rec))
 			if limit > 0 && len(out) >= limit {
 				break
@@ -444,7 +446,7 @@ func (s *Store) ListPendingExternalPatrols(limit int) ([]PatrolRecord, error) {
 	return out, nil
 }
 
-// ListExpiredExternalPatrols returns pending/claimed patrol records whose ExternalDeadlineAt has passed.
+// ListExpiredExternalPatrols returns pending/claimed external patrol records whose ExternalDeadlineAt has passed.
 func (s *Store) ListExpiredExternalPatrols(now time.Time) ([]PatrolRecord, error) {
 	if !s.IsReady() {
 		return nil, ErrVaultLocked
@@ -456,8 +458,7 @@ func (s *Store) ListExpiredExternalPatrols(now time.Time) ([]PatrolRecord, error
 	}
 	var expired []PatrolRecord
 	for _, rec := range s.aiopsRT.PatrolRecords {
-		if (rec.AnalysisState == "pending_external" || rec.AnalysisState == "claimed") &&
-			!rec.AIAnalyzed &&
+		if IsExternalPendingPatrol(rec) &&
 			rec.ExternalDeadlineAt != nil &&
 			!now.Before(*rec.ExternalDeadlineAt) {
 			expired = append(expired, cloneSinglePatrolRecord(rec))
@@ -487,6 +488,7 @@ func (s *Store) ClaimPatrolRecord(id, clientName, clientIP string) (*PatrolRecor
 			rec := &s.aiopsRT.PatrolRecords[i]
 			if !rec.AIAnalyzed {
 				rec.AnalysisState = "claimed"
+				rec.AnalysisError = ""
 				rec.ClaimedBy = claimer
 				rec.ClaimedAt = &now
 				s.dirtyAIOps = true
@@ -500,6 +502,186 @@ func (s *Store) ClaimPatrolRecord(id, clientName, clientIP string) (*PatrolRecor
 	}
 	s.rtMu.Unlock()
 	return nil, ErrNotFound
+}
+
+// ReleasePatrolClaim returns an external MCP "claimed" patrol record back to "pending_external"
+// so another external AI session can re-claim and complete it.
+func (s *Store) ReleasePatrolClaim(id, clientIP string) (*PatrolRecord, error) {
+	if !s.IsReady() {
+		return nil, ErrVaultLocked
+	}
+	s.rtMu.Lock()
+	if s.aiopsRT == nil {
+		s.rtMu.Unlock()
+		return nil, ErrNotFound
+	}
+	for i := range s.aiopsRT.PatrolRecords {
+		if s.aiopsRT.PatrolRecords[i].ID == id {
+			rec := &s.aiopsRT.PatrolRecords[i]
+			if rec.AIAnalyzed {
+				s.rtMu.Unlock()
+				return nil, fmt.Errorf("%w: 该巡检记录已完成 AI 研判，无需释放", ErrInvalidInput)
+			}
+			if IsHeadlessPatrolRecord(*rec) || rec.AnalysisState == "analyzing" {
+				s.rtMu.Unlock()
+				return nil, fmt.Errorf("%w: 本机无头研判任务不支持释放到外部 MCP 队列，请使用「重新研判」", ErrInvalidInput)
+			}
+			if rec.AnalysisState != "claimed" {
+				s.rtMu.Unlock()
+				return nil, fmt.Errorf("%w: 该巡检记录当前并非外部 AI 已认领状态", ErrInvalidInput)
+			}
+			prevClaimer := rec.ClaimedBy
+			rec.AnalysisState = "pending_external"
+			rec.AnalysisError = ""
+			rec.ClaimedBy = ""
+			rec.ClaimedAt = nil
+			s.dirtyAIOps = true
+			s.appendAuditRuntimeLocked("mcp.patrol_release", rec.ID, fmt.Sprintf("管理员释放外部 AI (%s) 的巡检认领状态，重新放回待研判队列", prevClaimer), clientIP, true)
+			cp := cloneSinglePatrolRecord(*rec)
+			s.rtMu.Unlock()
+			s.triggerFlush()
+			return &cp, nil
+		}
+	}
+	s.rtMu.Unlock()
+	return nil, ErrNotFound
+}
+
+// MarkPatrolAnalysisRunning transitions an unanalyzed patrol record into local async "analyzing" state.
+func (s *Store) MarkPatrolAnalysisRunning(id, aiSource, claimedBy, clientIP string) (*PatrolRecord, error) {
+	if !s.IsReady() {
+		return nil, ErrVaultLocked
+	}
+	now := time.Now().UTC()
+	s.rtMu.Lock()
+	if s.aiopsRT == nil {
+		s.rtMu.Unlock()
+		return nil, ErrNotFound
+	}
+	for i := range s.aiopsRT.PatrolRecords {
+		if s.aiopsRT.PatrolRecords[i].ID == id {
+			rec := &s.aiopsRT.PatrolRecords[i]
+			if rec.AIAnalyzed {
+				s.rtMu.Unlock()
+				return nil, fmt.Errorf("%w: 该巡检记录已完成 AI 研判", ErrInvalidInput)
+			}
+			rec.AnalysisState = "analyzing"
+			rec.AnalysisError = ""
+			rec.AISource = strings.TrimSpace(aiSource)
+			rec.ClaimedBy = strings.TrimSpace(claimedBy)
+			rec.ClaimedAt = &now
+			rec.ExternalDeadlineAt = nil
+			rec.DeepEvidence = nil
+			s.dirtyAIOps = true
+			s.appendAuditRuntimeLocked("ai.patrol_analysis_retry", rec.ID, fmt.Sprintf("启动后台巡检 AI 研判 (来源=%s)", rec.AISource), clientIP, true)
+			cp := cloneSinglePatrolRecord(*rec)
+			s.rtMu.Unlock()
+			s.triggerFlush()
+			return &cp, nil
+		}
+	}
+	s.rtMu.Unlock()
+	return nil, ErrNotFound
+}
+
+// MarkPatrolAnalysisFailed transitions an unanalyzed patrol record into terminal "analysis_failed" state
+// with a redacted diagnostic reason and optional partial forensic evidence trace.
+// If the record was already analyzed concurrently (e.g. submit_patrol_report raced with timeout), it is left untouched.
+func (s *Store) MarkPatrolAnalysisFailed(id, aiSource, errMsg string, partialEvidence []string, clientIP string) (*PatrolRecord, error) {
+	if !s.IsReady() {
+		return nil, ErrVaultLocked
+	}
+	cleanErr := RedactSensitiveText(strings.TrimSpace(errMsg))
+	if cleanErr == "" {
+		cleanErr = "后台 AI 巡检研判执行失败"
+	}
+	if len([]rune(cleanErr)) > 600 {
+		cleanErr = string([]rune(cleanErr)[:600]) + "..."
+	}
+	cleanEvidence := make([]string, 0, len(partialEvidence))
+	for _, ev := range partialEvidence {
+		ev = RedactSensitiveText(strings.TrimSpace(ev))
+		if ev != "" {
+			cleanEvidence = append(cleanEvidence, ev)
+		}
+	}
+
+	s.rtMu.Lock()
+	if s.aiopsRT == nil {
+		s.rtMu.Unlock()
+		return nil, ErrNotFound
+	}
+	for i := range s.aiopsRT.PatrolRecords {
+		if s.aiopsRT.PatrolRecords[i].ID == id {
+			rec := &s.aiopsRT.PatrolRecords[i]
+			if rec.AIAnalyzed {
+				cp := cloneSinglePatrolRecord(*rec)
+				s.rtMu.Unlock()
+				return &cp, nil
+			}
+			rec.AnalysisState = "analysis_failed"
+			rec.AnalysisError = cleanErr
+			if strings.TrimSpace(aiSource) != "" {
+				rec.AISource = strings.TrimSpace(aiSource)
+			}
+			if len(cleanEvidence) > 0 {
+				rec.DeepEvidence = cleanEvidence
+			}
+			if rec.Status != "healthy" {
+				rec.Unread = true
+			}
+			s.dirtyAIOps = true
+			s.appendAuditRuntimeLocked("ai.patrol_analysis_failed", rec.ID, fmt.Sprintf("后台巡检 AI 研判失败: %s", cleanErr), clientIP, false)
+			cp := cloneSinglePatrolRecord(*rec)
+			s.rtMu.Unlock()
+			s.triggerFlush()
+			return &cp, nil
+		}
+	}
+	s.rtMu.Unlock()
+	return nil, ErrNotFound
+}
+
+// RecoverOrphanedHeadlessPatrols transitions any persisted in-flight local patrol analyses
+// (including legacy "claimed" Antigravity CLI records from prior versions) that have no live runner
+// into "analysis_failed" so restarted instances never stay stuck indefinitely.
+func (s *Store) RecoverOrphanedHeadlessPatrols(activeIDs map[string]bool) int {
+	if !s.IsReady() {
+		return 0
+	}
+	s.rtMu.Lock()
+	recovered := 0
+	if s.aiopsRT != nil {
+		for i := range s.aiopsRT.PatrolRecords {
+			rec := &s.aiopsRT.PatrolRecords[i]
+			if rec.AIAnalyzed || activeIDs[rec.ID] {
+				continue
+			}
+			isOrphan := rec.AnalysisState == "analyzing" ||
+				(rec.AnalysisState == "claimed" && IsHeadlessPatrolRecord(*rec))
+			if !isOrphan {
+				continue
+			}
+			rec.AnalysisState = "analysis_failed"
+			if rec.AISource == "" {
+				rec.AISource = "antigravity_cli"
+			}
+			// Clear any stale false-positive AIWebhookNotified flag left by prior versions when AIAnalyzed is false.
+			rec.AIWebhookNotified = false
+			rec.AnalysisError = "上次后台 AI 无头研判因服务重启、连接中断或超时异常中止，已自动释放状态；请点击「重新研判」再次分析。"
+			if rec.Status != "healthy" {
+				rec.Unread = true
+			}
+			s.dirtyAIOps = true
+			s.appendAuditRuntimeLocked("ai.patrol_orphan_recovered", rec.ID, "服务启动时自动回收未完成的无头巡检研判任务", "patrol-recovery", true)
+			recovered++
+		}
+	}
+	s.rtMu.Unlock()
+	if recovered > 0 {
+		s.triggerFlush()
+	}
+	return recovered
 }
 
 // UpdatePatrolRecordAnalysis writes AI analysis results (external MCP or fallback built-in) into an existing PatrolRecord.
@@ -539,6 +721,7 @@ func (s *Store) UpdatePatrolRecordAnalysis(id string, upd PatrolAnalysisUpdate, 
 			}
 			rec.AIAnalyzed = true
 			rec.AIAnalyzedAt = &now
+			rec.AnalysisError = ""
 			if upd.AnalysisState != "" {
 				rec.AnalysisState = upd.AnalysisState
 			} else {
@@ -564,6 +747,8 @@ func (s *Store) UpdatePatrolRecordAnalysis(id string, upd PatrolAnalysisUpdate, 
 			}
 			if len(cleanEvidence) > 0 {
 				rec.DeepEvidence = cleanEvidence
+			} else if upd.ReplaceDeepEvidence {
+				rec.DeepEvidence = nil
 			}
 			if upd.AIWebhookNotified != nil {
 				rec.AIWebhookNotified = *upd.AIWebhookNotified
@@ -598,7 +783,8 @@ func (s *Store) UpdatePatrolRecordAnalysis(id string, upd PatrolAnalysisUpdate, 
 
 // MarkPatrolWebhookNotified marks an existing patrol record as webhook-notified without
 // mutating AIAnalyzedAt or emitting a duplicate analysis audit entry.
-func (s *Store) MarkPatrolWebhookNotified(id string) {
+// AIWebhookNotified is ONLY set when aiIncluded is true AND the record actually has AIAnalyzed == true.
+func (s *Store) MarkPatrolWebhookNotified(id string, aiIncluded bool) {
 	if !s.IsReady() || strings.TrimSpace(id) == "" {
 		return
 	}
@@ -607,8 +793,11 @@ func (s *Store) MarkPatrolWebhookNotified(id string) {
 	if s.aiopsRT != nil {
 		for i := range s.aiopsRT.PatrolRecords {
 			if s.aiopsRT.PatrolRecords[i].ID == id {
-				s.aiopsRT.PatrolRecords[i].AIWebhookNotified = true
-				s.aiopsRT.PatrolRecords[i].WebhookNotified = true
+				rec := &s.aiopsRT.PatrolRecords[i]
+				rec.WebhookNotified = true
+				if aiIncluded && rec.AIAnalyzed {
+					rec.AIWebhookNotified = true
+				}
 				s.dirtyAIOps = true
 				changed = true
 				break
@@ -767,7 +956,7 @@ func (s *Store) CountExternalPending() (pendingPatrols int, pendingApprovals int
 		return 0, 0
 	}
 	for _, rec := range s.aiopsRT.PatrolRecords {
-		if rec.AnalysisState == "pending_external" || rec.AnalysisState == "claimed" {
+		if IsExternalPendingPatrol(rec) {
 			pendingPatrols++
 		}
 	}

@@ -39,8 +39,12 @@ func SendPatrolAlertWebhook(ctx context.Context, transport HTTPTransport, ch vau
 	md.WriteString(fmt.Sprintf("### [ServerNeedSafe] AI 巡检%s\n", statusLabel))
 	md.WriteString(fmt.Sprintf("- **巡检时间**：%s\n", rec.CompletedAt.Local().Format("2006-01-02 15:04:05")))
 	md.WriteString(fmt.Sprintf("- **主机统计**：共 %d 台（正常 %d · 预警 %d · 严重 %d）\n", rec.TotalServers, rec.HealthyCount, rec.WarningCount, rec.CriticalCount))
-	if rec.AnalysisState == "pending_external" || rec.AnalysisState == "claimed" {
+	if rec.AnalysisState == "pending_external" || (rec.AnalysisState == "claimed" && !vault.IsHeadlessPatrolRecord(rec)) {
 		md.WriteString("- **AI 研判状态**：原始异常速报（已进入待研判队列，等待外部 AI 通过 MCP 深度取证回写）\n")
+	} else if rec.AnalysisState == "analysis_failed" {
+		md.WriteString(fmt.Sprintf("- **AI 研判状态**：自动研判未完成（已自动补发原始异常告警）：%s\n", truncateStr(nonEmpty(rec.AnalysisError, "执行失败或超时"), 240)))
+	} else if rec.AISource == "antigravity_cli" && rec.AIAnalyzed {
+		md.WriteString(fmt.Sprintf("- **AI 研判来源**：Antigravity CLI 无头自主取证 (`%s`)\n", nonEmpty(rec.AIModel, "Antigravity CLI")))
 	} else if rec.AISource == "external_mcp" && rec.AIAnalyzed {
 		srcName := nonEmpty(rec.ExternalClient, "外部 AI (MCP)")
 		if rec.AIModel != "" {
@@ -48,7 +52,7 @@ func SendPatrolAlertWebhook(ctx context.Context, transport HTTPTransport, ch vau
 		}
 		md.WriteString(fmt.Sprintf("- **AI 研判来源**：外部 AI 接管 (`%s`)\n", srcName))
 	} else if rec.AnalysisState == "fallback_completed" && rec.AIAnalyzed {
-		md.WriteString(fmt.Sprintf("- **AI 研判来源**：外部 AI 超时未认领，已由内置模型兜底 (`%s`)\n", nonEmpty(rec.AIModel, "内置模型")))
+		md.WriteString(fmt.Sprintf("- **AI 研判来源**：自动回退内置模型兜底 (`%s`)\n", nonEmpty(rec.AIModel, "内置模型")))
 	}
 
 	for _, f := range rec.Findings {
@@ -84,7 +88,9 @@ func SendPatrolAlertWebhook(ctx context.Context, transport HTTPTransport, ch vau
 	markdownText := md.String()
 
 	titleText := fmt.Sprintf("ServerNeedSafe · AI 巡检%s", statusLabel)
-	if rec.AISource == "external_mcp" && rec.AIAnalyzed {
+	if rec.AISource == "antigravity_cli" && rec.AIAnalyzed {
+		titleText = fmt.Sprintf("ServerNeedSafe · Antigravity CLI 深度巡检报告 (%s)", statusLabel)
+	} else if rec.AISource == "external_mcp" && rec.AIAnalyzed {
 		titleText = fmt.Sprintf("ServerNeedSafe · %s 深度巡检报告 (%s)", nonEmpty(rec.ExternalClient, "外部 AI"), statusLabel)
 	}
 	colorTemplate := map[string]string{"critical": "red", "warning": "orange", "healthy": "turquoise"}[rec.Status]
@@ -98,6 +104,7 @@ func SendPatrolAlertWebhook(ctx context.Context, transport HTTPTransport, ch vau
 		"patrol_id":       rec.ID,
 		"status":          rec.Status,
 		"analysis_state":  rec.AnalysisState,
+		"analysis_error":  rec.AnalysisError,
 		"ai_source":       rec.AISource,
 		"external_client": rec.ExternalClient,
 		"timestamp":       rec.CompletedAt.Format(time.RFC3339),

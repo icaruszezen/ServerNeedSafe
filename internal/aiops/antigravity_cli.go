@@ -214,6 +214,27 @@ func (r *AntigravityRunner) CleanupSessionWorkspace(sessionID string) {
 	}
 }
 
+// PatrolWorkspaceDir returns a per-record isolated workspace directory under `<WorkspaceRoot>/patrol/<recordID>`
+// so concurrent retries or overlapping patrol runs never overwrite each other's ephemeral `.agents/mcp_config.json`.
+func (r *AntigravityRunner) PatrolWorkspaceDir(recordID string) string {
+	safe := sanitizeWorkspaceSegment(recordID)
+	if safe == "" {
+		safe = uuid.NewString()[:8]
+	}
+	return filepath.Join(r.WorkspaceRoot(), "patrol", safe)
+}
+
+// CleanupPatrolWorkspace removes the temporary per-record patrol workspace directory after a run finishes.
+func (r *AntigravityRunner) CleanupPatrolWorkspace(recordID string) {
+	if r == nil || strings.TrimSpace(recordID) == "" {
+		return
+	}
+	dir := r.PatrolWorkspaceDir(recordID)
+	if strings.HasPrefix(dir, filepath.Join(r.WorkspaceRoot(), "patrol")+string(os.PathSeparator)) {
+		_ = os.RemoveAll(dir)
+	}
+}
+
 // SettingsPath returns the official Antigravity CLI settings path (`~/.gemini/antigravity-cli/settings.json`).
 func (r *AntigravityRunner) SettingsPath() string {
 	home := r.userHomeDir()
@@ -800,7 +821,7 @@ description: 通过 ServerNeedSafe 内部回环 MCP 网关执行多服务器监�
 - 始终优先利用 ` + "`get_ops_context`" + `、` + "`get_monitor_overview`" + `、` + "`get_server_detail`" + ` 与 ` + "`list_alerts`" + ` 了解受管主机现状与运维红线，避免重复探测。
 - 诊断 Linux 与 macOS/Darwin 主机时注意区分系统命令（Linux 用 ` + "`ss`/`journalctl`/`free`/`systemctl`" + `，macOS 用 ` + "`netstat`/`lsof`/`vm_stat`/`launchctl`/`log show`" + `）。
 - 发现新服务拓扑、端口用途或典型故障根因时，调用 ` + "`update_host_memory`" + ` 或 ` + "`save_memory`" + ` 沉淀知识（严禁含明文密码/密钥）。
-- 后台 7×24 巡检研判时：通过 ` + "`claim_patrol`" + ` 获取上下文与发现项 -> ` + "`exec_readonly_ssh`" + ` / ` + "`sftp_read_file`" + ` 深度取证 -> ` + "`submit_patrol_report`" + ` 回写结论（并按需用 ` + "`propose_change_plan`" + ` 提交修复计划至审批队列）。
+- 后台 7×24 巡检研判时：巡检单已由系统直接分配，无需调用 ` + "`claim_patrol`" + `；优先针对异常主机调用 ` + "`get_ops_context`" + ` -> 用 ` + "`exec_readonly_ssh`" + ` / ` + "`sftp_read_file`" + ` 合并轻量只读取证 -> 第一时间调用 ` + "`submit_patrol_report`" + ` 回写结论（最后再按需沉淀记忆或用 ` + "`propose_change_plan`" + ` 提交修复计划）。
 `
 }
 

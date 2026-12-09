@@ -364,6 +364,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/ai/patrol/config", s.requireAuth(s.handleUpdatePatrolConfig))
 	s.mux.HandleFunc("GET /api/ai/patrol/records", s.requireAuth(s.handleListPatrolRecords))
 	s.mux.HandleFunc("POST /api/ai/patrol/run", s.requireAuth(s.handleRunPatrolNow))
+	s.mux.HandleFunc("POST /api/ai/patrol/records/{id}/retry", s.requireAuth(s.handleRetryPatrolRecord))
+	s.mux.HandleFunc("POST /api/ai/patrol/records/{id}/release", s.requireAuth(s.handleReleasePatrolRecord))
 	s.mux.HandleFunc("POST /api/ai/test-webhook", s.requireAuth(s.handleTestAIWebhook))
 
 	// External AI Takeover (MCP Streamable HTTP Gateway, Persistent Scoped Tokens & External HITL Approvals)

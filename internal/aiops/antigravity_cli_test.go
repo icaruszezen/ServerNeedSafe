@@ -406,3 +406,74 @@ func TestClassifyCommandFail2banAndFirewallReadOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildAntigravityPatrolPromptAndPartialEvidence(t *testing.T) {
+	rec := &vault.PatrolRecord{
+		ID:            "patrol-rec-1234",
+		Status:        "warning",
+		TotalServers:  3,
+		HealthyCount:  2,
+		WarningCount:  1,
+		CriticalCount: 0,
+		Findings: []vault.PatrolFinding{
+			{ServerID: "srv-ok-1", ServerName: "web-ok-1", Host: "10.0.0.1:22", Reachable: true, Severity: "healthy"},
+			{ServerID: "srv-ok-2", ServerName: "web-ok-2", Host: "10.0.0.2:22", Reachable: true, Severity: "healthy"},
+			{
+				ServerID:       "srv-warn-1",
+				ServerName:     "edge-ssh",
+				Host:           "10.0.0.9:22",
+				Reachable:      true,
+				Severity:       "warning",
+				SSHFailCount1h: 21,
+				Anomalies:      []string{"近 1 小时检测到 21 次 SSH 失败认证尝试"},
+			},
+		},
+	}
+
+	prompt := buildAntigravityPatrolPrompt(rec)
+	if !strings.Contains(prompt, "巡检记录 ID: patrol-rec-1234") {
+		t.Fatalf("expected patrol record ID marker in prompt, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "无需**调用 claim_patrol") {
+		t.Fatalf("expected explicit instruction not to call claim_patrol, got:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "srv-warn-1") || !strings.Contains(prompt, "其余健康主机（2 台") {
+		t.Fatalf("expected anomalous focus and healthy summary, got:\n%s", prompt)
+	}
+
+	// Verify skill markdown also omits stale claim_patrol directive
+	skill := buildHeadlessSkillMarkdown()
+	if !strings.Contains(skill, "无需调用 `claim_patrol`") {
+		t.Fatalf("expected updated headless skill markdown, got:\n%s", skill)
+	}
+
+	// Verify per-record workspace isolation & cleanup
+	runner := NewAntigravityRunner(t.TempDir())
+	wsA := runner.PatrolWorkspaceDir("rec-alpha")
+	wsB := runner.PatrolWorkspaceDir("rec-beta")
+	if wsA == wsB {
+		t.Fatalf("expected distinct patrol workspaces, both were %s", wsA)
+	}
+	if err := os.MkdirAll(wsA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner.CleanupPatrolWorkspace("rec-alpha")
+	if _, err := os.Stat(wsA); !os.IsNotExist(err) {
+		t.Fatalf("expected patrol workspace cleaned up, stat err=%v", err)
+	}
+
+	// Verify partial forensic evidence extraction redacts & caps cleanly
+	partial := extractPartialPatrolEvidence(&AntigravityRunResult{
+		ToolCalls: []vault.AIToolCallRecord{
+			{Name: "exec_readonly_ssh", Summary: "远程 SSH: journalctl -u ssh -n 30", Status: "completed", Output: "Failed password for root from 203.0.113.50"},
+			{Name: "exec_readonly_ssh", Summary: "远程 SSH: ss -tulnp", Status: "interrupted", Output: ""},
+		},
+		Response: "初步确认存在来自 203.0.113.50 的 SSH 暴力破解",
+	})
+	if len(partial) != 3 {
+		t.Fatalf("expected 3 partial evidence lines, got %d: %+v", len(partial), partial)
+	}
+	if !strings.Contains(partial[0], "203.0.113.50") || !strings.Contains(partial[1], "中断时执行中") {
+		t.Fatalf("unexpected partial evidence formatting: %+v", partial)
+	}
+}

@@ -71,11 +71,15 @@ type Service struct {
 
 	mu                 sync.Mutex
 	headlessBridge     HeadlessMCPBridge
-	patrolRunning      bool
-	lastPatrolAt       *time.Time
-	nextPatrolAt       *time.Time
-	patrolWakeCh       chan struct{}
-	stopCh             chan struct{}
+	patrolRunning       bool
+	lastPatrolAt        *time.Time
+	nextPatrolAt        *time.Time
+	patrolWakeCh        chan struct{}
+	patrolAnalyzeMu     sync.Mutex
+	patrolAnalyzing     map[string]context.CancelFunc
+	patrolAnalyzeClosed bool
+	patrolAnalyzeWG     sync.WaitGroup
+	stopCh              chan struct{}
 	onPersist          func()
 	patrolNotifyHook   func(ctx context.Context, rec vault.PatrolRecord) bool
 	approvalNotifyHook func(ctx context.Context, ap vault.ExternalApproval) bool
@@ -107,6 +111,7 @@ func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 		llm:              llmClient,
 		agy:              NewAntigravityRunner(store.DataDir()),
 		patrolWakeCh:     make(chan struct{}, 1),
+		patrolAnalyzing:  make(map[string]context.CancelFunc),
 		stopCh:           make(chan struct{}),
 		sessionLocks:     make(map[string]*sync.Mutex),
 		sessionRuns:      make(map[string]*SessionRun),
@@ -117,8 +122,13 @@ func NewService(store *vault.Store, sshMgr *sshmanager.Manager) *Service {
 		extSubs:          make(map[string]map[chan struct{}]struct{}),
 	}
 
-	// When store becomes ready at startup/setup, wake up patrol scheduler immediately
+	// When store becomes ready at startup/setup, recover any orphaned headless patrol runs
+	// left behind by a prior crash/restart and wake up the patrol scheduler immediately.
+	if store.IsReady() {
+		svc.recoverOrphanedHeadlessPatrols()
+	}
 	store.RegisterOnReady(func() {
+		svc.recoverOrphanedHeadlessPatrols()
 		svc.NotifyPatrolConfigUpdated()
 	})
 
@@ -253,11 +263,21 @@ func (s *Service) Close() {
 	s.sessionRunsClosed = true
 	s.sessionRunMu.Unlock()
 
+	s.patrolAnalyzeMu.Lock()
+	s.patrolAnalyzeClosed = true
+	for _, cancel := range s.patrolAnalyzing {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	s.patrolAnalyzeMu.Unlock()
+
 	if s.baseCancel != nil {
 		s.baseCancel(errApprovalServiceShutdown)
 	}
 	s.extExecWG.Wait()
 	s.sessionRunWG.Wait()
+	s.patrolAnalyzeWG.Wait()
 
 	s.extExecMu.Lock()
 	clear(s.extExecCancel)
@@ -266,6 +286,10 @@ func (s *Service) Close() {
 	s.sessionRunMu.Lock()
 	clear(s.sessionRuns)
 	s.sessionRunMu.Unlock()
+
+	s.patrolAnalyzeMu.Lock()
+	clear(s.patrolAnalyzing)
+	s.patrolAnalyzeMu.Unlock()
 
 	s.extSubMu.Lock()
 	for _, subs := range s.extSubs {

@@ -414,17 +414,18 @@ func (s *Service) buildAntigravityChatPrompt(sess *vault.AIChatSession, turnMess
 
 // enrichPatrolWithAntigravityCLI runs official `agy -p` connected to the private loopback MCP bridge
 // (strictly read-only + submit_patrol_report + HITL propose_change_plan) to forensically diagnose patrol anomalies.
-func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault.PatrolRecord) error {
+// On failure or timeout before `submit_patrol_report`, it returns any redacted partial forensic tool traces collected.
+func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault.PatrolRecord) ([]string, error) {
 	cfg, err := s.store.GetAntigravityCLIConfig()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !cfg.Enabled {
-		return fmt.Errorf("Antigravity CLI 无头运行时未启用")
+		return nil, fmt.Errorf("Antigravity CLI 无头运行时未启用")
 	}
 	bridge := s.getHeadlessMCPBridge()
 	if bridge == nil {
-		return fmt.Errorf("内部无头 MCP 桥接服务尚未就绪")
+		return nil, fmt.Errorf("内部无头 MCP 桥接服务尚未就绪")
 	}
 
 	serverIDs := make([]string, 0, len(rec.Findings))
@@ -443,7 +444,7 @@ func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault
 		ModelName:      nonEmpty(cfg.Model, "Antigravity CLI"),
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer revokeToken()
 
@@ -452,29 +453,18 @@ func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault
 		agentsMDContent = amd.Content
 	}
 
-	evidenceBytes, _ := json.MarshalIndent(rec.Findings, "", "  ")
-	prompt := fmt.Sprintf(`请作为 ServerNeedSafe 资深 SRE 接管本次后台只读安全与健康巡检研判任务：
-- 巡检记录 ID: %s
-- 总体状态: %s（正常 %d 台 / 预警 %d 台 / 严重 %d 台）
-
-请严格按以下 SOP 执行（严禁操作宿主机本地 Shell/文件，仅使用 %s MCP 工具）：
-1. 调用 get_ops_context 查阅全局 AGENTS.md、受检主机画像（注意已知业务端口与避坑红线，避免误报）及长期记忆。
-2. 针对出现异常或告警的主机，调用 exec_readonly_ssh 或 sftp_read_file 进行深度只读取证（区分 Linux 与 macOS 命令），拿到确凿根因证据。
-3. 务必调用 submit_patrol_report(patrol_record_id=%q, summary=..., root_cause=..., deep_evidence=[...], recommendations=[...], dispatch_webhook=false) 将结构化研判结论回写到 ServerNeedSafe。
-4. 若发现新服务或典型根因，调用 update_host_memory / save_memory 沉淀知识（严禁含凭据）。
-5. 如有明确且安全的线上修复措施，可调用 propose_change_plan 提交有序变更计划至 HITL 审批队列（绝不自动执行变更）。
-
-各主机初始巡检发现 JSON:
-%s`, rec.ID, rec.Status, rec.HealthyCount, rec.WarningCount, rec.CriticalCount, vault.AntigravityHeadlessMCPServerName, rec.ID, string(evidenceBytes))
-
+	prompt := buildAntigravityPatrolPrompt(rec)
 	patrolTimeout := time.Duration(cfg.PatrolTimeoutSec) * time.Second
 	if patrolTimeout < 60*time.Second {
 		patrolTimeout = 480 * time.Second
 	}
 
+	wsDir := s.agy.PatrolWorkspaceDir(rec.ID)
+	defer s.agy.CleanupPatrolWorkspace(rec.ID)
+
 	res, runErr := s.agy.RunHeadless(ctx, cfg, AntigravityRunRequest{
 		Prompt:        prompt,
-		WorkspaceDir:  filepath.Join(s.agy.WorkspaceRoot(), "patrol"),
+		WorkspaceDir:  wsDir,
 		Model:         cfg.Model,
 		Effort:        cfg.Effort,
 		Timeout:       patrolTimeout,
@@ -485,21 +475,27 @@ func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault
 		IncludeSkills: true,
 		AgentsMD:      agentsMDContent,
 	})
-	if runErr != nil {
-		return runErr
-	}
 
-	// Reload from store: if agy already called submit_patrol_report, we're done!
+	// Always check the store BEFORE inspecting runErr: if `agy` already called `submit_patrol_report`
+	// and only timed out or exited non-zero during post-report memory wrap-up, preserve the completed report!
 	if latest, gErr := s.store.GetPatrolRecord(rec.ID); gErr == nil && latest != nil && latest.AIAnalyzed {
 		*rec = *latest
-		return nil
+		return nil, nil
+	}
+
+	partialEvidence := extractPartialPatrolEvidence(res)
+	if runErr != nil {
+		return partialEvidence, runErr
 	}
 
 	// Fallback parser: if agy responded cleanly in text/JSON without invoking submit_patrol_report,
 	// still persist its conclusion onto the patrol record so no insight is lost.
-	raw := strings.TrimSpace(res.Response)
+	raw := ""
+	if res != nil {
+		raw = strings.TrimSpace(res.Response)
+	}
 	if raw == "" {
-		return fmt.Errorf("Antigravity CLI 完成运行但未回写巡检报告且输出为空")
+		return partialEvidence, fmt.Errorf("Antigravity CLI 完成运行但未回写巡检报告且输出为空")
 	}
 
 	summary := ""
@@ -523,20 +519,126 @@ func (s *Service) enrichPatrolWithAntigravityCLI(ctx context.Context, rec *vault
 	}
 
 	markUnread := rec.Status != "healthy"
-	modelName := nonEmpty(res.Model, nonEmpty(cfg.Model, "Antigravity CLI"))
+	modelName := nonEmpty(cfg.Model, "Antigravity CLI")
+	if res != nil && strings.TrimSpace(res.Model) != "" {
+		modelName = strings.TrimSpace(res.Model)
+	}
 	updated, uErr := s.store.UpdatePatrolRecordAnalysis(rec.ID, vault.PatrolAnalysisUpdate{
-		AnalysisState:     "completed",
-		AISource:          "antigravity_cli",
-		ExternalClient:    "Antigravity CLI (Headless)",
-		AIModel:           modelName,
-		AISummary:         summary,
-		AIRootCause:       rootCause,
-		AIRecommendations: recommendations,
-		MarkUnread:        &markUnread,
+		AnalysisState:       "completed",
+		AISource:            "antigravity_cli",
+		ExternalClient:      "Antigravity CLI (Headless)",
+		AIModel:             modelName,
+		AISummary:           summary,
+		AIRootCause:         rootCause,
+		AIRecommendations:   recommendations,
+		DeepEvidence:        partialEvidence,
+		ReplaceDeepEvidence: true,
+		MarkUnread:          &markUnread,
 	}, "patrol-antigravity-cli")
 	if uErr != nil {
-		return uErr
+		return partialEvidence, uErr
 	}
 	*rec = *updated
-	return nil
+	return nil, nil
+}
+
+func buildAntigravityPatrolPrompt(rec *vault.PatrolRecord) string {
+	var anomalous []vault.PatrolFinding
+	var healthyNames []string
+	var anomalousIDs []string
+	for _, f := range rec.Findings {
+		if !f.Reachable || len(f.Anomalies) > 0 || (f.Severity != "" && f.Severity != "healthy") {
+			anomalous = append(anomalous, f)
+			if f.ServerID != "" {
+				anomalousIDs = append(anomalousIDs, f.ServerID)
+			}
+		} else {
+			healthyNames = append(healthyNames, fmt.Sprintf("%s (%s)", f.ServerName, f.Host))
+		}
+	}
+
+	if len(anomalous) == 0 {
+		evidenceBytes, _ := json.MarshalIndent(rec.Findings, "", "  ")
+		return fmt.Sprintf(`请作为 ServerNeedSafe 资深 SRE 完成本次后台只读巡检汇总研判任务：
+- 巡检记录 ID: %s
+- 总体状态: %s（正常 %d 台 / 预警 %d 台 / 严重 %d 台）
+
+请严格按以下高效 SOP 执行（严禁操作宿主机本地 Shell/文件，仅使用 %s MCP 工具）：
+1. 本巡检单已由系统自动分配，**无需**调用 claim_patrol 或 list_patrol_records。
+2. 当前所有主机指标均在基线范围内，无需逐台执行冗余 SSH 探测；可快速查阅 get_ops_context（可选）后，**立即调用** submit_patrol_report(patrol_record_id=%q, summary=..., root_cause=..., deep_evidence=[...], recommendations=[...], dispatch_webhook=false) 回写简洁的健康巡检总结。
+
+各主机初始巡检发现 JSON:
+%s`, rec.ID, rec.Status, rec.HealthyCount, rec.WarningCount, rec.CriticalCount, vault.AntigravityHeadlessMCPServerName, rec.ID, string(evidenceBytes))
+	}
+
+	anomalousBytes, _ := json.MarshalIndent(anomalous, "", "  ")
+	healthyLine := "无"
+	if len(healthyNames) > 0 {
+		healthyLine = strings.Join(healthyNames, "、")
+	}
+	return fmt.Sprintf(`请作为 ServerNeedSafe 资深 SRE 接管本次后台只读安全与健康巡检研判任务：
+- 巡检记录 ID: %s
+- 总体状态: %s（正常 %d 台 / 预警 %d 台 / 严重 %d 台）
+- 需重点排查的异常主机 server_ids: %s
+- 其余健康主机（%d 台，指标正常无需重复探测）: %s
+
+请严格按以下高效 SOP 执行（严禁操作宿主机本地 Shell/文件，仅使用 %s MCP 工具）：
+1. 本巡检单已由系统直接分配并锁定，**无需**调用 claim_patrol 或 list_patrol_records。
+2. 先调用 1 次 get_ops_context（仅传入异常主机 server_ids）查阅全局 AGENTS.md、受检主机画像（已知业务端口与避坑红线）及长期记忆。
+3. **仅针对异常/不可达主机**执行精准轻量只读取证（区分 Linux 与 macOS 命令）：尽量合并为 1～2 次 exec_readonly_ssh 批量调用，所有日志/进程命令务必加时间窗口或行数上限（如 tail -n 40、--since "1 hour ago"、head -n 30），避免慢查询或逐台探测健康主机。
+4. 拿到确凿证据后，**务必第一时间优先调用** submit_patrol_report(patrol_record_id=%q, summary=..., root_cause=..., deep_evidence=[...], recommendations=[...], dispatch_webhook=false) 将结构化研判结论落盘，防止在后续收尾阶段超时丢失报告。
+5. 报告提交完成后，再按需轻量调用 update_host_memory / save_memory 沉淀新知识（严禁含凭据），或对明确安全的线上修复调用 propose_change_plan 提交 HITL 审批计划（绝不自动执行变更）。
+
+异常主机初始巡检发现 JSON:
+%s`,
+		rec.ID,
+		rec.Status,
+		rec.HealthyCount,
+		rec.WarningCount,
+		rec.CriticalCount,
+		strings.Join(anomalousIDs, ", "),
+		len(healthyNames),
+		healthyLine,
+		vault.AntigravityHeadlessMCPServerName,
+		rec.ID,
+		string(anomalousBytes),
+	)
+}
+
+func extractPartialPatrolEvidence(res *AntigravityRunResult) []string {
+	if res == nil {
+		return nil
+	}
+	var out []string
+	for _, tc := range res.ToolCalls {
+		if len(out) >= 6 {
+			break
+		}
+		if tc.Name == "submit_patrol_report" && tc.Status == "completed" {
+			continue
+		}
+		label := strings.TrimSpace(tc.Summary)
+		if label == "" {
+			label = nonEmpty(strings.TrimSpace(tc.Name), "工具调用")
+		}
+		statusLabel := "已执行"
+		switch tc.Status {
+		case "running", "interrupted":
+			statusLabel = "中断时执行中"
+		case "error":
+			statusLabel = "执行异常"
+		case "blocked":
+			statusLabel = "安全拦截"
+		}
+		entry := fmt.Sprintf("[%s] %s", statusLabel, label)
+		snippet := strings.Join(strings.Fields(strings.TrimSpace(vault.RedactSensitiveText(tc.Output))), " ")
+		if snippet != "" {
+			entry += " -> " + truncateStr(snippet, 160)
+		}
+		out = append(out, entry)
+	}
+	if partialResp := strings.Join(strings.Fields(strings.TrimSpace(vault.RedactSensitiveText(res.Response))), " "); partialResp != "" {
+		out = append(out, "中断前部分研判输出: "+truncateStr(partialResp, 220))
+	}
+	return out
 }

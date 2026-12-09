@@ -4753,6 +4753,26 @@ pre,
   line-height: 1.5;
 }
 
+.patrol-analyzing-box {
+  padding: 10px 13px;
+  border-radius: 8px;
+  background: var(--accent-teal-soft);
+  border: 1px solid var(--accent-teal-border);
+  color: var(--accent-teal);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.patrol-failed-box {
+  padding: 11px 13px;
+  border-radius: 8px;
+  background: var(--danger-soft, rgba(220, 38, 38, 0.08));
+  border: 1px solid var(--danger-border, rgba(220, 38, 38, 0.25));
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
 .ap-center-list {
   display: flex;
   flex-direction: column;

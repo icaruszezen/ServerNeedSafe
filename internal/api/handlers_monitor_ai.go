@@ -1220,6 +1220,32 @@ func (s *Server) handleRunPatrolNow(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleRetryPatrolRecord(w http.ResponseWriter, r *http.Request) {
+	recID := strings.TrimSpace(r.PathValue("id"))
+	rec, err := s.cfg.AI.RetryPatrolAnalysis(recID, extractClientIP(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"record":        rec,
+		"patrol_status": s.cfg.AI.GetPatrolStatus(),
+	})
+}
+
+func (s *Server) handleReleasePatrolRecord(w http.ResponseWriter, r *http.Request) {
+	recID := strings.TrimSpace(r.PathValue("id"))
+	rec, err := s.cfg.AI.ReleasePatrolClaim(recID, extractClientIP(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"record":        rec,
+		"patrol_status": s.cfg.AI.GetPatrolStatus(),
+	})
+}
+
 func (s *Server) handleTestAIWebhook(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID     string `json:"id"`

@@ -97,15 +97,16 @@ func (s *Service) SubmitExternalPatrolReport(ctx context.Context, in ExternalPat
 	}
 	markUnread := existing.Status != "healthy"
 	updated, err := s.store.UpdatePatrolRecordAnalysis(recID, vault.PatrolAnalysisUpdate{
-		AnalysisState:     "completed",
-		AISource:          aiSource,
-		ExternalClient:    clientName,
-		AIModel:           modelName,
-		AISummary:         in.Summary,
-		AIRootCause:       in.RootCause,
-		AIRecommendations: in.Recommendations,
-		DeepEvidence:      in.DeepEvidence,
-		MarkUnread:        &markUnread,
+		AnalysisState:       "completed",
+		AISource:            aiSource,
+		ExternalClient:      clientName,
+		AIModel:             modelName,
+		AISummary:           in.Summary,
+		AIRootCause:         in.RootCause,
+		AIRecommendations:   in.Recommendations,
+		DeepEvidence:        in.DeepEvidence,
+		ReplaceDeepEvidence: true,
+		MarkUnread:          &markUnread,
 	}, in.ClientIP)
 	if err != nil {
 		return nil, err
@@ -122,13 +123,9 @@ func (s *Service) SubmitExternalPatrolReport(ctx context.Context, in ExternalPat
 		}
 		notified := s.dispatchPatrolWebhooks(ctx, webhooks, *updated)
 		if notified {
-			updated, _ = s.store.UpdatePatrolRecordAnalysis(recID, vault.PatrolAnalysisUpdate{
-				AnalysisState:     updated.AnalysisState,
-				AISource:          updated.AISource,
-				ExternalClient:    updated.ExternalClient,
-				AIModel:           updated.AIModel,
-				AIWebhookNotified: &notified,
-			}, in.ClientIP)
+			s.store.MarkPatrolWebhookNotified(recID, true)
+			updated.WebhookNotified = true
+			updated.AIWebhookNotified = true
 		}
 	}
 
