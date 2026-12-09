@@ -1294,6 +1294,18 @@ export const api = {
       { force_ai }
     ),
 
+  retryPatrolRecord: (id: string) =>
+    requestJSON<{ record: PatrolRecord; patrol_status: PatrolStatusView }>(
+      'POST',
+      `/api/ai/patrol/records/${encodeURIComponent(id)}/retry`
+    ),
+
+  releasePatrolRecord: (id: string) =>
+    requestJSON<{ record: PatrolRecord; patrol_status: PatrolStatusView }>(
+      'POST',
+      `/api/ai/patrol/records/${encodeURIComponent(id)}/release`
+    ),
+
   testWebhook: (payload: {
     id?: string;
     name?: string;

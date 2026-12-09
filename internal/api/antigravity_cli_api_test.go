@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 )
 
@@ -371,11 +373,49 @@ print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status"
 		t.Fatalf("run patrol failed: %d %+v", code, patrolRes)
 	}
 	patrolRec := patrolRes["record"].(map[string]any)
-	if patrolRec["ai_source"] != "antigravity_cli" || patrolRec["ai_analyzed"] != true {
-		t.Fatalf("expected patrol analyzed by antigravity_cli, got %+v", patrolRec)
+	patrolRecID := patrolRec["id"].(string)
+	if patrolRec["ai_source"] != "antigravity_cli" {
+		t.Fatalf("expected patrol ai_source=antigravity_cli, got %+v", patrolRec)
 	}
-	if !strings.Contains(patrolRec["ai_summary"].(string), "Antigravity CLI 无头巡检") {
-		t.Fatalf("unexpected patrol ai_summary: %+v", patrolRec["ai_summary"])
+	if st, _ := patrolRec["analysis_state"].(string); st != "analyzing" && st != "completed" {
+		t.Fatalf("expected immediate async analyzing (or completed) state, got %+v", patrolRec)
+	}
+	if ps, _ := patrolRes["patrol_status"].(map[string]any); ps != nil {
+		if cnt, _ := ps["pending_external_count"].(float64); cnt != 0 {
+			t.Fatalf("headless patrol MUST NOT inflate pending_external_count, got %+v", ps)
+		}
+	}
+
+	// Poll patrol records until background Antigravity CLI finishes writing the structured report.
+	deadline := time.Now().Add(15 * time.Second)
+	var finalRec map[string]any
+	for time.Now().Before(deadline) {
+		c2, listRes := doJSON("GET", "/api/ai/patrol/records?limit=10", nil)
+		if c2 != 200 {
+			t.Fatalf("list patrol records failed: %d", c2)
+		}
+		recs, _ := listRes["records"].([]any)
+		for _, item := range recs {
+			m := item.(map[string]any)
+			if m["id"] == patrolRecID && m["analysis_state"] == "completed" && m["ai_analyzed"] == true {
+				finalRec = m
+				break
+			}
+		}
+		if finalRec != nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalRec == nil {
+		t.Fatalf("timed out waiting for async antigravity_cli patrol %s to complete", patrolRecID)
+	}
+	if !strings.Contains(finalRec["ai_summary"].(string), "Antigravity CLI 无头巡检") {
+		t.Fatalf("unexpected patrol ai_summary: %+v", finalRec["ai_summary"])
+	}
+	wsPath := srv.cfg.AI.AntigravityRunner().PatrolWorkspaceDir(patrolRecID)
+	if _, statErr := os.Stat(wsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected per-record patrol workspace %s cleaned up after completion", wsPath)
 	}
 }
 
@@ -588,5 +628,452 @@ sys.exit(3)
 	usageMap, _ := asst["usage"].(map[string]any)
 	if usageMap == nil || int(usageMap["total_tokens"].(float64)) != 4450 {
 		t.Fatalf("expected step usage preserved on timeout message, got %+v", asst["usage"])
+	}
+}
+
+// TestPatrolHeadlessAsyncFailureRetryWebhookAndOrphanRecovery verifies the full async headless patrol lifecycle:
+// 1. Timeout before submit_patrol_report transitions cleanly to `analysis_failed` (never stuck in `claimed`),
+//    preserves redacted partial tool trace, stays excluded from `pending_external_count`, and dispatches
+//    a fallback raw alert WITHOUT falsely marking `ai_webhook_notified=true`.
+// 2. Manual retry via POST /api/ai/patrol/records/{id}/retry recovers from `analysis_failed`, preserves
+//    a report even if `agy` times out AFTER calling `submit_patrol_report`, replaces stale failure traces,
+//    and dispatches the Stage 2 deep report webhook (`ai_webhook_notified=true`).
+// 3. Startup orphan recovery automatically heals legacy `claimed` Antigravity CLI records (and clears
+//    stale false `ai_webhook_notified` flags).
+// 4. External MCP stale `claimed` records can be released back to `pending_external` or taken over locally.
+func TestPatrolHeadlessAsyncFailureRetryWebhookAndOrphanRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell stub test")
+	}
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	modeFile := filepath.Join(t.TempDir(), "stub-mode.txt")
+	if err := os.WriteFile(modeFile, []byte("fail_timeout"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATROL_TEST_MODE_FILE", modeFile)
+
+	// Capture every Webhook payload delivered during failure fallback and retry completion.
+	var whMu sync.Mutex
+	var whPayloads []map[string]any
+	whServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		whMu.Lock()
+		whPayloads = append(whPayloads, p)
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer whServer.Close()
+
+	stubBin := filepath.Join(t.TempDir(), "agy-patrol-stub")
+	stubScript := `#!/usr/bin/env python3
+import json, os, sys, urllib.request
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("agy 1.12.0-patrol-stub")
+    sys.exit(0)
+
+prompt = ""
+i = 0
+while i < len(args):
+    if args[i] in ("-p", "--print", "--prompt") and i + 1 < len(args):
+        prompt = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+with open(os.environ["PATROL_TEST_MODE_FILE"], "r") as f:
+    mode = f.read().strip()
+
+mcp_path = os.path.join(os.getcwd(), ".agents", "mcp_config.json")
+with open(mcp_path, "r") as f:
+    mcp_cfg = json.load(f)
+srv_entry = mcp_cfg["mcpServers"]["serverneedsafe_headless"]
+mcp_url = srv_entry["serverUrl"]
+token = srv_entry["headers"]["Authorization"].split("Bearer ", 1)[1]
+
+def mcp_call(method, params=None, req_id=1):
+    body = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}).encode()
+    req = urllib.request.Request(mcp_url, data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + token,
+    }, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode())
+
+cid = "conv-patrol-test"
+print(json.dumps({"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "model": "gemini-4-neon-xhigh"}}), flush=True)
+mcp_call("initialize", {"protocolVersion": "2025-03-26", "clientInfo": {"name": "antigravity-cli", "version": "1.12.0"}}, 1)
+
+rec_id = ""
+for line in prompt.splitlines():
+    if "巡检记录 ID:" in line:
+        rec_id = line.split("巡检记录 ID:", 1)[1].strip()
+        break
+
+if mode == "fail_timeout":
+    print(json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": cid,
+            "step_index": 1,
+            "state": "DONE",
+            "step_type": "tool",
+            "tool_name": "call_mcp_tool",
+            "duration_seconds": 0.4,
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "parameters": {"ServerName": "serverneedsafe_headless", "ToolName": "exec_readonly_ssh", "Arguments": {"command": "journalctl -u ssh -n 30"}},
+                "output": "Detected brute-force source 203.0.113.99 (21 failed attempts)",
+            },
+        },
+    }), flush=True)
+    print(json.dumps({
+        "event": "result",
+        "result": {
+            "conversation_id": cid,
+            "status": "ERROR",
+            "finished_reason": "print_timeout",
+            "error": "print timeout after 300s",
+        },
+    }), flush=True)
+    sys.exit(1)
+
+# mode == "submit_then_timeout": calls submit_patrol_report first, then times out during post-report cleanup!
+mcp_call("tools/call", {"name": "submit_patrol_report", "arguments": {
+    "patrol_record_id": rec_id,
+    "summary": "重试研判完成：确认目标主机端口不可达，已定位根因。",
+    "root_cause": "SSH 端口未监听或网络策略拦截。",
+    "deep_evidence": ["fresh-evidence-after-retry"],
+    "recommendations": ["核查主机 sshd 状态与防火墙策略"],
+}}, 2)
+print(json.dumps({
+    "event": "result",
+    "result": {
+        "conversation_id": cid,
+        "status": "ERROR",
+        "finished_reason": "print_timeout",
+        "error": "print timeout after 300s during save_memory",
+    },
+}), flush=True)
+sys.exit(1)
+`
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(Config{
+		DeployMode:             "server",
+		Store:                  store,
+		DisableAutoUpdateCheck: true,
+		DisableAutoVulnSync:    true,
+		DisableAutoQQBot:       true,
+	})
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	setupBody, _ := json.Marshal(map[string]string{"password": "AdminPatrolTest#2026!"})
+	setupResp, err := http.Post(ts.URL+"/api/auth/setup", "application/json", bytes.NewReader(setupBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(setupResp.Body).Decode(&loginRes)
+	_ = setupResp.Body.Close()
+	if loginRes.Token == "" {
+		t.Fatalf("setup failed")
+	}
+	doJSON := func(method, path string, payload any) (int, map[string]any) {
+		t.Helper()
+		var body io.Reader
+		if payload != nil {
+			b, _ := json.Marshal(payload)
+			body = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, body)
+		req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var out map[string]any
+		_ = json.Unmarshal(raw, &out)
+		return resp.StatusCode, out
+	}
+
+	// Enable Antigravity CLI with stub binary
+	code, _ := doJSON("PUT", "/api/ai/antigravity-cli/config", map[string]any{
+		"enabled":                true,
+		"binary_path":            stubBin,
+		"model":                  "gemini-4-neon-xhigh",
+		"patrol_timeout_sec":     120,
+		"max_concurrent_runs":    1,
+		"disable_slash_commands": true,
+	})
+	if code != 200 {
+		t.Fatalf("enable agy failed: %d", code)
+	}
+
+	// Create a server pointing at an unreachable local port so patrol produces critical status (triggers webhook!)
+	code, srvRes := doJSON("POST", "/api/servers", map[string]any{
+		"name":      "unreachable-node",
+		"host":      "127.0.0.1",
+		"port":      1,
+		"username":  "root",
+		"auth_type": "password",
+		"password":  "dummy-pass",
+	})
+	if code != 200 && code != 201 {
+		t.Fatalf("create server failed: %d %+v", code, srvRes)
+	}
+	serverID := srvRes["server"].(map[string]any)["id"].(string)
+
+	// Configure patrol with antigravity_cli mode + custom webhook
+	code, _ = doJSON("PUT", "/api/ai/patrol/config", map[string]any{
+		"enabled":                   false,
+		"interval_minutes":          60,
+		"server_ids":                []string{serverID},
+		"cpu_warn_percent":          85,
+		"mem_warn_percent":          85,
+		"disk_warn_percent":         85,
+		"ssh_fail_warn_count":       15,
+		"check_listening_ports":     true,
+		"check_privileged_users":    true,
+		"analysis_mode":             "antigravity_cli",
+		"external_fallback_minutes": 15,
+		"webhooks": []map[string]any{
+			{"name": "test-wh", "kind": "custom", "url": whServer.URL, "enabled": true},
+		},
+	})
+	if code != 200 {
+		t.Fatalf("update patrol config failed: %d", code)
+	}
+
+	// 1. Trigger manual patrol -> returns immediately in analyzing state, then transitions to analysis_failed on timeout
+	code, runRes := doJSON("POST", "/api/ai/patrol/run", map[string]any{"force_ai": true})
+	if code != 200 {
+		t.Fatalf("run patrol failed: %d %+v", code, runRes)
+	}
+	recID := runRes["record"].(map[string]any)["id"].(string)
+
+	pollRecord := func(targetState string) (map[string]any, map[string]any) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			c, res := doJSON("GET", "/api/ai/patrol/records?limit=20", nil)
+			if c != 200 {
+				t.Fatalf("list patrol records failed: %d", c)
+			}
+			for _, item := range res["records"].([]any) {
+				m := item.(map[string]any)
+				if m["id"] == recID && m["analysis_state"] == targetState {
+					return m, res["patrol_status"].(map[string]any)
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for patrol record %s to reach state %q", recID, targetState)
+		return nil, nil
+	}
+
+	failedRec, failedStatus := pollRecord("analysis_failed")
+	if failedRec["ai_analyzed"] == true {
+		t.Fatalf("expected ai_analyzed=false on analysis_failed, got %+v", failedRec)
+	}
+	if errStr, _ := failedRec["analysis_error"].(string); !strings.Contains(errStr, "超时") {
+		t.Fatalf("expected timeout diagnostic in analysis_error, got %q", errStr)
+	}
+	if failedRec["webhook_notified"] != true {
+		t.Fatalf("expected fallback raw alert webhook dispatched on failure, got %+v", failedRec)
+	}
+	if failedRec["ai_webhook_notified"] == true {
+		t.Fatalf("MUST NOT falsely mark ai_webhook_notified=true when AI failed: %+v", failedRec)
+	}
+	if cnt, _ := failedStatus["pending_external_count"].(float64); cnt != 0 {
+		t.Fatalf("failed headless patrol must not inflate pending_external_count, got %+v", failedStatus)
+	}
+	evRaw, _ := failedRec["deep_evidence"].([]any)
+	if len(evRaw) == 0 || !strings.Contains(evRaw[0].(string), "203.0.113.99") {
+		t.Fatalf("expected partial tool evidence preserved on timeout, got %+v", evRaw)
+	}
+	whMu.Lock()
+	if len(whPayloads) != 1 || whPayloads[0]["analysis_state"] != "analysis_failed" {
+		whMu.Unlock()
+		t.Fatalf("expected exactly 1 fallback raw webhook with analysis_state=analysis_failed, got %+v", whPayloads)
+	}
+	whMu.Unlock()
+
+	// 2. Switch stub to submit_then_timeout and call POST /api/ai/patrol/records/{id}/retry!
+	if err := os.WriteFile(modeFile, []byte("submit_then_timeout"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, retryRes := doJSON("POST", "/api/ai/patrol/records/"+recID+"/retry", nil)
+	if code != 200 {
+		t.Fatalf("retry patrol failed: %d %+v", code, retryRes)
+	}
+	if retrySt, _ := retryRes["record"].(map[string]any)["analysis_state"].(string); retrySt != "analyzing" && retrySt != "completed" {
+		t.Fatalf("expected analyzing/completed right after retry, got %+v", retryRes)
+	}
+
+	doneRec, _ := pollRecord("completed")
+	if doneRec["ai_analyzed"] != true {
+		t.Fatalf("expected ai_analyzed=true after retry, got %+v", doneRec)
+	}
+	if errStr, _ := doneRec["analysis_error"].(string); errStr != "" {
+		t.Fatalf("expected analysis_error cleared after retry success, got %q", errStr)
+	}
+	if !strings.Contains(doneRec["ai_summary"].(string), "重试研判完成") {
+		t.Fatalf("unexpected retry summary: %+v", doneRec["ai_summary"])
+	}
+	// Verify stale failure trace was replaced by fresh evidence
+	freshEv, _ := doneRec["deep_evidence"].([]any)
+	if len(freshEv) != 1 || freshEv[0].(string) != "fresh-evidence-after-retry" {
+		t.Fatalf("expected fresh deep_evidence replacing failure trace, got %+v", freshEv)
+	}
+	// Wait briefly for post-submit webhook mark
+	whDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(whDeadline) {
+		whMu.Lock()
+		n := len(whPayloads)
+		whMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	whMu.Lock()
+	if len(whPayloads) != 2 || whPayloads[1]["ai_source"] != "antigravity_cli" {
+		whMu.Unlock()
+		t.Fatalf("expected 2nd webhook with antigravity_cli deep report, got %+v", whPayloads)
+	}
+	whMu.Unlock()
+	reloaded, err := store.GetPatrolRecord(recID)
+	if err != nil || !reloaded.AIWebhookNotified {
+		t.Fatalf("expected AIWebhookNotified=true after Stage 2 deep report, got %+v (err=%v)", reloaded, err)
+	}
+
+	// 3. Startup orphan recovery heals legacy stuck `claimed` Antigravity CLI records & clears false AIWebhookNotified
+	legacyTime := time.Now().UTC().Add(-4 * time.Hour)
+	legacyRec := vault.PatrolRecord{
+		ID:                "legacy-stuck-29bf54c7",
+		Trigger:           "manual",
+		StartedAt:         legacyTime,
+		CompletedAt:       legacyTime,
+		Status:            "warning",
+		TotalServers:      1,
+		WarningCount:      1,
+		AnalysisState:     "claimed",
+		AISource:          "antigravity_cli",
+		ClaimedBy:         "Antigravity CLI (Headless)",
+		ClaimedAt:         &legacyTime,
+		AIAnalyzed:        false,
+		WebhookNotified:   true,
+		AIWebhookNotified: true, // simulates old MarkPatrolWebhookNotified bug!
+	}
+	if err := store.AppendPatrolRecord(legacyRec); err != nil {
+		t.Fatal(err)
+	}
+	if pendingExt, _ := store.CountExternalPending(); pendingExt != 0 {
+		t.Fatalf("legacy headless claimed record must NOT count toward pending_external_count, got %d", pendingExt)
+	}
+	// Instantiating a fresh Service on a ready store triggers startup orphan recovery automatically.
+	recoveredSvc := aiops.NewService(store, srv.cfg.SSH)
+	recoveredSvc.Close()
+
+	healed, err := store.GetPatrolRecord(legacyRec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if healed.AnalysisState != "analysis_failed" || healed.AnalysisError == "" {
+		t.Fatalf("expected legacy stuck headless record healed to analysis_failed, got %+v", healed)
+	}
+	if healed.AIWebhookNotified {
+		t.Fatalf("expected false AIWebhookNotified reset to false on unanalyzed healed record, got %+v", healed)
+	}
+
+	// 4. External MCP stale claimed record: release back to pending_external AND local takeover via retry
+	staleClaimTime := time.Now().UTC().Add(-45 * time.Minute)
+	extRec := vault.PatrolRecord{
+		ID:            "ext-stale-claim-1",
+		Trigger:       "scheduled",
+		StartedAt:     staleClaimTime,
+		CompletedAt:   staleClaimTime,
+		Status:        "warning",
+		TotalServers:  1,
+		WarningCount:  1,
+		Findings:      []vault.PatrolFinding{{ServerID: serverID, ServerName: "unreachable-node", Host: "127.0.0.1:1", Reachable: false, Severity: "warning", Anomalies: []string{"SSH 不可达"}}},
+		AnalysisState: "claimed",
+		ClaimedBy:     "Claude Code",
+		ClaimedAt:     &staleClaimTime,
+		AIAnalyzed:    false,
+	}
+	if err := store.AppendPatrolRecord(extRec); err != nil {
+		t.Fatal(err)
+	}
+	if pendingExt, _ := store.CountExternalPending(); pendingExt != 1 {
+		t.Fatalf("expected external claimed record counted in pending_external_count=1, got %d", pendingExt)
+	}
+
+	code, relRes := doJSON("POST", "/api/ai/patrol/records/"+extRec.ID+"/release", nil)
+	if code != 200 {
+		t.Fatalf("release external claim failed: %d %+v", code, relRes)
+	}
+	relRec := relRes["record"].(map[string]any)
+	if relRec["analysis_state"] != "pending_external" || relRec["claimed_by"] != nil && relRec["claimed_by"] != "" {
+		t.Fatalf("expected released record in pending_external with empty claimed_by, got %+v", relRec)
+	}
+
+	// Re-claim then locally take over via retry endpoint (works even in external patrol mode!)
+	if _, err := store.ClaimPatrolRecord(extRec.ID, "Claude Code", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = doJSON("PUT", "/api/ai/patrol/config", map[string]any{
+		"enabled":                   false,
+		"interval_minutes":          60,
+		"server_ids":                []string{serverID},
+		"cpu_warn_percent":          85,
+		"mem_warn_percent":          85,
+		"disk_warn_percent":         85,
+		"ssh_fail_warn_count":       15,
+		"check_listening_ports":     true,
+		"check_privileged_users":    true,
+		"analysis_mode":             "external",
+		"external_fallback_minutes": 15,
+		"webhooks":                  []any{},
+	})
+	if code != 200 {
+		t.Fatalf("switch patrol mode to external failed: %d", code)
+	}
+
+	code, takeoverRes := doJSON("POST", "/api/ai/patrol/records/"+extRec.ID+"/retry", nil)
+	if code != 200 {
+		t.Fatalf("local takeover retry on stale external claim failed: %d %+v", code, takeoverRes)
+	}
+	recID = extRec.ID
+	takenOver, takeoverStatus := pollRecord("completed")
+	if takenOver["ai_analyzed"] != true || takenOver["ai_source"] != "antigravity_cli" {
+		t.Fatalf("expected stale external record completed via local antigravity_cli takeover, got %+v", takenOver)
+	}
+	if cnt, _ := takeoverStatus["pending_external_count"].(float64); cnt != 0 {
+		t.Fatalf("expected pending_external_count=0 after local takeover, got %+v", takeoverStatus)
 	}
 }

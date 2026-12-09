@@ -1250,10 +1250,18 @@ func (s *Service) NotifyPatrolRecord(ctx context.Context, rec vault.PatrolRecord
 		statusLabel = "风险预警"
 	}
 	title := fmt.Sprintf("ServerNeedSafe · AI 巡检%s", statusLabel)
+	if rec.AISource == "antigravity_cli" && rec.AIAnalyzed {
+		title = fmt.Sprintf("ServerNeedSafe · Antigravity CLI 深度巡检报告 (%s)", statusLabel)
+	}
 	var md strings.Builder
 	md.WriteString(fmt.Sprintf("### [ServerNeedSafe] AI 巡检%s\n", statusLabel))
 	md.WriteString(fmt.Sprintf("- **巡检时间**：%s\n", rec.CompletedAt.Local().Format("2006-01-02 15:04:05")))
 	md.WriteString(fmt.Sprintf("- **主机统计**：共 %d 台（正常 %d · 预警 %d · 严重 %d）\n", rec.TotalServers, rec.HealthyCount, rec.WarningCount, rec.CriticalCount))
+	if rec.AnalysisState == "analysis_failed" {
+		md.WriteString(fmt.Sprintf("- **AI 研判状态**：自动研判未完成（原始异常速报）：%s\n", truncateRunes(nonEmptyStr(rec.AnalysisError, "执行失败或超时"), 160)))
+	} else if rec.AISource == "antigravity_cli" && rec.AIAnalyzed {
+		md.WriteString(fmt.Sprintf("- **AI 研判来源**：Antigravity CLI 无头自主取证 (%s)\n", nonEmptyStr(rec.AIModel, "Antigravity CLI")))
+	}
 	for _, f := range rec.Findings {
 		if len(f.Anomalies) == 0 && f.Reachable {
 			continue

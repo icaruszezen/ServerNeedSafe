@@ -1029,6 +1029,8 @@ export interface PatrolStatusView {
   unread_alerts: number;
   pending_external_count?: number;
   pending_approvals_count?: number;
+  analyzing_count?: number;
+  analyzing_record_ids?: string[];
 }
 
 export interface PatrolFinding {
@@ -1058,8 +1060,17 @@ export interface PatrolRecord {
   warning_count: number;
   critical_count: number;
   findings: PatrolFinding[];
-  analysis_state?: '' | 'none' | 'pending_external' | 'claimed' | 'completed' | 'fallback_completed';
-  ai_source?: 'builtin' | 'external_mcp' | string;
+  analysis_state?:
+    | ''
+    | 'none'
+    | 'pending_external'
+    | 'claimed'
+    | 'analyzing'
+    | 'completed'
+    | 'fallback_completed'
+    | 'analysis_failed';
+  analysis_error?: string;
+  ai_source?: 'builtin' | 'external_mcp' | 'antigravity_cli' | string;
   external_client?: string;
   claimed_by?: string;
   claimed_at?: string;

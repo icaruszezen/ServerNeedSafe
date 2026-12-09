@@ -23,6 +23,8 @@ import {
   PlugZap,
   Clock,
   Square,
+  RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { api } from '../api';
 import {
@@ -128,6 +130,23 @@ const QUICK_DIAGNOSTIC_PROMPTS = [
   },
 ];
 
+const STALE_EXTERNAL_CLAIM_MS = 30 * 60 * 1000;
+
+function isHeadlessPatrolRec(rec: PatrolRecord): boolean {
+  return (
+    rec.ai_source === 'antigravity_cli' ||
+    (rec.claimed_by || '').trim().toLowerCase() === 'antigravity cli (headless)'
+  );
+}
+
+function isStaleExternalClaimRec(rec: PatrolRecord, nowMs: number): boolean {
+  if (rec.analysis_state !== 'claimed' || rec.ai_analyzed || isHeadlessPatrolRec(rec)) {
+    return false;
+  }
+  const ts = rec.claimed_at ? Date.parse(rec.claimed_at) : NaN;
+  return Number.isFinite(ts) && nowMs - ts >= STALE_EXTERNAL_CLAIM_MS;
+}
+
 export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   servers,
   initialTab,
@@ -175,6 +194,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   const activeSessionIdRef = useRef<string>('');
   const liveStreamRef = useRef<LiveSessionStreamState>(liveStream);
   const overviewSessionsRef = useRef<AIChatSessionSummary[]>([]);
+  const patrolRecordsRef = useRef<PatrolRecord[]>([]);
   const viewStreamAbortRef = useRef<AbortController | null>(null);
   const viewTokenRef = useRef<number>(0);
   const preferBlankDraftRef = useRef<boolean>(Boolean(initialDraft));
@@ -184,6 +204,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
   activeSessionIdRef.current = activeSessionId;
   liveStreamRef.current = liveStream;
   overviewSessionsRef.current = overview?.sessions || [];
+  patrolRecordsRef.current = overview?.patrol_records || [];
 
   const streaming = liveStream.streaming;
   const streamError = liveStream.streamError;
@@ -196,6 +217,14 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     () => (overview?.sessions || []).filter((s) => s.running).length,
     [overview?.sessions]
   );
+
+  const patrolAnalyzingCount = useMemo(() => {
+    const fromStatus = overview?.patrol_status?.analyzing_count || 0;
+    const fromRecords = (overview?.patrol_records || []).filter(
+      (r) => r.analysis_state === 'analyzing'
+    ).length;
+    return Math.max(fromStatus, fromRecords);
+  }, [overview?.patrol_status?.analyzing_count, overview?.patrol_records]);
 
   const backgroundRunningSessionsCount = useMemo(
     () =>
@@ -226,9 +255,9 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     [updateLiveStream]
   );
 
-  // Tick live elapsed timer whenever either the active session or any background session is running
+  // Tick live elapsed timer whenever any chat session or background patrol analysis is running
   useEffect(() => {
-    if (!streaming && runningSessionsCount === 0) {
+    if (!streaming && runningSessionsCount === 0 && patrolAnalyzingCount === 0) {
       return;
     }
     setNowMs(Date.now());
@@ -236,7 +265,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [streaming, runningSessionsCount]);
+  }, [streaming, runningSessionsCount, patrolAnalyzingCount]);
 
   // Keep parent nav badge synced with running sessions count
   useEffect(() => {
@@ -522,6 +551,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
 
   // Patrol Config & Execution State
   const [runningPatrol, setRunningPatrol] = useState(false);
+  const [patrolActionBusyId, setPatrolActionBusyId] = useState<string>('');
   const [showPatrolConfigModal, setShowPatrolConfigModal] = useState(false);
   const [patrolEnabled, setPatrolEnabled] = useState(false);
   const [patrolInterval, setPatrolInterval] = useState(60);
@@ -689,9 +719,30 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     };
   }, [mobileSessionsOpen]);
 
-  useEffect(() => {
-    if (subTab === 'patrol' && overview?.patrol_status?.unread_alerts) {
-      void api.listPatrolRecords(30, true).then((res) => {
+  const refreshPatrolRecords = useCallback(
+    async (markRead: boolean, notifyTransitions = false) => {
+      try {
+        const res = await api.listPatrolRecords(30, markRead);
+        if (notifyTransitions) {
+          const prevById = new Map(patrolRecordsRef.current.map((r) => [r.id, r]));
+          for (const nextRec of res.records) {
+            const prevRec = prevById.get(nextRec.id);
+            if (!prevRec || prevRec.analysis_state !== 'analyzing') continue;
+            if (
+              nextRec.analysis_state === 'completed' ||
+              nextRec.analysis_state === 'fallback_completed'
+            ) {
+              onNotify(
+                nextRec.analysis_state === 'fallback_completed'
+                  ? '后台巡检已由内置模型完成兜底研判，报告已自动更新'
+                  : 'Antigravity CLI 后台巡检深度研判已完成，报告已自动更新'
+              );
+            } else if (nextRec.analysis_state === 'analysis_failed') {
+              onNotify('后台巡检 AI 研判未完成，已记录失败原因并支持一键重新研判');
+            }
+          }
+        }
+        setNowMs(Date.now());
         setOverview((prev) =>
           prev
             ? {
@@ -701,10 +752,35 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
               }
             : prev
         );
-        onBadgeChange?.(0);
-      });
+        if (markRead) {
+          onBadgeChange?.(0);
+        }
+      } catch {
+        // Silent background polling failure; next tick or manual refresh will retry.
+      }
+    },
+    [onBadgeChange, onNotify]
+  );
+
+  // Refresh patrol records whenever entering the Patrol tab (and mark unread alerts read)
+  useEffect(() => {
+    if (subTab === 'patrol' && overview) {
+      void refreshPatrolRecords(true, false);
     }
-  }, [subTab, overview?.patrol_status?.unread_alerts, onBadgeChange]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, overview?.patrol_status?.unread_alerts]);
+
+  // Auto-poll patrol records while any background headless/builtin analysis or probe is active
+  const patrolProbeRunning = Boolean(overview?.patrol_status?.running);
+  useEffect(() => {
+    if (patrolAnalyzingCount === 0 && !patrolProbeRunning) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void refreshPatrolRecords(subTab === 'patrol', true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [patrolAnalyzingCount, patrolProbeRunning, subTab, refreshPatrolRecords]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1128,14 +1204,82 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
     setRunningPatrol(true);
     try {
       const res = await api.runPatrolNow(true);
-      onNotify(
-        `全量只读安全巡检已完成：正常 ${res.record.healthy_count} 台，预警 ${res.record.warning_count} 台，严重 ${res.record.critical_count} 台`
+      if (res.record.analysis_state === 'analyzing') {
+        onNotify(
+          `只读探针扫描已完成（正常 ${res.record.healthy_count} 台 · 预警 ${res.record.warning_count} 台 · 严重 ${res.record.critical_count} 台），已转入后台无头深度研判，页面将自动刷新结果`
+        );
+      } else if (res.record.analysis_state === 'analysis_failed') {
+        onNotify(
+          `巡检扫描完成，但无头 AI 研判未启动：${res.record.analysis_error || '请检查配置后点击重新研判'}`
+        );
+      } else {
+        onNotify(
+          `全量只读安全巡检已完成：正常 ${res.record.healthy_count} 台，预警 ${res.record.warning_count} 台，严重 ${res.record.critical_count} 台`
+        );
+      }
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              patrol_status: res.patrol_status,
+              patrol_records: [
+                res.record,
+                ...prev.patrol_records.filter((r) => r.id !== res.record.id),
+              ],
+            }
+          : prev
       );
       await loadOverview(activeSessionId);
     } catch (err: any) {
       onNotify(err?.message || '执行巡检失败');
     } finally {
       setRunningPatrol(false);
+    }
+  };
+
+  const handleRetryPatrolRecord = async (recordId: string) => {
+    setPatrolActionBusyId(recordId);
+    try {
+      const res = await api.retryPatrolRecord(recordId);
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              patrol_status: res.patrol_status,
+              patrol_records: prev.patrol_records.map((r) =>
+                r.id === res.record.id ? res.record : r
+              ),
+            }
+          : prev
+      );
+      onNotify('已启动后台重新研判，页面将自动刷新取证进度与报告');
+    } catch (err: any) {
+      onNotify(err?.message || '启动重新研判失败');
+    } finally {
+      setPatrolActionBusyId('');
+    }
+  };
+
+  const handleReleasePatrolRecord = async (recordId: string) => {
+    setPatrolActionBusyId(recordId);
+    try {
+      const res = await api.releasePatrolRecord(recordId);
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              patrol_status: res.patrol_status,
+              patrol_records: prev.patrol_records.map((r) =>
+                r.id === res.record.id ? res.record : r
+              ),
+            }
+          : prev
+      );
+      onNotify('已释放外部 AI 认领状态，重新放回待研判队列');
+    } catch (err: any) {
+      onNotify(err?.message || '释放认领状态失败');
+    } finally {
+      setPatrolActionBusyId('');
     }
   };
 
@@ -2049,6 +2193,12 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       ? '研判引擎：Antigravity CLI 无头优先（异常回退内置模型）'
                       : '研判引擎：内置大模型'}
                   </span>
+                  {patrolAnalyzingCount > 0 && (
+                    <span className="tag-chip teal">
+                      <Sparkles size={11} style={{ marginRight: 3 }} />
+                      {patrolAnalyzingCount} 条后台研判中
+                    </span>
+                  )}
                   {(overview?.patrol_status?.pending_external_count || 0) > 0 && (
                     <span className="tag-chip amber">
                       <Clock size={11} style={{ marginRight: 3 }} />
@@ -2093,7 +2243,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                 onClick={() => void handleRunPatrolNow()}
               >
                 <Play size={14} />
-                {runningPatrol ? '正在并发巡检并研判...' : '立即执行全量巡检'}
+                {runningPatrol ? '正在执行只读探针扫描...' : '立即执行全量巡检'}
               </button>
             </div>
           </div>
@@ -2110,7 +2260,15 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
             </div>
           ) : (
             <div>
-              {overview.patrol_records.map((rec) => (
+              {overview.patrol_records.map((rec) => {
+                const isHeadless = isHeadlessPatrolRec(rec);
+                const isStaleExternal = isStaleExternalClaimRec(rec, nowMs);
+                const isBusyAction = patrolActionBusyId === rec.id;
+                const analyzingElapsedSec =
+                  rec.analysis_state === 'analyzing'
+                    ? computeRunElapsedSec(rec.claimed_at || rec.completed_at, nowMs)
+                    : 0;
+                return (
                 <article key={rec.id} className={`patrol-record-card ${rec.status}`}>
                   <div
                     style={{
@@ -2156,18 +2314,39 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                           {rec.ai_model && rec.ai_model !== rec.external_client ? ` · ${rec.ai_model}` : ''}
                         </span>
                       )}
+                      {rec.analysis_state === 'analyzing' && (
+                        <span className="tag-chip teal">
+                          <Sparkles size={11} style={{ marginRight: 3 }} />
+                          {rec.ai_source === 'builtin'
+                            ? '内置模型后台研判中'
+                            : 'Antigravity CLI 无头取证中'}
+                        </span>
+                      )}
+                      {rec.analysis_state === 'analysis_failed' && (
+                        <span className="tag-chip danger">
+                          <AlertTriangle size={11} style={{ marginRight: 3 }} /> AI 研判失败
+                        </span>
+                      )}
                       {rec.analysis_state === 'pending_external' && (
                         <span className="tag-chip amber">
                           <Clock size={11} style={{ marginRight: 3 }} /> 等待外部 AI 接管研判
                         </span>
                       )}
                       {rec.analysis_state === 'claimed' && (
-                        <span className="tag-chip teal">
-                          <Sparkles size={11} style={{ marginRight: 3 }} /> {rec.claimed_by || '外部 AI'} 钻取排查中
+                        <span className={`tag-chip ${isStaleExternal ? 'amber' : 'teal'}`}>
+                          {isStaleExternal ? (
+                            <>
+                              <Clock size={11} style={{ marginRight: 3 }} /> 外部 AI 认领超时（可能已失联）
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles size={11} style={{ marginRight: 3 }} /> {rec.claimed_by || '外部 AI'} 钻取排查中
+                            </>
+                          )}
                         </span>
                       )}
                       {rec.analysis_state === 'fallback_completed' && (
-                        <span className="tag-chip">外部超时 · 内置模型兜底</span>
+                        <span className="tag-chip">自动兜底 · 内置模型研判</span>
                       )}
                       <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
                         {new Date(rec.completed_at).toLocaleString('zh-CN')}
@@ -2182,7 +2361,7 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                       {rec.webhook_notified && (
                         <span className="tag-chip teal">
                           <Bell size={11} style={{ marginRight: 3 }} />
-                          {rec.ai_webhook_notified ? '已推深度报告' : '已推送告警'}
+                          {rec.ai_webhook_notified && rec.ai_analyzed ? '已推深度报告' : '已推送告警'}
                         </span>
                       )}
                       {rec.status !== 'healthy' && (
@@ -2275,14 +2454,80 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     ))}
                   </div>
 
-                  {/* Pending External AI Queue Callout */}
+                  {/* Active Local Async Analysis Callout */}
+                  {rec.analysis_state === 'analyzing' && !rec.ai_summary && (
+                    <div className="patrol-analyzing-box">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                        <span>
+                          {rec.ai_source === 'builtin'
+                            ? `内置大模型正在后台对本巡检单（ID: ${rec.id.slice(0, 8)}）进行根因研判`
+                            : `Antigravity CLI 无头引擎正在后台异步钻取异常主机只读日志与进程取证（ID: ${rec.id.slice(0, 8)}）`}
+                          {analyzingElapsedSec > 0 ? ` · 已耗时 ${formatRunElapsed(analyzingElapsedSec)}` : ''}
+                          ；刷新或离开页面不会中断，完成后将自动更新报告。
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Failed / Interrupted Analysis Callout + Retry */}
+                  {rec.analysis_state === 'analysis_failed' && !rec.ai_summary && (
+                    <div className="patrol-failed-box">
+                      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                        <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+                          <div style={{ fontWeight: 620, marginBottom: 4 }}>
+                            后台 AI 研判未能完成（ID: {rec.id.slice(0, 8)}）
+                          </div>
+                          <div style={{ color: 'var(--text-secondary)', wordBreak: 'break-word' }}>
+                            {rec.analysis_error || '执行超时或发生异常，请检查模型/CLI 状态后点击「重新研判」。'}
+                          </div>
+                          {rec.deep_evidence && rec.deep_evidence.length > 0 && (
+                            <div
+                              style={{
+                                marginTop: 8,
+                                padding: '7px 10px',
+                                borderRadius: 6,
+                                background: 'var(--bg-surface)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              <div style={{ fontSize: 11.5, fontWeight: 620, color: 'var(--text-secondary)', marginBottom: 3 }}>
+                                中断前已采集的部分取证轨迹：
+                              </div>
+                              <ul style={{ margin: 0, paddingLeft: 16, fontSize: 12, color: 'var(--text-primary)' }}>
+                                {rec.deep_evidence.map((ev, idx) => (
+                                  <li key={idx} className="mono" style={{ fontSize: 11.5, wordBreak: 'break-word' }}>
+                                    {ev}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-teal"
+                          disabled={isBusyAction}
+                          onClick={() => void handleRetryPatrolRecord(rec.id)}
+                        >
+                          <RefreshCw size={12} />
+                          {isBusyAction ? '正在启动...' : '重新研判'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Pending / Claimed External MCP Queue Callout (with Stale Claim Recovery) */}
                   {(rec.analysis_state === 'pending_external' || rec.analysis_state === 'claimed') &&
                     !rec.ai_summary && (
                       <div className="mcp-patrol-pending-box">
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                          <span>
+                          <span style={{ flex: '1 1 300px', minWidth: 0 }}>
                             {rec.analysis_state === 'claimed'
-                              ? `外部 AI (${rec.claimed_by || 'MCP'}) 已认领此巡检单（ID: ${rec.id.slice(0, 8)}），正在通过只读 SSH/SFTP 钻取日志与进程取证...`
+                              ? isHeadless
+                                ? `检测到未完成的无头巡检单（ID: ${rec.id.slice(0, 8)}），可直接点击「重新研判」再次分析。`
+                                : isStaleExternal
+                                ? `外部 AI (${rec.claimed_by || 'MCP'}) 已认领此巡检单（ID: ${rec.id.slice(0, 8)}）超过 30 分钟仍未回写，客户端可能已断连或中断；可将其释放回队列或交由本机引擎接管研判。`
+                                : `外部 AI (${rec.claimed_by || 'MCP'}) 已认领此巡检单（ID: ${rec.id.slice(0, 8)}），正在通过只读 SSH/SFTP 钻取日志与进程取证...`
                               : `此巡检单（ID: ${rec.id.slice(0, 8)}）已进入外部 AI 待研判队列。在 Claude Code / Codex / Antigravity / Cursor 中运行 patrol_triage 即可接管深度分析并回写报告。`}
                             {rec.external_deadline_at && (
                               <span className="mono" style={{ marginLeft: 8, opacity: 0.85 }}>
@@ -2290,13 +2535,57 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                               </span>
                             )}
                           </span>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => setSubTab('mcp')}
-                          >
-                            <PlugZap size={12} /> 查看 MCP 接入指南
-                          </button>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {rec.analysis_state === 'claimed' && isHeadless ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-teal"
+                                disabled={isBusyAction}
+                                onClick={() => void handleRetryPatrolRecord(rec.id)}
+                              >
+                                <RefreshCw size={12} />
+                                {isBusyAction ? '正在启动...' : '重新研判'}
+                              </button>
+                            ) : rec.analysis_state === 'claimed' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  disabled={isBusyAction}
+                                  onClick={() => void handleReleasePatrolRecord(rec.id)}
+                                >
+                                  <RotateCcw size={12} />
+                                  {isBusyAction ? '处理中...' : '释放回待研判'}
+                                </button>
+                                {isStaleExternal ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-teal"
+                                    disabled={isBusyAction}
+                                    onClick={() => void handleRetryPatrolRecord(rec.id)}
+                                  >
+                                    <RefreshCw size={12} /> 本机接管研判
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => setSubTab('mcp')}
+                                  >
+                                    <PlugZap size={12} /> 查看 MCP 接入指南
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => setSubTab('mcp')}
+                              >
+                                <PlugZap size={12} /> 查看 MCP 接入指南
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </div>
                     )}
@@ -2363,7 +2652,8 @@ export const AIOpsCenter: React.FC<AIOpsCenterProps> = ({
                     </div>
                   )}
                 </article>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -1167,8 +1167,9 @@ type PatrolRecord struct {
 	CriticalCount      int             `json:"critical_count"`
 	Status             string          `json:"status"` // "healthy", "warning", "critical"
 	Findings           []PatrolFinding `json:"findings"`
-	AnalysisState      string          `json:"analysis_state,omitempty"` // "", "none", "pending_external", "claimed", "completed", "fallback_completed"
-	AISource           string          `json:"ai_source,omitempty"`      // "builtin" or "external_mcp"
+	AnalysisState      string          `json:"analysis_state,omitempty"` // "", "none", "pending_external", "claimed", "analyzing", "completed", "fallback_completed", "analysis_failed"
+	AnalysisError      string          `json:"analysis_error,omitempty"`
+	AISource           string          `json:"ai_source,omitempty"` // "builtin", "external_mcp", or "antigravity_cli"
 	ExternalClient     string          `json:"external_client,omitempty"`
 	ClaimedBy          string          `json:"claimed_by,omitempty"`
 	ClaimedAt          *time.Time      `json:"claimed_at,omitempty"`
@@ -1183,6 +1184,22 @@ type PatrolRecord struct {
 	WebhookNotified    bool            `json:"webhook_notified"`
 	AIWebhookNotified  bool            `json:"ai_webhook_notified,omitempty"`
 	Unread             bool            `json:"unread"`
+}
+
+// IsHeadlessPatrolRecord reports whether a patrol record is owned by the local Antigravity CLI
+// headless runner (including legacy persisted records left in "claimed" state prior to async analysis).
+func IsHeadlessPatrolRecord(rec PatrolRecord) bool {
+	return rec.AISource == "antigravity_cli" ||
+		strings.EqualFold(strings.TrimSpace(rec.ClaimedBy), "Antigravity CLI (Headless)")
+}
+
+// IsExternalPendingPatrol reports whether a patrol record is legitimately waiting in the external MCP
+// AI queue (excluding local headless or already-analyzed records).
+func IsExternalPendingPatrol(rec PatrolRecord) bool {
+	if rec.AIAnalyzed || IsHeadlessPatrolRecord(rec) {
+		return false
+	}
+	return rec.AnalysisState == "pending_external" || rec.AnalysisState == "claimed"
 }
 
 // DefaultPatrolConfig returns safe default thresholds for periodic read-only server patrol.

@@ -14,7 +14,7 @@ import (
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 )
 
-// PatrolStatusView reports live background scheduler state and external AI queue counts to the UI.
+// PatrolStatusView reports live background scheduler state, active headless analyses, and external AI queue counts to the UI.
 type PatrolStatusView struct {
 	Running               bool                     `json:"running"`
 	VaultReady            bool                     `json:"vault_ready"`
@@ -24,6 +24,8 @@ type PatrolStatusView struct {
 	UnreadAlerts          int                      `json:"unread_alerts"`
 	PendingExternalCount  int                      `json:"pending_external_count"`
 	PendingApprovalsCount int                      `json:"pending_approvals_count"`
+	AnalyzingCount        int                      `json:"analyzing_count"`
+	AnalyzingRecordIDs    []string                 `json:"analyzing_record_ids,omitempty"`
 }
 
 const patrolReadOnlyShellScript = `
@@ -184,6 +186,24 @@ func (s *Service) NotifyPatrolConfigUpdated() {
 	}
 }
 
+// recoverOrphanedHeadlessPatrols marks any persisted in-flight local patrol analyses that have no
+// live goroutine (e.g. left behind after a crash/restart or prior buggy version) as analysis_failed.
+func (s *Service) recoverOrphanedHeadlessPatrols() {
+	if s == nil || s.store == nil || !s.store.IsReady() {
+		return
+	}
+	s.patrolAnalyzeMu.Lock()
+	active := make(map[string]bool, len(s.patrolAnalyzing))
+	for id := range s.patrolAnalyzing {
+		active[id] = true
+	}
+	s.patrolAnalyzeMu.Unlock()
+
+	if recovered := s.store.RecoverOrphanedHeadlessPatrols(active); recovered > 0 {
+		s.notifyPersist()
+	}
+}
+
 // GetPatrolStatus returns current background patrol scheduler status (which stays active across Web logins/logouts).
 func (s *Service) GetPatrolStatus() PatrolStatusView {
 	vaultReady := s.store.IsReady()
@@ -198,6 +218,15 @@ func (s *Service) GetPatrolStatus() PatrolStatusView {
 			mode = vault.NormalizePatrolAnalysisMode(cfg.AnalysisMode)
 		}
 	}
+
+	s.patrolAnalyzeMu.Lock()
+	analyzingIDs := make([]string, 0, len(s.patrolAnalyzing))
+	for id := range s.patrolAnalyzing {
+		analyzingIDs = append(analyzingIDs, id)
+	}
+	s.patrolAnalyzeMu.Unlock()
+	slices.Sort(analyzingIDs)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := PatrolStatusView{
@@ -207,6 +236,8 @@ func (s *Service) GetPatrolStatus() PatrolStatusView {
 		UnreadAlerts:          unread,
 		PendingExternalCount:  pendingExt,
 		PendingApprovalsCount: pendingAp,
+		AnalyzingCount:        len(analyzingIDs),
+		AnalyzingRecordIDs:    analyzingIDs,
 	}
 	if s.lastPatrolAt != nil {
 		t := *s.lastPatrolAt
@@ -338,6 +369,7 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 	mode := vault.NormalizePatrolAnalysisMode(cfg.AnalysisMode)
 	needsAI := (overall != "healthy" || forceAI) && len(targets) > 0
 	alreadyPersisted := false
+	deferWebhookToAsync := false
 
 	if trigger == "external_mcp" && len(targets) > 0 {
 		// External MCP client initiated the patrol and is actively analyzing it now.
@@ -361,36 +393,32 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 			deadline := now.Add(time.Duration(fallbackMins) * time.Minute)
 			rec.ExternalDeadlineAt = &deadline
 		case vault.PatrolAnalysisAntigravityCLI, vault.PatrolAnalysisAntigravityCLIWithFallback:
-			// Persist initial patrol record first so official `agy -p` can claim/update it via loopback MCP.
-			rec.AnalysisState = "claimed"
-			rec.AISource = "antigravity_cli"
-			rec.ClaimedBy = "Antigravity CLI (Headless)"
-			rec.ClaimedAt = &now
-			if err := s.store.AppendPatrolRecord(rec); err != nil {
-				return nil, err
-			}
-			alreadyPersisted = true
+			agyCfg, _ := s.store.GetAntigravityCLIConfig()
+			if !agyCfg.Enabled && mode == vault.PatrolAnalysisAntigravityCLI {
+				rec.AnalysisState = "analysis_failed"
+				rec.AISource = "antigravity_cli"
+				rec.AnalysisError = "Antigravity CLI 无头运行时未启用，请先前往「模型与引擎配置」启用后再点击「重新研判」。"
+				s.store.RecordAudit("ai.patrol_agy_failed", rec.ID, rec.AnalysisError, "patrol-antigravity-cli", false)
+			} else {
+				// Persist patrol findings immediately and run Antigravity CLI asynchronously on a
+				// detached service context so HTTP disconnects / reverse-proxy timeouts never kill it.
+				rec.AnalysisState = "analyzing"
+				rec.AISource = "antigravity_cli"
+				rec.ClaimedBy = "Antigravity CLI (Headless)"
+				rec.ClaimedAt = &now
+				if err := s.store.AppendPatrolRecord(rec); err != nil {
+					return nil, err
+				}
+				alreadyPersisted = true
 
-			if agyErr := s.enrichPatrolWithAntigravityCLI(ctx, &rec); agyErr != nil {
-				s.store.RecordAudit("ai.patrol_agy_failed", rec.ID, fmt.Sprintf("Antigravity CLI 无头巡检研判失败: %s", truncateStr(agyErr.Error(), 240)), "patrol-antigravity-cli", false)
-				if mode == vault.PatrolAnalysisAntigravityCLIWithFallback {
-					if prov, pErr := s.store.GetActiveAIProviderSecret(); pErr == nil && prov != nil {
-						s.enrichPatrolWithLLM(ctx, *prov, &rec)
-						if rec.AIAnalyzed {
-							markUnread := rec.Status != "healthy"
-							if updated, uErr := s.store.UpdatePatrolRecordAnalysis(rec.ID, vault.PatrolAnalysisUpdate{
-								AnalysisState:     "fallback_completed",
-								AISource:          "builtin",
-								AIModel:           rec.AIModel,
-								AISummary:         rec.AISummary,
-								AIRootCause:       rec.AIRootCause,
-								AIRecommendations: rec.AIRecommendations,
-								MarkUnread:        &markUnread,
-							}, "patrol-fallback"); uErr == nil && updated != nil {
-								rec = *updated
-							}
-						}
+				if launchErr := s.launchAsyncPatrolAnalysis(rec.ID, mode, "patrol-antigravity-cli"); launchErr != nil {
+					if failed, fErr := s.store.MarkPatrolAnalysisFailed(rec.ID, "antigravity_cli", launchErr.Error(), nil, "patrol-antigravity-cli"); fErr == nil && failed != nil {
+						rec = *failed
 					}
+				} else {
+					// Single-push policy: wait for async AI completion to push one deep report,
+					// or fall back immediately to raw anomaly alert upon failure/timeout.
+					deferWebhookToAsync = true
 				}
 			}
 		default:
@@ -406,18 +434,22 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 		}
 	}
 
-	rec.CompletedAt = time.Now().UTC()
+	if !alreadyPersisted {
+		rec.CompletedAt = time.Now().UTC()
+	}
 
-	// Dispatch Stage 1 Webhooks for scheduled/manual runs when warning or critical.
+	// Dispatch Stage 1 Webhooks for scheduled/manual runs when warning or critical,
+	// unless deferred to the async headless analyzer (which pushes one deep report on success
+	// or immediately falls back to a raw anomaly alert on failure).
 	// For external_mcp runs, SubmitExternalPatrolReport dispatches the enriched report to avoid duplicate pings.
-	if overall != "healthy" && trigger != "external_mcp" {
+	if overall != "healthy" && trigger != "external_mcp" && !deferWebhookToAsync {
 		notified := s.dispatchPatrolWebhooks(ctx, cfg.Webhooks, rec)
 		rec.WebhookNotified = notified
 		if notified && rec.AIAnalyzed {
 			rec.AIWebhookNotified = true
 		}
 		if alreadyPersisted && notified {
-			s.store.MarkPatrolWebhookNotified(rec.ID)
+			s.store.MarkPatrolWebhookNotified(rec.ID, rec.AIAnalyzed)
 		}
 	}
 
@@ -428,6 +460,301 @@ func (s *Service) RunPatrolForServers(ctx context.Context, trigger string, force
 	}
 	s.notifyPersist()
 	return &rec, nil
+}
+
+func (s *Service) launchAsyncPatrolAnalysis(recID string, mode vault.PatrolAnalysisMode, clientIP string) error {
+	s.patrolAnalyzeMu.Lock()
+	if s.patrolAnalyzeClosed {
+		s.patrolAnalyzeMu.Unlock()
+		return fmt.Errorf("AI 巡检服务正在关闭，无法启动后台研判")
+	}
+	if _, exists := s.patrolAnalyzing[recID]; exists {
+		s.patrolAnalyzeMu.Unlock()
+		return fmt.Errorf("%w: 该巡检单正在后台研判中，请稍候", vault.ErrInvalidInput)
+	}
+	base := s.baseCtx
+	if base == nil {
+		base = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(base)
+	s.patrolAnalyzing[recID] = cancel
+	s.patrolAnalyzeWG.Add(1)
+	s.patrolAnalyzeMu.Unlock()
+
+	go s.runAsyncPatrolAnalysis(runCtx, cancel, recID, mode, clientIP)
+	return nil
+}
+
+func (s *Service) runAsyncPatrolAnalysis(
+	runCtx context.Context,
+	cancel context.CancelFunc,
+	recID string,
+	mode vault.PatrolAnalysisMode,
+	clientIP string,
+) {
+	defer func() {
+		s.patrolAnalyzeMu.Lock()
+		delete(s.patrolAnalyzing, recID)
+		s.patrolAnalyzeMu.Unlock()
+		cancel()
+		s.notifyPersist()
+		s.patrolAnalyzeWG.Done()
+	}()
+
+	rec, err := s.store.GetPatrolRecord(recID)
+	if err != nil || rec == nil || rec.AIAnalyzed {
+		return
+	}
+
+	var webhooks []vault.WebhookChannel
+	if cfg, cErr := s.store.GetPatrolConfigSecret(); cErr == nil && cfg != nil {
+		webhooks = cfg.Webhooks
+	}
+
+	dispatchDeep := func(target *vault.PatrolRecord) {
+		if target == nil || target.Status == "healthy" || !target.AIAnalyzed || target.AIWebhookNotified {
+			return
+		}
+		if notified := s.dispatchPatrolWebhooks(runCtx, webhooks, *target); notified {
+			s.store.MarkPatrolWebhookNotified(recID, true)
+		}
+	}
+	dispatchFailureRaw := func(target *vault.PatrolRecord) {
+		if target == nil || target.Status == "healthy" || target.WebhookNotified {
+			return
+		}
+		if notified := s.dispatchPatrolWebhooks(runCtx, webhooks, *target); notified {
+			s.store.MarkPatrolWebhookNotified(recID, false)
+		}
+	}
+
+	switch mode {
+	case vault.PatrolAnalysisAntigravityCLI, vault.PatrolAnalysisAntigravityCLIWithFallback:
+		working := *rec
+		partialEvidence, agyErr := s.enrichPatrolWithAntigravityCLI(runCtx, &working)
+		if agyErr == nil {
+			latest, gErr := s.store.GetPatrolRecord(recID)
+			if gErr == nil && latest != nil {
+				dispatchDeep(latest)
+			} else {
+				dispatchDeep(&working)
+			}
+			return
+		}
+
+		// Re-check store: if submit_patrol_report already won the race before a timeout/exit, treat as success.
+		if latest, gErr := s.store.GetPatrolRecord(recID); gErr == nil && latest != nil && latest.AIAnalyzed {
+			dispatchDeep(latest)
+			return
+		}
+
+		s.store.RecordAudit("ai.patrol_agy_failed", recID, fmt.Sprintf("Antigravity CLI 无头巡检研判失败: %s", truncateStr(agyErr.Error(), 240)), clientIP, false)
+
+		// Service shutdown / graceful cancellation: persist interrupted state cleanly without dispatching alerts.
+		if runCtx.Err() != nil {
+			_, _ = s.store.MarkPatrolAnalysisFailed(
+				recID,
+				"antigravity_cli",
+				"服务重启或关闭导致 Antigravity CLI 无头巡检研判中断，重启后可点击「重新研判」再次分析。",
+				partialEvidence,
+				clientIP,
+			)
+			return
+		}
+
+		errMsg := agyErr.Error()
+		if mode == vault.PatrolAnalysisAntigravityCLIWithFallback {
+			if prov, pErr := s.store.GetActiveAIProviderSecret(); pErr == nil && prov != nil {
+				fbWorking := *rec
+				s.enrichPatrolWithLLM(runCtx, *prov, &fbWorking)
+				if fbWorking.AIAnalyzed {
+					markUnread := fbWorking.Status != "healthy"
+					updated, uErr := s.store.UpdatePatrolRecordAnalysis(recID, vault.PatrolAnalysisUpdate{
+						AnalysisState:       "fallback_completed",
+						AISource:            "builtin",
+						AIModel:             fbWorking.AIModel,
+						AISummary:           fbWorking.AISummary,
+						AIRootCause:         fbWorking.AIRootCause,
+						AIRecommendations:   fbWorking.AIRecommendations,
+						ReplaceDeepEvidence: true,
+						MarkUnread:          &markUnread,
+						OnlyIfNotAnalyzed:   true,
+					}, "patrol-fallback")
+					if uErr == nil && updated != nil {
+						dispatchDeep(updated)
+						return
+					}
+					if latest, gErr := s.store.GetPatrolRecord(recID); gErr == nil && latest != nil && latest.AIAnalyzed {
+						dispatchDeep(latest)
+						return
+					}
+				}
+				errMsg = fmt.Sprintf("%s（回退内置大模型兜底亦未返回有效结论）", errMsg)
+			} else {
+				errMsg = fmt.Sprintf("%s（未配置可用的内置大模型，无法自动兜底）", errMsg)
+			}
+		}
+
+		failedRec, _ := s.store.MarkPatrolAnalysisFailed(recID, "antigravity_cli", errMsg, partialEvidence, clientIP)
+		dispatchFailureRaw(failedRec)
+
+	default: // PatrolAnalysisBuiltin async retry / local takeover
+		prov, pErr := s.store.GetActiveAIProviderSecret()
+		if pErr != nil || prov == nil {
+			failedRec, _ := s.store.MarkPatrolAnalysisFailed(recID, "builtin", "尚未配置可用的内置大模型服务商，无法完成巡检研判。", nil, clientIP)
+			dispatchFailureRaw(failedRec)
+			return
+		}
+		working := *rec
+		s.enrichPatrolWithLLM(runCtx, *prov, &working)
+		if working.AIAnalyzed {
+			markUnread := working.Status != "healthy"
+			updated, uErr := s.store.UpdatePatrolRecordAnalysis(recID, vault.PatrolAnalysisUpdate{
+				AnalysisState:       "completed",
+				AISource:            "builtin",
+				AIModel:             working.AIModel,
+				AISummary:           working.AISummary,
+				AIRootCause:         working.AIRootCause,
+				AIRecommendations:   working.AIRecommendations,
+				ReplaceDeepEvidence: true,
+				MarkUnread:          &markUnread,
+				OnlyIfNotAnalyzed:   true,
+			}, clientIP)
+			if uErr == nil && updated != nil {
+				dispatchDeep(updated)
+				return
+			}
+			if latest, gErr := s.store.GetPatrolRecord(recID); gErr == nil && latest != nil && latest.AIAnalyzed {
+				dispatchDeep(latest)
+				return
+			}
+		}
+		if runCtx.Err() != nil {
+			_, _ = s.store.MarkPatrolAnalysisFailed(recID, "builtin", "服务重启或关闭导致内置模型巡检研判中断，重启后可点击「重新研判」。", nil, clientIP)
+			return
+		}
+		failedRec, _ := s.store.MarkPatrolAnalysisFailed(recID, "builtin", "内置大模型巡检研判超时或未返回有效结论，请检查模型配置与连通性后重试。", nil, clientIP)
+		dispatchFailureRaw(failedRec)
+	}
+}
+
+// RetryPatrolAnalysis starts an asynchronous local AI analysis (Antigravity CLI or built-in LLM)
+// on an unanalyzed, failed, or stale-claimed patrol record without re-running SSH probes.
+func (s *Service) RetryPatrolAnalysis(recID, clientIP string) (*vault.PatrolRecord, error) {
+	if !s.store.IsReady() {
+		return nil, vault.ErrVaultLocked
+	}
+	recID = strings.TrimSpace(recID)
+	if recID == "" {
+		return nil, fmt.Errorf("%w: patrol_record_id 不能为空", vault.ErrInvalidInput)
+	}
+	rec, err := s.store.GetPatrolRecord(recID)
+	if err != nil {
+		return nil, err
+	}
+	if rec.AIAnalyzed {
+		return nil, fmt.Errorf("%w: 该巡检记录已完成 AI 研判", vault.ErrInvalidInput)
+	}
+
+	s.patrolAnalyzeMu.Lock()
+	_, alreadyRunning := s.patrolAnalyzing[recID]
+	s.patrolAnalyzeMu.Unlock()
+	if alreadyRunning {
+		return nil, fmt.Errorf("%w: 该巡检单正在后台研判中，请稍候", vault.ErrInvalidInput)
+	}
+
+	patrolCfg, err := s.store.GetPatrolConfigSecret()
+	if err != nil {
+		return nil, err
+	}
+	agyCfg, _ := s.store.GetAntigravityCLIConfig()
+	prov, _ := s.store.GetActiveAIProviderSecret()
+	configuredMode := vault.NormalizePatrolAnalysisMode(patrolCfg.AnalysisMode)
+
+	var execMode vault.PatrolAnalysisMode
+	var aiSource string
+	var claimedBy string
+
+	switch configuredMode {
+	case vault.PatrolAnalysisAntigravityCLI:
+		if !agyCfg.Enabled {
+			return nil, fmt.Errorf("%w: Antigravity CLI 无头运行时未启用，请先前往「模型与引擎配置」启用后再重试", vault.ErrInvalidInput)
+		}
+		execMode = vault.PatrolAnalysisAntigravityCLI
+		aiSource = "antigravity_cli"
+		claimedBy = "Antigravity CLI (Headless)"
+	case vault.PatrolAnalysisAntigravityCLIWithFallback:
+		if agyCfg.Enabled {
+			execMode = vault.PatrolAnalysisAntigravityCLIWithFallback
+			aiSource = "antigravity_cli"
+			claimedBy = "Antigravity CLI (Headless)"
+		} else if prov != nil {
+			execMode = vault.PatrolAnalysisBuiltin
+			aiSource = "builtin"
+			claimedBy = nonEmpty(prov.Name, nonEmpty(prov.Model, "内置大模型"))
+		} else {
+			return nil, fmt.Errorf("%w: Antigravity CLI 未启用且未配置内置大模型，无法重新研判", vault.ErrInvalidInput)
+		}
+	case vault.PatrolAnalysisBuiltin:
+		if prov == nil {
+			return nil, fmt.Errorf("%w: 尚未配置可用的内置大模型服务商，请先前往「模型与引擎配置」完成配置", vault.ErrInvalidInput)
+		}
+		execMode = vault.PatrolAnalysisBuiltin
+		aiSource = "builtin"
+		claimedBy = nonEmpty(prov.Name, nonEmpty(prov.Model, "内置大模型"))
+	default:
+		// External MCP mode: local takeover prefers enabled Antigravity CLI, falling back to built-in LLM.
+		if agyCfg.Enabled {
+			if prov != nil {
+				execMode = vault.PatrolAnalysisAntigravityCLIWithFallback
+			} else {
+				execMode = vault.PatrolAnalysisAntigravityCLI
+			}
+			aiSource = "antigravity_cli"
+			claimedBy = "Antigravity CLI (Headless)"
+		} else if prov != nil {
+			execMode = vault.PatrolAnalysisBuiltin
+			aiSource = "builtin"
+			claimedBy = nonEmpty(prov.Name, nonEmpty(prov.Model, "内置大模型"))
+		} else {
+			return nil, fmt.Errorf("%w: 当前未启用 Antigravity CLI 无头运行时且未配置内置大模型，无法本机接管研判；请先配置引擎或点击「释放回待研判」", vault.ErrInvalidInput)
+		}
+	}
+
+	updated, err := s.store.MarkPatrolAnalysisRunning(recID, aiSource, claimedBy, clientIP)
+	if err != nil {
+		return nil, err
+	}
+	if launchErr := s.launchAsyncPatrolAnalysis(recID, execMode, nonEmpty(clientIP, "patrol-retry")); launchErr != nil {
+		_, _ = s.store.MarkPatrolAnalysisFailed(recID, aiSource, launchErr.Error(), nil, clientIP)
+		return nil, launchErr
+	}
+	s.notifyPersist()
+	return updated, nil
+}
+
+// ReleasePatrolClaim releases an external MCP "claimed" patrol record back to "pending_external"
+// so another external AI client can pick it up.
+func (s *Service) ReleasePatrolClaim(recID, clientIP string) (*vault.PatrolRecord, error) {
+	if !s.store.IsReady() {
+		return nil, vault.ErrVaultLocked
+	}
+	recID = strings.TrimSpace(recID)
+	if recID == "" {
+		return nil, fmt.Errorf("%w: patrol_record_id 不能为空", vault.ErrInvalidInput)
+	}
+	s.patrolAnalyzeMu.Lock()
+	_, running := s.patrolAnalyzing[recID]
+	s.patrolAnalyzeMu.Unlock()
+	if running {
+		return nil, fmt.Errorf("%w: 该巡检单正在本机后台研判中，无法释放到外部队列", vault.ErrInvalidInput)
+	}
+	updated, err := s.store.ReleasePatrolClaim(recID, clientIP)
+	if err != nil {
+		return nil, err
+	}
+	s.notifyPersist()
+	return updated, nil
 }
 
 func (s *Service) dispatchPatrolWebhooks(ctx context.Context, webhooks []vault.WebhookChannel, rec vault.PatrolRecord) bool {
@@ -481,14 +808,15 @@ func (s *Service) ProcessExpiredExternalPatrolFallbacks(ctx context.Context) int
 		// while the built-in fallback LLM request was in flight.
 		markUnread := working.Status != "healthy"
 		updated, uErr := s.store.UpdatePatrolRecordAnalysis(working.ID, vault.PatrolAnalysisUpdate{
-			AnalysisState:     "fallback_completed",
-			AISource:          "builtin",
-			AIModel:           working.AIModel,
-			AISummary:         working.AISummary,
-			AIRootCause:       working.AIRootCause,
-			AIRecommendations: working.AIRecommendations,
-			MarkUnread:        &markUnread,
-			OnlyIfNotAnalyzed: true,
+			AnalysisState:       "fallback_completed",
+			AISource:            "builtin",
+			AIModel:             working.AIModel,
+			AISummary:           working.AISummary,
+			AIRootCause:         working.AIRootCause,
+			AIRecommendations:   working.AIRecommendations,
+			ReplaceDeepEvidence: true,
+			MarkUnread:          &markUnread,
+			OnlyIfNotAnalyzed:   true,
 		}, "patrol-fallback")
 		if uErr != nil {
 			continue
@@ -501,7 +829,7 @@ func (s *Service) ProcessExpiredExternalPatrolFallbacks(ctx context.Context) int
 				hooks = cfg.Webhooks
 			}
 			if notified := s.dispatchPatrolWebhooks(ctx, hooks, *updated); notified {
-				s.store.MarkPatrolWebhookNotified(working.ID)
+				s.store.MarkPatrolWebhookNotified(working.ID, true)
 			}
 		}
 	}

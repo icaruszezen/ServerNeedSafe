@@ -878,6 +878,13 @@ func (b *HeadlessBridge) handleHeadlessPatrolReport(c *mcpCallContext, binding *
 	if modelName == "" {
 		modelName = nonEmptyMCP(strings.TrimSpace(binding.ModelName), "Antigravity CLI")
 	}
+	// For background headless patrol runs, default DispatchWebhook to false when omitted so
+	// the patrol orchestrator performs a single clean Stage-2 dispatch without duplicate pings.
+	dispatchWH := args.DispatchWebhook
+	if binding.Kind == "patrol" && dispatchWH == nil {
+		f := false
+		dispatchWH = &f
+	}
 	updated, err := b.mcpServer.ai.SubmitExternalPatrolReport(c.reqCtx, aiops.ExternalPatrolReportInput{
 		PatrolRecordID:  recID,
 		Summary:         args.Summary,
@@ -887,7 +894,7 @@ func (b *HeadlessBridge) handleHeadlessPatrolReport(c *mcpCallContext, binding *
 		AISource:        "antigravity_cli",
 		ExternalClient:  "Antigravity CLI (Headless)",
 		AIModel:         modelName,
-		DispatchWebhook: args.DispatchWebhook,
+		DispatchWebhook: dispatchWH,
 		ClientIP:        c.clientIP,
 	})
 	if err != nil {
