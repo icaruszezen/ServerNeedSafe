@@ -356,6 +356,7 @@ type SecretsState struct {
 	AISettings        AISettings              `json:"ai_settings"`
 	VulnSettings      VulnSettings            `json:"vuln_settings"`
 	QQBotSettings     QQBotSettings           `json:"qqbot_settings,omitempty"`
+	NewAPISettings    NewAPISettings          `json:"newapi_settings,omitempty"`
 }
 
 // ServerRuntimeMeta tracks volatile per-server telemetry/connection metadata outside secrets.enc.
@@ -412,6 +413,7 @@ type CoreConfigSnapshot struct {
 	AISettings      AISettings         `json:"ai_settings"`
 	VulnSettings    VulnSettings       `json:"vuln_settings,omitempty"`
 	QQBotSettings   QQBotSettings      `json:"qqbot_settings,omitempty"`
+	NewAPISettings  NewAPISettings     `json:"newapi_settings,omitempty"`
 }
 
 // AIKnowledgeSnapshot carries reusable SRE knowledge (host profiles, long-term memories, runbooks).
@@ -421,7 +423,7 @@ type AIKnowledgeSnapshot struct {
 	Runbooks     []AIRunbook     `json:"runbooks"`
 }
 
-// RuntimeDataSnapshot carries optional operational history (monitoring, AI chats, patrol, audit, vuln).
+// RuntimeDataSnapshot carries optional operational history (monitoring, AI chats, patrol, audit, vuln, newapi).
 type RuntimeDataSnapshot struct {
 	Monitor           *MonitorRuntimeState     `json:"monitor,omitempty"`
 	AISessions        []AIChatSession          `json:"ai_sessions,omitempty"`
@@ -430,6 +432,7 @@ type RuntimeDataSnapshot struct {
 	ExternalApprovals []ExternalApproval       `json:"external_approvals,omitempty"`
 	AuditLogs         []AuditEntry             `json:"audit_logs,omitempty"`
 	Vuln              *VulnRuntimeState        `json:"vuln,omitempty"`
+	NewAPI            *NewAPIRuntimeState      `json:"newapi,omitempty"`
 }
 
 // BackupBundle is the structured payload inside v3 password-encrypted .sns backups and cross-instance sync.
@@ -456,6 +459,7 @@ type StorageFilesInfo struct {
 	AIOpsSizeBytes    int64  `json:"aiops_size_bytes"`
 	AuditSizeBytes    int64  `json:"audit_size_bytes"`
 	VulnSizeBytes     int64  `json:"vuln_size_bytes"`
+	NewAPISizeBytes   int64  `json:"newapi_size_bytes,omitempty"`
 	RuntimeTotalBytes int64  `json:"runtime_total_bytes"`
 }
 
@@ -618,5 +622,6 @@ func DefaultSecretsState(vaultID string) *SecretsState {
 		AISettings:      def.AISettings,
 		VulnSettings:    DefaultVulnSettings(),
 		QQBotSettings:   DefaultQQBotSettings(),
+		NewAPISettings:  DefaultNewAPISettings(),
 	}
 }

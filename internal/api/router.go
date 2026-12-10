@@ -14,6 +14,7 @@ import (
 	"github.com/icaruszezen/ServerNeedSafe/internal/auth"
 	"github.com/icaruszezen/ServerNeedSafe/internal/mcp"
 	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
+	"github.com/icaruszezen/ServerNeedSafe/internal/newapi"
 	"github.com/icaruszezen/ServerNeedSafe/internal/qqbot"
 	"github.com/icaruszezen/ServerNeedSafe/internal/sshmanager"
 	"github.com/icaruszezen/ServerNeedSafe/internal/updater"
@@ -35,6 +36,7 @@ type Config struct {
 	Store                  *vault.Store
 	SSH                    *sshmanager.Manager
 	Monitor                *monitor.Engine
+	NewAPI                 *newapi.Service
 	AI                     *aiops.Service
 	Vuln                   *vuln.Service
 	QQBot                  *qqbot.Service
@@ -45,6 +47,7 @@ type Config struct {
 	DisableAutoUpdateCheck bool
 	DisableAutoVulnSync    bool
 	DisableAutoQQBot       bool
+	DisableAutoNewAPI      bool
 }
 
 type Server struct {
@@ -67,6 +70,13 @@ func NewServer(cfg Config) *Server {
 		}
 		if cfg.Monitor == nil {
 			cfg.Monitor = monitor.NewEngine(cfg.Store, cfg.SSH)
+		}
+		if cfg.NewAPI == nil {
+			cfg.NewAPI = newapi.NewService(newapi.ServiceConfig{
+				Store:           cfg.Store,
+				Monitor:         cfg.Monitor,
+				DisableAutoLoop: cfg.DisableAutoNewAPI || cfg.DisableAutoUpdateCheck,
+			})
 		}
 		if cfg.AI == nil {
 			cfg.AI = aiops.NewService(cfg.Store, cfg.SSH)
@@ -127,6 +137,9 @@ func NewServer(cfg Config) *Server {
 	if s.cfg.Monitor != nil {
 		s.cfg.Monitor.Start()
 	}
+	if s.cfg.NewAPI != nil {
+		s.cfg.NewAPI.Start()
+	}
 	if s.cfg.Vuln != nil {
 		s.cfg.Vuln.Start()
 	}
@@ -154,6 +167,9 @@ func (s *Server) Close() {
 	}
 	if s.cfg.AI != nil {
 		s.cfg.AI.Close()
+	}
+	if s.cfg.NewAPI != nil {
+		s.cfg.NewAPI.Close()
 	}
 	if s.cfg.Monitor != nil {
 		s.cfg.Monitor.Close()
@@ -322,6 +338,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/monitor/policy", s.requireAuth(s.handleUpdateMonitorPolicy))
 	s.mux.HandleFunc("POST /api/monitor/clear-history", s.requireAuth(s.handleClearMonitorHistory))
 	s.mux.HandleFunc("GET /api/monitor/export", s.requireAuth(s.handleExportMonitorHistory))
+
+	// 7x24 NewAPI Attack & Security Monitor
+	s.mux.HandleFunc("GET /api/newapi/overview", s.requireAuth(s.handleGetNewAPIOverview))
+	s.mux.HandleFunc("GET /api/newapi/instances/{id}", s.requireAuth(s.handleGetNewAPIInstanceDetail))
+	s.mux.HandleFunc("POST /api/newapi/discover", s.requireAuth(s.handleDiscoverNewAPI))
+	s.mux.HandleFunc("POST /api/newapi/discover/ignore", s.requireAuth(s.handleIgnoreNewAPIDiscovery))
+	s.mux.HandleFunc("POST /api/newapi/discover/restore", s.requireAuth(s.handleRestoreNewAPIDiscoveries))
+	s.mux.HandleFunc("POST /api/newapi/instances", s.requireAuth(s.handleUpsertNewAPIInstance))
+	s.mux.HandleFunc("DELETE /api/newapi/instances/{id}", s.requireAuth(s.handleDeleteNewAPIInstance))
+	s.mux.HandleFunc("POST /api/newapi/inspect", s.requireAuth(s.handleInspectNewAPI))
+	s.mux.HandleFunc("PUT /api/newapi/policy", s.requireAuth(s.handleUpdateNewAPIPolicy))
+	s.mux.HandleFunc("POST /api/newapi/whitelist", s.requireAuth(s.handleAddNewAPIWhitelist))
+	s.mux.HandleFunc("POST /api/newapi/events/status", s.requireAuth(s.handleUpdateNewAPIEventStatus))
+	s.mux.HandleFunc("POST /api/newapi/events/clear-resolved", s.requireAuth(s.handleClearResolvedNewAPIEvents))
+	s.mux.HandleFunc("POST /api/newapi/test-webhook", s.requireAuth(s.handleTestNewAPIWebhook))
 
 	// 7x24 AI Ops Agent, SSE Streaming, Global AGENTS.md, Hybrid Memory, Runbooks & Scheduled Patrol
 	s.mux.HandleFunc("GET /api/ai/overview", s.requireAuth(s.handleGetAIOverview))

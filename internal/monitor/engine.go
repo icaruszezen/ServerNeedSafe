@@ -1089,3 +1089,206 @@ func (e *Engine) TestWebhook(ctx context.Context, webhookURL string, reuseAIPatr
 	}
 	return nil
 }
+
+// RunPooledScript executes a bounded read-only shell script on serverID by reusing the monitoring
+// engine's SSH connection pool (avoiding extra SSH handshakes and auth.log noise on production hosts).
+func (e *Engine) RunPooledScript(
+	ctx context.Context,
+	serverID string,
+	script string,
+	timeout time.Duration,
+) (stdout string, stderr string, reused bool, err error) {
+	if e == nil || e.store == nil || e.sshMgr == nil {
+		return "", "", false, errors.New("监控引擎未初始化")
+	}
+	servers, settings, err := e.store.ListAllServerConfigs()
+	if err != nil {
+		return "", "", false, err
+	}
+	var target *vault.ServerConfig
+	for i := range servers {
+		if servers[i].ID == serverID {
+			target = &servers[i]
+			break
+		}
+	}
+	if target == nil {
+		return "", "", false, vault.ErrNotFound
+	}
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+
+	client, _, isReused, release, dialErr := e.pool.Acquire(*target, min(timeout, 10*time.Second), "", "newapi-monitor", settings.UseSSHConnectionPool)
+	if dialErr != nil {
+		return "", "", false, dialErr
+	}
+	connBroken := false
+	defer func() {
+		release(connBroken)
+	}()
+
+	sess, sErr := client.NewSession()
+	if sErr != nil {
+		connBroken = true
+		return "", "", isReused, fmt.Errorf("创建远程会话失败: %w", sErr)
+	}
+	defer sess.Close()
+
+	var outBuf, errBuf lockedBuffer
+	sess.Stdout = &outBuf
+	sess.Stderr = &errBuf
+
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- sess.Run(script)
+	}()
+
+	select {
+	case runErr := <-doneCh:
+		return outBuf.String(), errBuf.String(), isReused, runErr
+	case <-cmdCtx.Done():
+		connBroken = true
+		_ = sess.Close()
+		return outBuf.String(), errBuf.String(), isReused, fmt.Errorf("远端采集脚本执行超时 (%ds)", int(timeout.Seconds()))
+	}
+}
+
+// DispatchExternalAlerts forwards domain alerts (e.g. NewAPI security monitor) through QQBot and
+// multi-platform Webhooks according to explicit notification routing preferences.
+func (e *Engine) DispatchExternalAlerts(
+	triggered, resolved []vault.MonitorAlert,
+	customWebhookURL string,
+	reuseMonitorWebhook bool,
+	reuseAIPatrol bool,
+	notifyWebhook bool,
+	notifyQQBot bool,
+) {
+	if len(triggered) == 0 && len(resolved) == 0 {
+		return
+	}
+	if notifyQQBot {
+		e.mu.Lock()
+		hook := e.alertEventHook
+		e.mu.Unlock()
+		if hook != nil {
+			trigCopy := slices.Clone(triggered)
+			resCopy := slices.Clone(resolved)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				hook(ctx, trigCopy, resCopy)
+			}()
+		}
+	}
+	if !notifyWebhook {
+		return
+	}
+
+	var urls []string
+	if u := strings.TrimSpace(customWebhookURL); u != "" {
+		urls = append(urls, u)
+	}
+	if reuseMonitorWebhook && e.store != nil {
+		if monSettings, _, err := e.store.GetMonitorPolicy(); err == nil {
+			if mu := strings.TrimSpace(monSettings.WebhookURL); mu != "" && !slices.Contains(urls, mu) {
+				urls = append(urls, mu)
+			}
+		}
+	}
+	var extraChannels []vault.WebhookChannel
+	if reuseAIPatrol && e.store != nil {
+		extraChannels = e.store.GetEnabledAIPatrolWebhooks()
+	}
+	if len(urls) == 0 && len(extraChannels) == 0 {
+		return
+	}
+	go func() {
+		primary := ""
+		if len(urls) > 0 {
+			primary = urls[0]
+		}
+		e.dispatchWebhook(primary, extraChannels, triggered, resolved)
+		for _, extraURL := range urls[1:] {
+			e.dispatchWebhook(extraURL, nil, triggered, resolved)
+		}
+	}()
+}
+
+// TestNewAPIWebhook sends a synthetic test notification across NewAPI's configured webhook targets.
+func (e *Engine) TestNewAPIWebhook(
+	ctx context.Context,
+	customWebhookURL string,
+	reuseMonitorWebhook bool,
+	reuseAIPatrol bool,
+	clientIP string,
+) error {
+	var urls []string
+	if u := strings.TrimSpace(customWebhookURL); u != "" {
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("%w: Webhook 地址必须以 http:// 或 https:// 开头", vault.ErrInvalidInput)
+		}
+		urls = append(urls, u)
+	}
+	if reuseMonitorWebhook && e.store != nil {
+		if monSettings, _, err := e.store.GetMonitorPolicy(); err == nil {
+			if mu := strings.TrimSpace(monSettings.WebhookURL); mu != "" && !slices.Contains(urls, mu) {
+				urls = append(urls, mu)
+			}
+		}
+	}
+	var extraChannels []vault.WebhookChannel
+	if reuseAIPatrol && e.store != nil {
+		extraChannels = e.store.GetEnabledAIPatrolWebhooks()
+	}
+	if len(urls) == 0 && len(extraChannels) == 0 {
+		return fmt.Errorf("%w: 请先填写独立 Webhook 地址，或勾选复用监控/AI 巡检 Webhook 通道", vault.ErrInvalidInput)
+	}
+
+	sample := []vault.MonitorAlert{
+		{
+			RuleKind:   "newapi_test",
+			RuleName:   "NewAPI 安全监控连通性测试",
+			Severity:   vault.SeverityInfo,
+			Status:     vault.AlertStatusFiring,
+			Title:      "[NewAPI] 安全攻击监控 Webhook 连通性测试",
+			Detail:     "如果您收到此消息，说明 NewAPI 攻击告警与站点异常通知链路已就绪",
+			MetricText: "OK",
+		},
+	}
+	title, summaryText, markdownText, _ := formatAlertNotificationBodies(sample, nil)
+	title = "ServerNeedSafe · NewAPI 安全监控测试推送"
+
+	var errs []string
+	for _, u := range urls {
+		platform := detectWebhookPlatform(u)
+		body, err := buildMonitorWebhookPayload(platform, title, summaryText, markdownText, "blue", sample, nil)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		if err := postWebhookWithHeaders(ctx, u, body, nil); err != nil {
+			errs = append(errs, fmt.Sprintf("Webhook (%s): %v", platform, err))
+		}
+	}
+	for _, ch := range extraChannels {
+		if err := sendSignedWebhookChannel(ctx, ch, title, summaryText, markdownText, "blue", sample, nil); err != nil {
+			errs = append(errs, fmt.Sprintf("复用通道 [%s]: %v", ch.Name, err))
+		}
+	}
+	if len(errs) > 0 {
+		errMsg := strings.Join(errs, "；")
+		if e.store != nil {
+			e.store.RecordAudit("newapi.webhook_test", "webhook", "测试推送失败: "+errMsg, clientIP, false)
+		}
+		return errors.New(errMsg)
+	}
+	if e.store != nil {
+		e.store.RecordAudit("newapi.webhook_test", "webhook", "NewAPI 安全监控 Webhook 测试推送成功", clientIP, true)
+	}
+	return nil
+}
+

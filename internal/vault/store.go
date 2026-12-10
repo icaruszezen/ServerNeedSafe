@@ -23,6 +23,7 @@ const (
 	aiopsRuntimeFileName   = "aiops_runtime.json"
 	auditRuntimeFileName   = "audit_logs.json"
 	vulnRuntimeFileName    = "vuln_runtime.json"
+	newapiRuntimeFileName  = "newapi_runtime.json"
 	legacyVaultFileName    = "vault.sns"
 )
 
@@ -44,6 +45,7 @@ type Store struct {
 	aiopsPath   string
 	auditPath   string
 	vulnPath    string
+	newapiPath  string
 	legacyPath  string
 
 	masterKey     []byte
@@ -61,14 +63,17 @@ type Store struct {
 	aiopsRT         *AIOpsRuntimeState
 	auditRT         *AuditRuntimeState
 	vulnRT          *VulnRuntimeState
+	newapiRT        *NewAPIRuntimeState
 	dirtyMonitor    bool
 	dirtyAIOps      bool
 	dirtyAudit      bool
 	dirtyVuln       bool
+	dirtyNewAPI     bool
 	monitorFileSize int64
 	aiopsFileSize   int64
 	auditFileSize   int64
 	vulnFileSize    int64
+	newapiFileSize  int64
 
 	flushMu       sync.Mutex
 	flushDebounce time.Duration
@@ -107,6 +112,7 @@ func NewStore(dataDirOrFile string) (*Store, error) {
 		aiopsPath:     filepath.Join(dataDir, aiopsRuntimeFileName),
 		auditPath:     filepath.Join(dataDir, auditRuntimeFileName),
 		vulnPath:      filepath.Join(dataDir, vulnRuntimeFileName),
+		newapiPath:    filepath.Join(dataDir, newapiRuntimeFileName),
 		legacyPath:    filepath.Join(dataDir, legacyVaultFileName),
 		masterKey:     masterKey,
 		masterKeyMode: keyMode,
@@ -115,6 +121,7 @@ func NewStore(dataDirOrFile string) (*Store, error) {
 		aiopsRT:       DefaultAIOpsRuntimeState(now),
 		auditRT:       DefaultAuditRuntimeState(),
 		vulnRT:        DefaultVulnRuntimeState(),
+		newapiRT:      DefaultNewAPIRuntimeState(),
 		flushDebounce: defaultFlushDebounce,
 		flushWakeCh:   make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
@@ -128,7 +135,7 @@ func NewStore(dataDirOrFile string) (*Store, error) {
 
 	go s.flushLoop()
 	s.rtMu.RLock()
-	needInitialFlush := s.dirtyAIOps || s.dirtyMonitor || s.dirtyAudit || s.dirtyVuln
+	needInitialFlush := s.dirtyAIOps || s.dirtyMonitor || s.dirtyAudit || s.dirtyVuln || s.dirtyNewAPI
 	s.rtMu.RUnlock()
 	if needInitialFlush {
 		s.triggerFlush()
@@ -237,6 +244,16 @@ func (s *Store) loadRuntimeFilesBestEffort() {
 			s.vulnFileSize = int64(len(raw))
 		} else {
 			log.Printf("[ServerNeedSafe] 警告: vuln_runtime.json 解析失败，已重置为空运行态")
+		}
+	}
+	if raw, err := os.ReadFile(s.newapiPath); err == nil && len(raw) > 0 {
+		var nr NewAPIRuntimeState
+		if json.Unmarshal(raw, &nr) == nil {
+			ensureNewAPIRuntimeDefaults(&nr)
+			s.newapiRT = &nr
+			s.newapiFileSize = int64(len(raw))
+		} else {
+			log.Printf("[ServerNeedSafe] 警告: newapi_runtime.json 解析失败，已重置为空运行态")
 		}
 	}
 }
@@ -409,7 +426,7 @@ func (s *Store) FlushNow() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
-	var monBytes, aiBytes, auditBytes, vulnBytes []byte
+	var monBytes, aiBytes, auditBytes, vulnBytes, newapiBytes []byte
 	var err error
 
 	s.rtMu.Lock()
@@ -417,6 +434,7 @@ func (s *Store) FlushNow() error {
 	doAI := s.dirtyAIOps
 	doAudit := s.dirtyAudit
 	doVuln := s.dirtyVuln
+	doNewAPI := s.dirtyNewAPI
 	if doMon {
 		monBytes, err = json.Marshal(s.monitorRT)
 		if err != nil {
@@ -469,6 +487,29 @@ func (s *Store) FlushNow() error {
 			return err
 		}
 		s.dirtyVuln = false
+	}
+	if doNewAPI {
+		if s.newapiRT == nil {
+			s.newapiRT = DefaultNewAPIRuntimeState()
+		}
+		newapiBytes, err = json.Marshal(s.newapiRT)
+		if err != nil {
+			if doMon {
+				s.dirtyMonitor = true
+			}
+			if doAI {
+				s.dirtyAIOps = true
+			}
+			if doAudit {
+				s.dirtyAudit = true
+			}
+			if doVuln {
+				s.dirtyVuln = true
+			}
+			s.rtMu.Unlock()
+			return err
+		}
+		s.dirtyNewAPI = false
 	}
 	s.rtMu.Unlock()
 
@@ -524,6 +565,20 @@ func (s *Store) FlushNow() error {
 		} else {
 			s.rtMu.Lock()
 			s.vulnFileSize = int64(len(vulnBytes))
+			s.rtMu.Unlock()
+		}
+	}
+	if doNewAPI {
+		if wErr := atomicWriteFile(s.newapiPath, newapiBytes, 0o600, false); wErr != nil {
+			s.rtMu.Lock()
+			s.dirtyNewAPI = true
+			s.rtMu.Unlock()
+			if firstErr == nil {
+				firstErr = wErr
+			}
+		} else {
+			s.rtMu.Lock()
+			s.newapiFileSize = int64(len(newapiBytes))
 			s.rtMu.Unlock()
 		}
 	}
@@ -835,6 +890,7 @@ func (s *Store) StorageInfo() StorageFilesInfo {
 	aiSize := s.aiopsFileSize
 	audSize := s.auditFileSize
 	vulnSize := s.vulnFileSize
+	newapiSize := s.newapiFileSize
 	s.rtMu.RUnlock()
 
 	return StorageFilesInfo{
@@ -847,7 +903,8 @@ func (s *Store) StorageInfo() StorageFilesInfo {
 		AIOpsSizeBytes:    aiSize,
 		AuditSizeBytes:    audSize,
 		VulnSizeBytes:     vulnSize,
-		RuntimeTotalBytes: monSize + aiSize + audSize + vulnSize,
+		NewAPISizeBytes:   newapiSize,
+		RuntimeTotalBytes: monSize + aiSize + audSize + vulnSize + newapiSize,
 	}
 }
 
@@ -882,6 +939,7 @@ func (s *Store) BuildBackupBundle(includeRuntime bool) (*BackupBundle, error) {
 			ExternalApprovals: cloneExternalApprovals(s.aiopsRT.ExternalApprovals),
 			AuditLogs:         slices.Clone(s.auditRT.AuditLogs),
 			Vuln:              cloneVulnRuntimeState(s.vulnRT),
+			NewAPI:            cloneNewAPIRuntimeState(s.newapiRT),
 		}
 	}
 	s.rtMu.RUnlock()
@@ -904,6 +962,7 @@ func (s *Store) BuildBackupBundle(includeRuntime bool) (*BackupBundle, error) {
 			AISettings:      sec.AISettings,
 			VulnSettings:    sec.VulnSettings,
 			QQBotSettings:   sec.QQBotSettings,
+			NewAPISettings:  sec.NewAPISettings,
 		},
 		AIKnowledge: aiKnow,
 		Runtime:     rtSnap,
@@ -975,6 +1034,7 @@ func (s *Store) ApplySyncSnapshot(bundle *BackupBundle, includeRuntime bool, ini
 	nextSec.AISettings = cloneAISettings(bundle.Config.AISettings)
 	nextSec.VulnSettings = cloneVulnSettings(bundle.Config.VulnSettings)
 	nextSec.QQBotSettings = cloneQQBotSettings(bundle.Config.QQBotSettings)
+	nextSec.NewAPISettings = cloneNewAPISettings(bundle.Config.NewAPISettings)
 	ensureSecretsDefaults(nextSec)
 
 	sealed, err := SealSecretsBytes(s.masterKey, nextSec)
@@ -1041,6 +1101,11 @@ func (s *Store) ApplySyncSnapshot(bundle *BackupBundle, includeRuntime bool, ini
 			s.vulnRT = cloneVulnRuntimeState(bundle.Runtime.Vuln)
 			ensureVulnRuntimeDefaults(s.vulnRT)
 			s.dirtyVuln = true
+		}
+		if bundle.Runtime.NewAPI != nil {
+			s.newapiRT = cloneNewAPIRuntimeState(bundle.Runtime.NewAPI)
+			ensureNewAPIRuntimeDefaults(s.newapiRT)
+			s.dirtyNewAPI = true
 		}
 	}
 	ensureAIOpsRuntimeDefaults(s.aiopsRT)
@@ -1231,6 +1296,7 @@ func ensureSecretsDefaults(sec *SecretsState) {
 	}
 	sec.VulnSettings = NormalizeVulnSettings(sec.VulnSettings)
 	sec.QQBotSettings = NormalizeQQBotSettings(sec.QQBotSettings)
+	sec.NewAPISettings = NormalizeNewAPISettings(sec.NewAPISettings)
 }
 
 func ensureMonitorRuntimeDefaults(m *MonitorRuntimeState) {
@@ -1396,6 +1462,7 @@ func cloneSecretsState(src *SecretsState) *SecretsState {
 	cp.AISettings = cloneAISettings(src.AISettings)
 	cp.VulnSettings = cloneVulnSettings(src.VulnSettings)
 	cp.QQBotSettings = cloneQQBotSettings(src.QQBotSettings)
+	cp.NewAPISettings = cloneNewAPISettings(src.NewAPISettings)
 	return &cp
 }
 

@@ -291,6 +291,8 @@ export interface WorkspaceBootstrapResponse {
   pending_session_approvals?: number;
   pending_approvals_total?: number;
   vuln_unread_high?: number;
+  newapi_active_alerts?: number;
+  newapi_undiscovered?: number;
   running_ai_sessions?: number;
 }
 
@@ -2092,6 +2094,402 @@ export interface QQBotOverviewResponse {
   push_history: QQBotPushRecord[];
   intent_catalog: QQBotIntentOption[];
 }
+
+// ============================================================================
+// NewAPI Security & Attack Monitor Types
+// ============================================================================
+
+export type NewAPIThreatLevel = 'safe' | 'elevated' | 'under_attack' | 'critical' | 'unknown';
+
+export type NewAPIFaultDomain =
+  | 'healthy'
+  | 'container_down'
+  | 'app_unresponsive'
+  | 'proxy_or_network_error'
+  | 'tls_warning'
+  | 'degraded'
+  | 'unknown';
+
+export interface NewAPIRule {
+  kind: string;
+  category: string;
+  name: string;
+  description: string;
+  unit?: string;
+  enabled: boolean;
+  state_based?: boolean;
+  lower_is_worse?: boolean;
+  warning_threshold: number;
+  critical_threshold: number;
+  window_minutes?: number;
+}
+
+export interface NewAPIInstanceView {
+  id: string;
+  name: string;
+  server_id: string;
+  enabled: boolean;
+  container_id?: string;
+  container_name: string;
+  container_image?: string;
+  container_port: number;
+  loopback_url?: string;
+  site_url?: string;
+  check_homepage: boolean;
+  skip_tls_verify: boolean;
+  custom_user_agent?: string;
+  custom_header_keys: string[];
+  has_http_proxy: boolean;
+  http_proxy_display?: string;
+  reverse_proxy_type: string;
+  access_log_path?: string;
+  sensitive_ports: number[];
+  trusted_ips: string[];
+  admin_api_endpoint?: string;
+  has_admin_token: boolean;
+  admin_user_id: number;
+  auto_discovered: boolean;
+  notes?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewAPISettingsView {
+  enabled: boolean;
+  interval_sec: number;
+  admin_api_interval_sec: number;
+  discovery_interval_min: number;
+  max_log_lines_per_sweep: number;
+  overload_cpu_threshold: number;
+  retention_points: number;
+  max_events: number;
+  trusted_ips: string[];
+  sync_to_alert_center: boolean;
+  notify_webhook: boolean;
+  reuse_monitor_webhook: boolean;
+  reuse_ai_patrol_webhook: boolean;
+  notify_qqbot: boolean;
+  has_custom_webhook: boolean;
+  custom_webhook_display?: string;
+  rules: NewAPIRule[];
+  instances: NewAPIInstanceView[];
+  ignored_discoveries: string[];
+}
+
+export interface NewAPIDiscoveredCandidate {
+  key: string;
+  server_id: string;
+  server_name: string;
+  server_host: string;
+  container_id?: string;
+  container_name: string;
+  container_image?: string;
+  container_state: string;
+  container_status?: string;
+  detected_port: number;
+  inferred_site_url?: string;
+  inferred_proxy?: string;
+  inferred_log_path?: string;
+  sensitive_ports?: number[];
+  confidence: 'high' | 'medium' | string;
+  match_reasons: string[];
+  api_status_version?: string;
+  system_name?: string;
+  discovered_at: string;
+}
+
+export interface NewAPIContainerStatus {
+  found: boolean;
+  container_id?: string;
+  container_name?: string;
+  image?: string;
+  state: string;
+  status_text?: string;
+  health?: string;
+  running: boolean;
+  oom_killed: boolean;
+  exit_code: number;
+  restart_count: number;
+  restart_delta: number;
+  started_at?: string;
+  uptime_sec?: number;
+  cpu_percent?: number;
+  mem_used_mb?: number;
+  mem_limit_mb?: number;
+  mem_percent?: number;
+  exposed_publicly: boolean;
+  public_bindings?: string[];
+}
+
+export interface NewAPISiteProbeStatus {
+  configured: boolean;
+  url?: string;
+  reachable: boolean;
+  status_code: number;
+  latency_ms: number;
+  tls_enabled: boolean;
+  tls_valid: boolean;
+  tls_expiry_at?: string;
+  tls_days_left: number;
+  tls_issuer?: string;
+  api_status_ok: boolean;
+  api_version?: string;
+  system_name?: string;
+  homepage_ok: boolean;
+  error?: string;
+  checked_at?: string;
+}
+
+export interface NewAPILoopbackStatus {
+  checked: boolean;
+  url?: string;
+  reachable: boolean;
+  status_code: number;
+  latency_ms: number;
+  api_status_ok: boolean;
+  error?: string;
+}
+
+export interface NewAPIAttackerStat {
+  ip: string;
+  total_hits: number;
+  attack_hits: number;
+  login_fails?: number;
+  api_key_fails?: number;
+  scan_hits?: number;
+  port_attempts?: number;
+  rate_limited_429?: number;
+  top_rules?: string[];
+  sample_paths?: string[];
+  max_severity: AlertSeverity;
+  is_private_or_cdn?: boolean;
+  last_seen_at: string;
+}
+
+export interface NewAPITargetHit {
+  target: string;
+  kind: 'path' | 'port' | string;
+  category: string;
+  hits: number;
+  unique_ip: number;
+}
+
+export interface NewAPIPortExposure {
+  port: number;
+  service_label: string;
+  listening: boolean;
+  public_exposed: boolean;
+  bind_addr?: string;
+  process?: string;
+  recent_attempts: number;
+  active_conns: number;
+  syn_recv_conns: number;
+}
+
+export interface NewAPIBusinessTelemetry {
+  enabled: boolean;
+  polled_at?: string;
+  recent_log_count: number;
+  recent_error_logs: number;
+  window_quota_used: number;
+  baseline_quota: number;
+  recent_new_users: number;
+  total_channels: number;
+  disabled_channels: number;
+  auto_disabled_channels: number;
+  error?: string;
+}
+
+export interface NewAPIInstanceSnapshot {
+  instance_id: string;
+  instance_name: string;
+  server_id: string;
+  server_name: string;
+  server_host: string;
+  collected_at: string;
+  collect_duration_ms: number;
+  threat_level: NewAPIThreatLevel;
+  threat_score: number;
+  fault_domain: NewAPIFaultDomain;
+  fault_summary: string;
+  container: NewAPIContainerStatus;
+  site: NewAPISiteProbeStatus;
+  loopback: NewAPILoopbackStatus;
+  log_source_used?: string;
+  resolved_log_path?: string;
+  lines_scanned: number;
+  window_requests: number;
+  window_4xx: number;
+  window_5xx: number;
+  window_429: number;
+  window_attack_hits: number;
+  window_login_fail: number;
+  window_api_key_fail: number;
+  window_scan_hits: number;
+  window_port_attempts: number;
+  active_event_count: number;
+  top_attackers?: NewAPIAttackerStat[];
+  top_targets?: NewAPITargetHit[];
+  sensitive_ports?: NewAPIPortExposure[];
+  business: NewAPIBusinessTelemetry;
+  load_shedding_active: boolean;
+  load_shedding_reason?: string;
+  host_cpu_percent?: number;
+  error?: string;
+}
+
+export interface NewAPISamplePoint {
+  ts: string;
+  site_ok: boolean;
+  ctr_ok: boolean;
+  site_ms: number;
+  loop_ms?: number;
+  req: number;
+  atk: number;
+  s4xx?: number;
+  s5xx?: number;
+  s429?: number;
+  port_try?: number;
+  threat: number;
+}
+
+export interface NewAPISecurityEvent {
+  id: string;
+  dedup_key: string;
+  instance_id: string;
+  instance_name: string;
+  server_id: string;
+  server_name: string;
+  category: string;
+  rule_kind: string;
+  rule_name: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  title: string;
+  summary: string;
+  metric_text?: string;
+  threshold_text?: string;
+  data_source: string;
+  source_ips?: string[];
+  target_paths?: string[];
+  target_ports?: number[];
+  hit_count: number;
+  evidence_samples?: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+  acknowledged_at?: string;
+  resolved_at?: string;
+}
+
+export interface NewAPIRuntimeStatus {
+  running: boolean;
+  enabled: boolean;
+  discovering: boolean;
+  in_flight_count: number;
+  interval_sec: number;
+  admin_api_interval_sec: number;
+  overload_cpu_threshold: number;
+  last_sweep_at?: string;
+  next_sweep_at?: string;
+  last_discovery_at?: string;
+  last_discovery_error?: string;
+}
+
+export interface NewAPIOverviewKPI {
+  total_instances: number;
+  enabled_instances: number;
+  healthy_containers: number;
+  abnormal_containers: number;
+  healthy_sites: number;
+  abnormal_sites: number;
+  expiring_tls_count: number;
+  active_events: number;
+  critical_events: number;
+  undiscovered_count: number;
+  unique_attacker_ips: number;
+  load_shedding_count: number;
+  window_attack_hits: number;
+  window_requests: number;
+}
+
+export interface NewAPIInstanceCardItem {
+  instance: NewAPIInstanceView;
+  server_name: string;
+  server_host: string;
+  snapshot?: NewAPIInstanceSnapshot;
+  sparkline: NewAPISamplePoint[];
+}
+
+export interface NewAPIOverviewResponse {
+  runtime: NewAPIRuntimeStatus;
+  settings: NewAPISettingsView;
+  kpi: NewAPIOverviewKPI;
+  discoveries: NewAPIDiscoveredCandidate[];
+  instances: NewAPIInstanceCardItem[];
+  events: NewAPISecurityEvent[];
+  top_attackers: NewAPIAttackerStat[];
+}
+
+export interface NewAPIInstanceDetailResponse {
+  instance: NewAPIInstanceView;
+  server_name: string;
+  server_host: string;
+  snapshot?: NewAPIInstanceSnapshot;
+  series: NewAPISamplePoint[];
+  events: NewAPISecurityEvent[];
+}
+
+export interface NewAPIInstanceMutationPayload {
+  id?: string;
+  name: string;
+  server_id: string;
+  enabled?: boolean;
+  container_id?: string;
+  container_name: string;
+  container_image?: string;
+  container_port: number;
+  loopback_url?: string;
+  site_url?: string;
+  check_homepage?: boolean;
+  skip_tls_verify?: boolean;
+  custom_user_agent?: string;
+  custom_headers?: Record<string, string>;
+  clear_custom_headers?: boolean;
+  http_proxy_url?: string;
+  clear_http_proxy?: boolean;
+  reverse_proxy_type?: string;
+  access_log_path?: string;
+  sensitive_ports?: number[];
+  trusted_ips?: string[];
+  admin_api_endpoint?: string;
+  admin_token?: string;
+  clear_admin_token?: boolean;
+  admin_user_id?: number;
+  auto_discovered?: boolean;
+  notes?: string;
+  inspect_now?: boolean;
+}
+
+export interface NewAPIPolicyUpdatePayload {
+  enabled?: boolean;
+  interval_sec?: number;
+  admin_api_interval_sec?: number;
+  discovery_interval_min?: number;
+  max_log_lines_per_sweep?: number;
+  overload_cpu_threshold?: number;
+  retention_points?: number;
+  max_events?: number;
+  trusted_ips?: string[];
+  sync_to_alert_center?: boolean;
+  notify_webhook?: boolean;
+  reuse_monitor_webhook?: boolean;
+  reuse_ai_patrol_webhook?: boolean;
+  notify_qqbot?: boolean;
+  custom_webhook_url?: string;
+  clear_custom_webhook?: boolean;
+  rules?: NewAPIRule[];
+}
+
 
 
 
