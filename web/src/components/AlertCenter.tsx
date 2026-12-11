@@ -74,6 +74,7 @@ const ALERT_CATEGORIES: { key: string; label: string }[] = [
   { key: 'services', label: '服务与容器' },
   { key: 'network', label: '网络与端口' },
   { key: 'security', label: '安全与入侵' },
+  { key: 'business', label: '业务与纵深安全' },
   { key: 'newapi', label: 'NewAPI 安全' },
 ];
 

@@ -39,6 +39,7 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 	pendingExtApprovals, runningExtApprovals, pendingSessionApprovals := s.cfg.Store.CountApprovalSummary()
 	vulnUnreadHigh := s.cfg.Store.CountUnreadHighVulns()
 	newapiActiveAlerts, newapiUndiscovered := s.cfg.Store.CountNewAPIBadge()
+	businessActiveAlerts, businessUndiscovered, businessAttackChains := s.cfg.Store.CountBusinessBadge()
 	runningAISessions := 0
 	if s.cfg.AI != nil {
 		runningAISessions = s.cfg.AI.CountActiveSessionRuns()
@@ -61,6 +62,9 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 		"vuln_unread_high":           vulnUnreadHigh,
 		"newapi_active_alerts":       newapiActiveAlerts,
 		"newapi_undiscovered":        newapiUndiscovered,
+		"business_active_alerts":     businessActiveAlerts,
+		"business_undiscovered":      businessUndiscovered,
+		"business_attack_chains":     businessAttackChains,
 		"running_ai_sessions":        runningAISessions,
 	})
 }

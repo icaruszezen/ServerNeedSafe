@@ -1,0 +1,3254 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  Bell,
+  Bot,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  Edit3,
+  ExternalLink,
+  EyeOff,
+  FileWarning,
+  GitBranch,
+  Globe,
+  KeyRound,
+  Layers,
+  Link2,
+  Lock,
+  Network,
+  Plus,
+  Radar,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Server,
+  Settings2,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+  Zap,
+} from 'lucide-react';
+import { api } from '../api';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { formatDateTime } from './MonitorCharts';
+import type {
+  AlertSeverity,
+  AttackChainFinding,
+  BusinessAssetCardItem,
+  BusinessAssetDetailResponse,
+  BusinessAssetMutationPayload,
+  BusinessAssetView,
+  BusinessDiscoveredCandidate,
+  BusinessFaultDomain,
+  BusinessKind,
+  BusinessOverviewResponse,
+  BusinessRule,
+  BusinessSamplePoint,
+  BusinessSecurityEvent,
+  BusinessSensitivityGroup,
+  BusinessSettingsView,
+  BusinessThreatLevel,
+  HostDefenseSnapshot,
+  ServerView,
+} from '../types';
+
+export type BusinessSubTab = 'overview' | 'assets' | 'hosts' | 'events' | 'policy';
+
+export interface BusinessMonitorProps {
+  servers: ServerView[];
+  onRunTerminalCommand: (server: ServerView, command: string, autoExecute: boolean) => void;
+  onDiagnoseWithAI: (serverId: string, prompt: string) => void;
+  onOpenServerAlerts: (serverId?: string) => void;
+  onOpenQQBotNotifications?: () => void;
+  onBadgeChange?: (activeAlerts: number, undiscovered: number, attackChains: number) => void;
+  onNotify: (msg: string) => void;
+}
+
+const KIND_META: Record<
+  BusinessKind,
+  { label: string; shortLabel: string; desc: string; defaultGroup: BusinessSensitivityGroup }
+> = {
+  newapi: {
+    label: 'NewAPI / AI 中转站',
+    shortLabel: 'NewAPI',
+    desc: '容器健康、/api/status 双视角、Key/登录/兑换码爆破与额度/渠道业务监控',
+    defaultGroup: 'core',
+  },
+  web_api: {
+    label: '公网 Web / 通用 API',
+    shortLabel: 'Web·API',
+    desc: '双视角存活、TLS/0-RTT、SAN 隔离、CDN 源站直连、网关绕过与反代攻击日志',
+    defaultGroup: 'core',
+  },
+  private_admin: {
+    label: '私有管理面 / 运维面板',
+    shortLabel: '私有管理面',
+    desc: '强暴露面基线（Zero Trust / mTLS / MFA / 限流）、撞库与路径解析绕过防护',
+    defaultGroup: 'private_admin',
+  },
+  cms_edge: {
+    label: 'CMS / 边缘展示站',
+    shortLabel: 'CMS·边缘',
+    desc: 'WordPress 插件与 xmlrpc 排查、上传禁执行、Web 目录备份残留与近期脚本 IOC',
+    defaultGroup: 'edge',
+  },
+  tunnel_mesh: {
+    label: '内网穿透 / 虚拟组网',
+    shortLabel: '穿透·组网',
+    desc: 'FRP/Tailscale 跨端联查（含 OpenWrt）：强 TLS、加密、allowPorts、死代理与路由漂移',
+    defaultGroup: 'tunnel',
+  },
+  data_internal: {
+    label: '数据库 / 内部基础设施',
+    shortLabel: '内部·数据库',
+    desc: 'MySQL/PG/Redis/MongoDB/Docker API 公网暴露与 Docker 绕过防火墙监控',
+    defaultGroup: 'internal',
+  },
+  retired: {
+    label: '退役禁复活清单',
+    shortLabel: '退役禁复活',
+    desc: '持续巡检已下线域名、旧 URL 与历史端口，一旦复活立即告警',
+    defaultGroup: 'retired',
+  },
+};
+
+const SENSITIVITY_LABELS: Record<BusinessSensitivityGroup, string> = {
+  core: '核心生产 (core)',
+  private_admin: '私有管理面 (private_admin)',
+  edge: '边缘展示 (edge)',
+  tunnel: '内网穿透 (tunnel)',
+  internal: '内部基础 (internal)',
+  retired: '已退役 (retired)',
+};
+
+const RULE_CATEGORY_LABELS: Record<string, string> = {
+  all: '全部分类',
+  attack_chain: '跨层组合攻击链',
+  anti_osint: '反 OSINT 与资产隔离',
+  network_boundary: '四方网络边界对账',
+  gateway_tls: '网关、TLS 与解析一致性',
+  app_admin: '应用层与私有管理面',
+  ssrf_colocation: 'SSRF 同机跳板矩阵',
+  tunnel_mesh: '内网穿透与虚拟组网',
+  host_privilege: '主机权限边界与容器沙箱',
+  ioc_attack: '动态攻击与 Web IOC',
+  availability: '可用性与证书健康',
+  newapi_business: 'NewAPI 业务层专项',
+};
+
+const AUTH_HARDENING_OPTIONS: { key: string; label: string }[] = [
+  { key: 'cloudflare_access', label: 'Cloudflare Access / Zero Trust' },
+  { key: 'mtls', label: '客户端双向证书 (mTLS)' },
+  { key: 'vpn_only', label: '仅内网 / VPN 可达' },
+  { key: 'ip_whitelist', label: '固定运维 IP 白名单' },
+  { key: 'mfa', label: 'Passkey / TOTP MFA' },
+  { key: 'rate_limit', label: '反代严格限流锁定' },
+  { key: 'hidden_entry', label: '隐藏后台路径' },
+];
+
+const STAGE_LABELS: Record<string, string> = {
+  recon: '侦察暴露',
+  bypass: '规则绕过',
+  pivot: '横向跳板',
+  privesc: '本地提权',
+  impact: '爆炸影响',
+};
+
+function threatMeta(level?: BusinessThreatLevel): { label: string; tone: string } {
+  switch (level) {
+    case 'critical':
+      return { label: '高危告警', tone: 'danger' };
+    case 'under_attack':
+      return { label: '受攻中', tone: 'danger' };
+    case 'elevated':
+      return { label: '存在风险', tone: 'amber' };
+    case 'safe':
+      return { label: '安全达标', tone: 'green' };
+    default:
+      return { label: '待巡检', tone: 'muted' };
+  }
+}
+
+function faultMeta(domain?: BusinessFaultDomain): { label: string; tone: string } {
+  switch (domain) {
+    case 'healthy':
+      return { label: '运行健康', tone: 'green' };
+    case 'container_down':
+      return { label: '容器异常', tone: 'danger' };
+    case 'service_down':
+      return { label: '服务停止', tone: 'danger' };
+    case 'app_unresponsive':
+      return { label: '应用无响应', tone: 'danger' };
+    case 'proxy_or_network_error':
+      return { label: '反代/网络异常', tone: 'danger' };
+    case 'resurrected':
+      return { label: '退役资产复活', tone: 'danger' };
+    case 'tls_warning':
+      return { label: '证书预警', tone: 'amber' };
+    case 'degraded':
+      return { label: '延迟降级', tone: 'amber' };
+    default:
+      return { label: '待检测', tone: 'muted' };
+  }
+}
+
+function scoreTone(score: number): string {
+  if (score >= 85) return 'green';
+  if (score >= 60) return 'amber';
+  return 'danger';
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function parseCSVStrings(raw: string): string[] {
+  return raw
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseCSVPorts(raw: string): number[] {
+  const out: number[] = [];
+  for (const tok of parseCSVStrings(raw)) {
+    const n = Number(tok);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535 && !out.includes(n)) {
+      out.push(n);
+    }
+  }
+  return out;
+}
+
+const CompactSparkline: React.FC<{ points: BusinessSamplePoint[] }> = ({ points }) => {
+  if (!points || points.length < 2) {
+    return <span className="na-spark-empty">暂无时序</span>;
+  }
+  const w = 132;
+  const h = 28;
+  const maxVal = Math.max(10, ...points.map((p) => Math.max(p.site_ms || 0, (p.atk || 0) * 50)));
+  const stepX = w / Math.max(1, points.length - 1);
+  const latPath = points
+    .map((p, i) => {
+      const x = i * stepX;
+      const y = h - 3 - ((Math.min(maxVal, p.site_ms || 0) / maxVal) * (h - 6));
+      return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} width={w} height={h} className="na-spark-svg">
+      <path d={latPath} fill="none" stroke="var(--accent-teal)" strokeWidth={1.6} />
+    </svg>
+  );
+};
+
+const DualLineChart: React.FC<{
+  title: string;
+  series: BusinessSamplePoint[];
+  lines: { label: string; color: string; accessor: (p: BusinessSamplePoint) => number }[];
+  unit?: string;
+}> = ({ title, series, lines, unit = '' }) => {
+  if (!series || series.length === 0) {
+    return (
+      <div className="panel na-chart-card">
+        <div className="panel-title-sm">{title}</div>
+        <div className="empty-inline">暂无历史趋势数据，执行巡检后自动生成</div>
+      </div>
+    );
+  }
+  const w = 520;
+  const h = 156;
+  const padL = 38;
+  const padR = 12;
+  const padT = 12;
+  const padB = 22;
+  const innerW = w - padL - padR;
+  const innerH = h - padT - padB;
+  let maxVal = 1;
+  for (const p of series) {
+    for (const ln of lines) {
+      const v = ln.accessor(p);
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  const buildPath = (acc: (p: BusinessSamplePoint) => number) =>
+    series
+      .map((p, i) => {
+        const x = padL + (series.length === 1 ? innerW / 2 : (i / (series.length - 1)) * innerW);
+        const y = padT + innerH - (Math.max(0, acc(p)) / maxVal) * innerH;
+        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+
+  return (
+    <div className="panel na-chart-card">
+      <div className="panel-header-row">
+        <span className="panel-title-sm">{title}</span>
+        <div className="na-chart-legend">
+          {lines.map((ln) => (
+            <span key={ln.label} className="na-legend-item">
+              <i className="na-legend-dot" style={{ background: ln.color }} />
+              {ln.label}
+            </span>
+          ))}
+        </div>
+      </div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="na-svg-chart">
+        {[0, 0.5, 1].map((r) => {
+          const y = padT + innerH * (1 - r);
+          const lbl = Math.round(maxVal * r);
+          return (
+            <g key={r}>
+              <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="var(--border-subtle)" strokeDasharray="3 3" />
+              <text x={padL - 5} y={y + 3} textAnchor="end" fontSize="9.5" fill="var(--text-muted)">
+                {lbl}
+                {unit}
+              </text>
+            </g>
+          );
+        })}
+        {lines.map((ln) => (
+          <path key={ln.label} d={buildPath(ln.accessor)} fill="none" stroke={ln.color} strokeWidth={1.8} />
+        ))}
+        <text x={padL} y={h - 5} fontSize="9.5" fill="var(--text-muted)">
+          {formatShortTime(series[0].ts)}
+        </text>
+        <text x={w - padR} y={h - 5} textAnchor="end" fontSize="9.5" fill="var(--text-muted)">
+          {formatShortTime(series[series.length - 1].ts)}
+        </text>
+      </svg>
+    </div>
+  );
+};
+
+interface AssetFormState {
+  id: string;
+  name: string;
+  kind: BusinessKind;
+  sensitivity_group: BusinessSensitivityGroup;
+  enabled: boolean;
+  server_id: string;
+  peer_server_ids: string[];
+  domains_text: string;
+  site_url: string;
+  health_path: string;
+  loopback_url: string;
+  origin_ip: string;
+  behind_cdn: boolean;
+  cdn_provider: string;
+  check_homepage: boolean;
+  skip_tls_verify: boolean;
+  active_mutation_probe: boolean;
+  protected_paths_text: string;
+  http_proxy_url: string;
+  clear_http_proxy: boolean;
+  container_name: string;
+  container_port: number;
+  service_name: string;
+  reverse_proxy_type: string;
+  proxy_config_path: string;
+  access_log_path: string;
+  web_root: string;
+  cms_type: string;
+  auth_hardening: string[];
+  tunnel_tech: string;
+  tunnel_control_port: number;
+  tunnel_config_path: string;
+  tunnel_client_config_path: string;
+  tunnel_allowed_ports_text: string;
+  mesh_expected_subnets_text: string;
+  expected_public_ports_text: string;
+  sensitive_ports_text: string;
+  trusted_ips_text: string;
+  admin_api_endpoint: string;
+  admin_token: string;
+  clear_admin_token: boolean;
+  has_admin_token: boolean;
+  admin_user_id: number;
+  retired_targets_text: string;
+  notes: string;
+  auto_discovered: boolean;
+  discovery_key: string;
+  inspect_now: boolean;
+}
+
+function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): AssetFormState {
+  return {
+    id: '',
+    name: '',
+    kind,
+    sensitivity_group: KIND_META[kind].defaultGroup,
+    enabled: true,
+    server_id: servers[0]?.id || '',
+    peer_server_ids: [],
+    domains_text: '',
+    site_url: '',
+    health_path: kind === 'newapi' ? '/api/status' : '/',
+    loopback_url: '',
+    origin_ip: '',
+    behind_cdn: false,
+    cdn_provider: 'cloudflare',
+    check_homepage: false,
+    skip_tls_verify: false,
+    active_mutation_probe: false,
+    protected_paths_text: kind === 'private_admin' ? '/admin' : '',
+    http_proxy_url: '',
+    clear_http_proxy: false,
+    container_name: '',
+    container_port: kind === 'newapi' ? 3000 : 0,
+    service_name: '',
+    reverse_proxy_type: 'auto',
+    proxy_config_path: '',
+    access_log_path: '',
+    web_root: '',
+    cms_type: kind === 'cms_edge' ? 'auto' : 'none',
+    auth_hardening: [],
+    tunnel_tech: kind === 'tunnel_mesh' ? 'frp' : '',
+    tunnel_control_port: kind === 'tunnel_mesh' ? 7000 : 0,
+    tunnel_config_path: '',
+    tunnel_client_config_path: '',
+    tunnel_allowed_ports_text: '',
+    mesh_expected_subnets_text: '',
+    expected_public_ports_text: '',
+    sensitive_ports_text: kind === 'newapi' ? '3000, 3306, 5432, 6379, 2375, 8888, 9000' : '',
+    trusted_ips_text: '',
+    admin_api_endpoint: '',
+    admin_token: '',
+    clear_admin_token: false,
+    has_admin_token: false,
+    admin_user_id: 1,
+    retired_targets_text: '',
+    notes: '',
+    auto_discovered: false,
+    discovery_key: '',
+    inspect_now: true,
+  };
+}
+
+function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]): AssetFormState {
+  const f = emptyAssetForm(servers, c.kind);
+  f.name = c.name || c.domains?.[0] || c.container_name || '新业务资产';
+  f.sensitivity_group = c.suggested_group || KIND_META[c.kind].defaultGroup;
+  f.server_id = c.server_id;
+  f.domains_text = (c.domains || []).join(', ');
+  f.site_url = c.inferred_site_url || '';
+  f.container_name = c.container_name || '';
+  f.container_port = c.detected_port || (c.kind === 'newapi' ? 3000 : 0);
+  f.service_name = c.service_name || '';
+  f.reverse_proxy_type = c.inferred_proxy || 'auto';
+  f.proxy_config_path = c.inferred_config_path || '';
+  f.access_log_path = c.inferred_log_path || '';
+  f.web_root = c.inferred_web_root || '';
+  f.tunnel_tech = c.tunnel_tech || (c.kind === 'tunnel_mesh' ? 'frp' : '');
+  f.tunnel_config_path = c.kind === 'tunnel_mesh' ? c.inferred_config_path || '' : '';
+  f.tunnel_control_port = c.kind === 'tunnel_mesh' ? c.detected_port || 7000 : 0;
+  f.sensitive_ports_text = (c.sensitive_ports || []).join(', ');
+  f.auto_discovered = true;
+  f.discovery_key = c.key;
+  return f;
+}
+
+function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormState {
+  const f = emptyAssetForm(servers, a.kind);
+  f.id = a.id;
+  f.name = a.name;
+  f.sensitivity_group = a.sensitivity_group;
+  f.enabled = a.enabled;
+  f.server_id = a.server_id || '';
+  f.peer_server_ids = [...(a.peer_server_ids || [])];
+  f.domains_text = (a.domains || []).join(', ');
+  f.site_url = a.site_url || '';
+  f.health_path = a.health_path || '';
+  f.loopback_url = a.loopback_url || '';
+  f.origin_ip = a.origin_ip || '';
+  f.behind_cdn = a.behind_cdn;
+  f.cdn_provider = a.cdn_provider || 'cloudflare';
+  f.check_homepage = a.check_homepage;
+  f.skip_tls_verify = a.skip_tls_verify;
+  f.active_mutation_probe = a.active_mutation_probe;
+  f.protected_paths_text = (a.protected_paths || []).join(', ');
+  f.container_name = a.container_name || '';
+  f.container_port = a.container_port || 0;
+  f.service_name = a.service_name || '';
+  f.reverse_proxy_type = a.reverse_proxy_type || 'auto';
+  f.proxy_config_path = a.proxy_config_path || '';
+  f.access_log_path = a.access_log_path || '';
+  f.web_root = a.web_root || '';
+  f.cms_type = a.cms_type || 'auto';
+  f.auth_hardening = [...(a.auth_hardening || [])];
+  f.tunnel_tech = a.tunnel_tech || 'frp';
+  f.tunnel_control_port = a.tunnel_control_port || 0;
+  f.tunnel_config_path = a.tunnel_config_path || '';
+  f.tunnel_client_config_path = a.tunnel_client_config_path || '';
+  f.tunnel_allowed_ports_text = (a.tunnel_allowed_ports || []).join(', ');
+  f.mesh_expected_subnets_text = (a.mesh_expected_subnets || []).join(', ');
+  f.expected_public_ports_text = (a.expected_public_ports || []).join(', ');
+  f.sensitive_ports_text = (a.sensitive_ports || []).join(', ');
+  f.trusted_ips_text = (a.trusted_ips || []).join(', ');
+  f.admin_api_endpoint = a.admin_api_endpoint || '';
+  f.has_admin_token = a.has_admin_token;
+  f.admin_user_id = a.admin_user_id || 1;
+  f.retired_targets_text = (a.retired_targets || []).join('\n');
+  f.notes = a.notes || '';
+  f.auto_discovered = a.auto_discovered;
+  f.inspect_now = false;
+  return f;
+}
+
+export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
+  servers,
+  onRunTerminalCommand,
+  onDiagnoseWithAI,
+  onOpenServerAlerts,
+  onOpenQQBotNotifications,
+  onBadgeChange,
+  onNotify,
+}) => {
+  const [subTab, setSubTab] = useState<BusinessSubTab>('overview');
+  const [overview, setOverview] = useState<BusinessOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [discovering, setDiscovering] = useState(false);
+  const [inspectingKey, setInspectingKey] = useState('');
+
+  // Asset drilldown & filters
+  const [selectedAssetId, setSelectedAssetId] = useState('');
+  const [assetDetail, setAssetDetail] = useState<BusinessAssetDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [kindFilter, setKindFilter] = useState<'all' | BusinessKind>('all');
+  const [groupFilter, setGroupFilter] = useState<'all' | BusinessSensitivityGroup>('all');
+  const [assetSearch, setAssetSearch] = useState('');
+
+  // Host boundary expand state
+  const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
+
+  // Events filters
+  const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'resolved'>('active');
+  const [eventScopeFilter, setEventScopeFilter] = useState<'all' | 'business' | 'host' | 'attack_chain'>('all');
+  const [eventCatFilter, setEventCatFilter] = useState('all');
+  const [eventSevFilter, setEventSevFilter] = useState<'all' | AlertSeverity>('all');
+  const [eventSearch, setEventSearch] = useState('');
+
+  // Policy draft
+  const [policyDraft, setPolicyDraft] = useState<BusinessSettingsView | null>(null);
+  const [policyTrustedText, setPolicyTrustedText] = useState('');
+  const [policyCDNText, setPolicyCDNText] = useState('');
+  const [policyWebhookInput, setPolicyWebhookInput] = useState('');
+  const [policyClearWebhook, setPolicyClearWebhook] = useState(false);
+  const [policyProxyInput, setPolicyProxyInput] = useState('');
+  const [policyClearProxy, setPolicyClearProxy] = useState(false);
+  const [policyHeaderValInput, setPolicyHeaderValInput] = useState('');
+  const [policyClearHeaderVal, setPolicyClearHeaderVal] = useState(false);
+  const [policyRuleCat, setPolicyRuleCat] = useState('all');
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+
+  // Asset create/edit modal
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState<AssetFormState>(() => emptyAssetForm(servers));
+  const [savingAsset, setSavingAsset] = useState(false);
+
+  // Safe IP block command preview modal
+  const [blockModal, setBlockModal] = useState<{ ip: string; serverId?: string } | null>(null);
+
+  const serverMap = useMemo(() => {
+    const m: Record<string, ServerView> = {};
+    for (const s of servers) m[s.id] = s;
+    return m;
+  }, [servers]);
+
+  const hydratePolicy = useCallback((settings: BusinessSettingsView) => {
+    setPolicyDraft(settings);
+    setPolicyTrustedText((settings.trusted_ips || []).join('\n'));
+    setPolicyCDNText((settings.trusted_cdn_cidrs || []).join('\n'));
+    setPolicyWebhookInput('');
+    setPolicyClearWebhook(false);
+    setPolicyProxyInput('');
+    setPolicyClearProxy(false);
+    setPolicyHeaderValInput('');
+    setPolicyClearHeaderVal(false);
+  }, []);
+
+  const loadOverview = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const res = await api.getBusinessOverview();
+        setOverview(res);
+        if (!policyDraft) {
+          hydratePolicy(res.settings);
+        }
+        onBadgeChange?.(
+          res.kpi.active_events || 0,
+          res.kpi.undiscovered_count || 0,
+          res.kpi.attack_chain_count || 0
+        );
+      } catch (err) {
+        if (!silent) {
+          onNotify(err instanceof Error ? err.message : '加载业务监控数据失败');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [hydratePolicy, onBadgeChange, onNotify, policyDraft]
+  );
+
+  const loadAssetDetail = useCallback(
+    async (id: string) => {
+      if (!id) return;
+      setDetailLoading(true);
+      try {
+        const det = await api.getBusinessAssetDetail(id);
+        setAssetDetail(det);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '加载业务详情失败');
+      } finally {
+        setDetailLoading(false);
+      }
+    },
+    [onNotify]
+  );
+
+  useEffect(() => {
+    void loadOverview(false);
+    const timer = window.setInterval(() => {
+      void loadOverview(true);
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [loadOverview]);
+
+  useEffect(() => {
+    if (selectedAssetId) {
+      void loadAssetDetail(selectedAssetId);
+    } else {
+      setAssetDetail(null);
+    }
+  }, [selectedAssetId, loadAssetDetail]);
+
+  const handleDiscover = async () => {
+    setDiscovering(true);
+    try {
+      const res = await api.discoverBusiness();
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      onNotify(
+        res.discoveries.length > 0
+          ? `全栈发现完成：发现 ${res.discoveries.length} 个未纳管业务候选`
+          : '全栈扫描完成：未发现新的未纳管业务'
+      );
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '全栈业务发现失败');
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleIgnoreDiscovery = async (key: string) => {
+    try {
+      const res = await api.ignoreBusinessDiscovery(key);
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      await loadOverview(true);
+      onNotify('已忽略该发现候选');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '忽略失败');
+    }
+  };
+
+  const handleRestoreDiscoveries = async () => {
+    try {
+      await api.restoreBusinessDiscoveries();
+      onNotify('已重置忽略列表，可重新执行全栈发现');
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '重置失败');
+    }
+  };
+
+  const handleInspect = async (opts: {
+    key: string;
+    asset_id?: string;
+    server_id?: string;
+    include_host_posture?: boolean;
+    include_active_mutation?: boolean;
+  }) => {
+    setInspectingKey(opts.key);
+    try {
+      const res = await api.inspectBusiness({
+        asset_id: opts.asset_id,
+        server_id: opts.server_id,
+        include_host_posture: opts.include_host_posture ?? true,
+        include_active_mutation: opts.include_active_mutation ?? false,
+        force_admin_api: true,
+      });
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      onNotify(
+        `巡检完成：业务 ${res.asset_snapshots?.length || 0} 项 · 主机边界 ${res.host_snapshots?.length || 0} 台 · 攻击链 ${res.attack_chains?.length || 0} 条`
+      );
+      await loadOverview(true);
+      if (selectedAssetId) {
+        await loadAssetDetail(selectedAssetId);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '执行安全巡检失败');
+    } finally {
+      setInspectingKey('');
+    }
+  };
+
+  const openCreateModal = (kind: BusinessKind = 'web_api', cand?: BusinessDiscoveredCandidate) => {
+    setForm(cand ? formFromCandidate(cand, servers) : emptyAssetForm(servers, kind));
+    setModalOpen(true);
+  };
+
+  const openEditModal = (a: BusinessAssetView) => {
+    setForm(formFromAsset(a, servers));
+    setModalOpen(true);
+  };
+
+  const handleSaveAsset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form.name.trim()) {
+      onNotify('请填写业务名称');
+      return;
+    }
+    setSavingAsset(true);
+    try {
+      const payload: BusinessAssetMutationPayload = {
+        id: form.id || undefined,
+        name: form.name.trim(),
+        kind: form.kind,
+        sensitivity_group: form.sensitivity_group,
+        enabled: form.enabled,
+        server_id: form.server_id || undefined,
+        peer_server_ids: form.peer_server_ids,
+        domains: parseCSVStrings(form.domains_text),
+        site_url: form.site_url.trim() || undefined,
+        health_path: form.health_path.trim() || undefined,
+        loopback_url: form.loopback_url.trim() || undefined,
+        origin_ip: form.origin_ip.trim() || undefined,
+        behind_cdn: form.behind_cdn,
+        cdn_provider: form.behind_cdn ? form.cdn_provider : 'none',
+        check_homepage: form.check_homepage,
+        skip_tls_verify: form.skip_tls_verify,
+        active_mutation_probe: form.active_mutation_probe,
+        protected_paths: parseCSVStrings(form.protected_paths_text),
+        http_proxy_url: form.http_proxy_url.trim() || undefined,
+        clear_http_proxy: form.clear_http_proxy,
+        container_name: form.container_name.trim() || undefined,
+        container_port: form.container_port || undefined,
+        service_name: form.service_name.trim() || undefined,
+        reverse_proxy_type: form.reverse_proxy_type,
+        proxy_config_path: form.proxy_config_path.trim() || undefined,
+        access_log_path: form.access_log_path.trim() || undefined,
+        web_root: form.web_root.trim() || undefined,
+        cms_type: form.cms_type || undefined,
+        auth_hardening: form.auth_hardening,
+        tunnel_tech: form.tunnel_tech || undefined,
+        tunnel_control_port: form.tunnel_control_port || undefined,
+        tunnel_config_path: form.tunnel_config_path.trim() || undefined,
+        tunnel_client_config_path: form.tunnel_client_config_path.trim() || undefined,
+        tunnel_allowed_ports: parseCSVStrings(form.tunnel_allowed_ports_text),
+        mesh_expected_subnets: parseCSVStrings(form.mesh_expected_subnets_text),
+        expected_public_ports: parseCSVPorts(form.expected_public_ports_text),
+        sensitive_ports: parseCSVPorts(form.sensitive_ports_text),
+        trusted_ips: parseCSVStrings(form.trusted_ips_text),
+        admin_api_endpoint: form.admin_api_endpoint.trim() || undefined,
+        admin_token: form.admin_token.trim() || undefined,
+        clear_admin_token: form.clear_admin_token,
+        admin_user_id: form.admin_user_id || 1,
+        retired_targets: parseCSVStrings(form.retired_targets_text),
+        notes: form.notes.trim() || undefined,
+        auto_discovered: form.auto_discovered,
+        discovery_key: form.discovery_key || undefined,
+        inspect_now: form.inspect_now,
+        include_host_posture: form.inspect_now,
+      };
+      const res = await api.upsertBusinessAsset(payload);
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      setModalOpen(false);
+      onNotify(form.id ? `已更新业务「${res.asset.name}」` : `已纳管业务「${res.asset.name}」`);
+      await loadOverview(true);
+      if (selectedAssetId === res.asset.id) {
+        await loadAssetDetail(res.asset.id);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存业务资产失败');
+    } finally {
+      setSavingAsset(false);
+    }
+  };
+
+  const handleDeleteAsset = async (a: BusinessAssetView) => {
+    if (!window.confirm(`确认移除业务监控「${a.name}」？关联历史趋势将被清理，正在触发的告警将自动关闭。`)) {
+      return;
+    }
+    try {
+      const res = await api.deleteBusinessAsset(a.id);
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      if (selectedAssetId === a.id) {
+        setSelectedAssetId('');
+      }
+      onNotify(`已移除业务「${a.name}」`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '移除业务失败');
+    }
+  };
+
+  const handleEventStatus = async (id: string, status: 'acknowledged' | 'resolved') => {
+    try {
+      const res = await api.updateBusinessEventStatus(id, status);
+      onBadgeChange?.(res.business_active_alerts, res.business_undiscovered, res.business_attack_chains);
+      await loadOverview(true);
+      if (selectedAssetId) await loadAssetDetail(selectedAssetId);
+      onNotify(status === 'acknowledged' ? '已确认安全事件' : '已标记安全事件为已解决');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '更新状态失败');
+    }
+  };
+
+  const handleClearResolved = async () => {
+    try {
+      const res = await api.clearResolvedBusinessEvents();
+      onNotify(`已清理 ${res.removed} 条已解决历史事件`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '清理失败');
+    }
+  };
+
+  const handleAddWhitelist = async (ip: string, assetId = '') => {
+    try {
+      await api.addBusinessWhitelist(ip, assetId);
+      onNotify(`已将 ${ip} 加入${assetId ? '该业务' : '全局'}可信白名单`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '加白失败');
+    }
+  };
+
+  const handleSavePolicy = async () => {
+    if (!policyDraft) return;
+    setSavingPolicy(true);
+    try {
+      const res = await api.updateBusinessPolicy({
+        enabled: policyDraft.enabled,
+        interval_sec: policyDraft.interval_sec,
+        posture_interval_min: policyDraft.posture_interval_min,
+        active_probe_interval_min: policyDraft.active_probe_interval_min,
+        admin_api_interval_sec: policyDraft.admin_api_interval_sec,
+        discovery_interval_min: policyDraft.discovery_interval_min,
+        max_log_lines_per_sweep: policyDraft.max_log_lines_per_sweep,
+        overload_cpu_threshold: policyDraft.overload_cpu_threshold,
+        retention_points: policyDraft.retention_points,
+        max_events: policyDraft.max_events,
+        probe_server_id: policyDraft.probe_server_id || '',
+        global_http_proxy_url: policyProxyInput.trim() || undefined,
+        clear_global_http_proxy: policyClearProxy,
+        probe_allow_header_name: policyDraft.probe_allow_header_name || 'X-SNS-Probe',
+        probe_allow_header_value: policyHeaderValInput.trim() || undefined,
+        clear_probe_allow_header_value: policyClearHeaderVal,
+        active_mutation_global_enabled: policyDraft.active_mutation_global_enabled,
+        probe_max_qps: policyDraft.probe_max_qps,
+        trusted_ips: parseCSVStrings(policyTrustedText),
+        trusted_cdn_cidrs: parseCSVStrings(policyCDNText),
+        sync_to_alert_center: policyDraft.sync_to_alert_center,
+        notify_webhook: policyDraft.notify_webhook,
+        reuse_monitor_webhook: policyDraft.reuse_monitor_webhook,
+        reuse_ai_patrol_webhook: policyDraft.reuse_ai_patrol_webhook,
+        notify_qqbot: policyDraft.notify_qqbot,
+        custom_webhook_url: policyWebhookInput.trim() || undefined,
+        clear_custom_webhook: policyClearWebhook,
+        rules: policyDraft.rules,
+      });
+      hydratePolicy(res.settings);
+      onNotify('业务纵深监控策略已保存');
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存策略失败');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleTestWebhook = async () => {
+    if (!policyDraft) return;
+    setTestingWebhook(true);
+    try {
+      const res = await api.testBusinessWebhook({
+        custom_webhook_url: policyWebhookInput.trim() || undefined,
+        reuse_monitor_webhook: policyDraft.reuse_monitor_webhook,
+        reuse_ai_patrol_webhook: policyDraft.reuse_ai_patrol_webhook,
+      });
+      onNotify(res.message || '测试通知已发送');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '测试通知失败');
+    } finally {
+      setTestingWebhook(false);
+    }
+  };
+
+  const triggerAIDiagnoseChain = (ch: AttackChainFinding) => {
+    const sid = ch.server_ids?.[0] || servers[0]?.id || '';
+    const stepsText = (ch.steps || [])
+      .map((st, idx) => `${idx + 1}. [${STAGE_LABELS[st.stage] || st.stage}] ${st.title}：${st.evidence}`)
+      .join('\n');
+    const prompt = `请针对业务安全监控自动合成的跨层攻击链进行只读深度取证与安全加固方案设计（所有写操作请通过变更审批计划单交我确认）：
+- 攻击链标题：${ch.title}
+- 严重度：${ch.severity}（置信度：${ch.confidence}）
+- 爆炸半径：${ch.blast_radius}
+- 最优阻断点 (Choke Point)：${ch.choke_point}
+- 串联路径：
+${stepsText}
+
+请先通过只读命令核实现场配置与运行实态，再按「最优阻断点优先、防误伤 CDN/当前运维 IP、预检+优雅重载」原则给出分步加固与正负向双复验方案。`;
+    onDiagnoseWithAI(sid, prompt);
+  };
+
+  const triggerAIDiagnoseEvent = (ev: BusinessSecurityEvent) => {
+    const sid = ev.server_id || servers[0]?.id || '';
+    const prompt = `请分析业务监控检出的安全风险并给出最小成本加固建议（任何修改请走变更审批单人工确认）：
+- 事件：${ev.title} (${ev.rule_kind})
+- 严重度：${ev.severity} | 范围：${ev.scope} | 视角：${ev.layer}
+- 摘要：${ev.summary}
+${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_samples?.length ? `- 脱敏证据：\n${ev.evidence_samples.slice(0, 4).join('\n')}` : ''}`;
+    onDiagnoseWithAI(sid, prompt);
+  };
+
+  const triggerAIDiagnoseHost = (hs: HostDefenseSnapshot) => {
+    const lines: string[] = [];
+    if (hs.blackhole_443.status === 'leaked') lines.push(`- 443 黑洞缺失：${hs.blackhole_443.detail}`);
+    const bypass = (hs.network_boundary || []).filter((n) => n.bypass_firewall || n.risk_level === 'critical');
+    if (bypass.length > 0) lines.push(`- 四方网络边界高危项：${bypass.map((b) => `:${b.port}(${b.summary})`).join('；')}`);
+    if (hs.privilege_inversions?.length) lines.push(`- 权限倒挂：${hs.privilege_inversions.map((p) => p.detail).join('；')}`);
+    if (hs.sshd_posture.weak_findings?.length) lines.push(`- sshd -T 弱认证：${hs.sshd_posture.weak_findings.join('；')}`);
+    if (hs.ssrf_risk.risk_level !== 'safe') lines.push(`- 同机 SSRF 跳板：${hs.ssrf_risk.summary}`);
+    const prompt = `请对主机「${hs.server_name} (${hs.server_host})」的主机纵深安全底座（当前得分 ${hs.defense_score}/100）做深度只读核查与加固方案：\n${lines.join('\n') || '请全面核查 443 黑洞、四方边界、权限倒挂与容器基线。'}`;
+    onDiagnoseWithAI(hs.server_id, prompt);
+  };
+
+  const filteredAssets = useMemo(() => {
+    const list = overview?.assets || [];
+    const q = assetSearch.trim().toLowerCase();
+    return list.filter((item) => {
+      if (kindFilter !== 'all' && item.asset.kind !== kindFilter) return false;
+      if (groupFilter !== 'all' && item.asset.sensitivity_group !== groupFilter) return false;
+      if (!q) return true;
+      return (
+        item.asset.name.toLowerCase().includes(q) ||
+        (item.asset.site_url || '').toLowerCase().includes(q) ||
+        (item.asset.domains || []).some((d) => d.toLowerCase().includes(q)) ||
+        (item.server_name || '').toLowerCase().includes(q)
+      );
+    });
+  }, [overview, kindFilter, groupFilter, assetSearch]);
+
+  const filteredEvents = useMemo(() => {
+    const list = overview?.events || [];
+    const q = eventSearch.trim().toLowerCase();
+    return list.filter((ev) => {
+      if (eventStatusFilter === 'active' && ev.status === 'resolved') return false;
+      if (eventStatusFilter === 'resolved' && ev.status !== 'resolved') return false;
+      if (eventScopeFilter !== 'all' && ev.scope !== eventScopeFilter) return false;
+      if (eventCatFilter !== 'all' && ev.category !== eventCatFilter) return false;
+      if (eventSevFilter !== 'all' && ev.severity !== eventSevFilter) return false;
+      if (!q) return true;
+      return (
+        ev.title.toLowerCase().includes(q) ||
+        ev.summary.toLowerCase().includes(q) ||
+        (ev.asset_name || '').toLowerCase().includes(q) ||
+        (ev.server_name || '').toLowerCase().includes(q) ||
+        (ev.source_ips || []).some((ip) => ip.includes(q))
+      );
+    });
+  }, [overview, eventStatusFilter, eventScopeFilter, eventCatFilter, eventSevFilter, eventSearch]);
+
+  const kpi = overview?.kpi;
+
+  return (
+    <div className="page-shell biz-shell">
+      {/* Top Hero Header */}
+      <div className="page-header biz-header">
+        <div className="page-header-left">
+          <div className="page-title-row">
+            <Radar size={20} className="accent-icon" />
+            <h1 className="page-title">业务安全纵深监控</h1>
+            {overview?.runtime && (
+              <span className={`pill ${overview.runtime.enabled ? 'pill-green' : 'pill-muted'}`}>
+                {overview.runtime.enabled ? '7×24 纵深巡检中' : '已暂停'}
+              </span>
+            )}
+          </div>
+          <p className="page-subtitle">
+            从主机延伸至全业务资产 · Outside-In 黑盒 × Inside-Out 白盒对账 · 跨层攻击链与最优阻断点推荐
+            {overview?.runtime?.last_posture_sweep_at && (
+              <span className="biz-meta-time">
+                {' '}· 最近纵深巡检：{formatDateTime(overview.runtime.last_posture_sweep_at)}
+              </span>
+            )}
+          </p>
+        </div>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={handleDiscover}
+            disabled={discovering}
+          >
+            <Search size={14} className={discovering ? 'spin' : ''} />
+            {discovering ? '全栈扫描中…' : '全栈业务发现'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => handleInspect({ key: '_all', include_host_posture: true })}
+            disabled={inspectingKey !== ''}
+          >
+            <RefreshCw size={14} className={inspectingKey === '_all' ? 'spin' : ''} />
+            {inspectingKey === '_all' ? '纵深巡检中…' : '立即全量巡检'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => openCreateModal('web_api')}
+          >
+            <Plus size={14} /> 新增业务资产
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-tab Navigation */}
+      <div className="subtab-bar">
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'overview' ? 'active' : ''}`}
+          onClick={() => setSubTab('overview')}
+        >
+          <GitBranch size={14} /> 总览与攻击链
+          {(kpi?.attack_chain_count || 0) > 0 && (
+            <span className="nav-badge danger">{kpi?.attack_chain_count}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'assets' ? 'active' : ''}`}
+          onClick={() => setSubTab('assets')}
+        >
+          <Layers size={14} /> 业务资产 ({kpi?.total_assets || 0})
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'hosts' ? 'active' : ''}`}
+          onClick={() => setSubTab('hosts')}
+        >
+          <Server size={14} /> 主机纵深边界 ({overview?.host_snapshots?.length || 0})
+          {(kpi?.host_redline_findings || 0) > 0 && (
+            <span className="nav-badge amber">{kpi?.host_redline_findings}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'events' ? 'active' : ''}`}
+          onClick={() => setSubTab('events')}
+        >
+          <ShieldAlert size={14} /> 安全事件
+          {(kpi?.active_events || 0) > 0 && (
+            <span className="nav-badge danger">{kpi?.active_events}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'policy' ? 'active' : ''}`}
+          onClick={() => {
+            if (overview?.settings && !policyDraft) {
+              hydratePolicy(overview.settings);
+            }
+            setSubTab('policy');
+          }}
+        >
+          <Settings2 size={14} /> 策略与规则
+        </button>
+      </div>
+
+      {loading && !overview ? (
+        <div className="empty-state-box">
+          <RefreshCw size={22} className="spin" />
+          <span>正在加载业务监控与主机纵深态势…</span>
+        </div>
+      ) : null}
+
+      {/* ================================================================
+          TAB 1: OVERVIEW & CROSS-LAYER ATTACK CHAINS
+      ================================================================ */}
+      {overview && subTab === 'overview' && (
+        <div className="biz-section-stack">
+          {/* KPI Strip */}
+          <div className="na-kpi-grid">
+            <div className="panel kpi-card">
+              <div className="kpi-label">纵深安全均分</div>
+              <div className={`kpi-value text-${scoreTone(kpi?.avg_defense_score ?? 100)}`}>
+                {kpi?.avg_defense_score ?? 100}
+                <span className="kpi-unit">/100</span>
+              </div>
+              <div className="kpi-sub">已审计主机 {kpi?.audited_hosts || 0} 台</div>
+            </div>
+            <div className="panel kpi-card">
+              <div className="kpi-label">跨层攻击链</div>
+              <div className={`kpi-value ${(kpi?.attack_chain_count || 0) > 0 ? 'text-danger' : 'text-green'}`}>
+                {kpi?.attack_chain_count || 0}
+              </div>
+              <div className="kpi-sub">高危链路 {kpi?.critical_chain_count || 0} 条</div>
+            </div>
+            <div className="panel kpi-card">
+              <div className="kpi-label">纳管业务资产</div>
+              <div className="kpi-value">
+                {kpi?.healthy_assets || 0}
+                <span className="kpi-unit">/{kpi?.total_assets || 0} 健康</span>
+              </div>
+              <div className="kpi-sub">
+                异常 {kpi?.abnormal_assets || 0} · 证书临期 {kpi?.expiring_tls_count || 0}
+              </div>
+            </div>
+            <div className="panel kpi-card">
+              <div className="kpi-label">主机红线风险</div>
+              <div className={`kpi-value ${(kpi?.host_redline_findings || 0) > 0 ? 'text-amber' : 'text-green'}`}>
+                {kpi?.host_redline_findings || 0}
+              </div>
+              <div className="kpi-sub">443黑洞 / 四方边界 / 权限倒挂</div>
+            </div>
+            <div className="panel kpi-card">
+              <div className="kpi-label">活跃安全事件</div>
+              <div className={`kpi-value ${(kpi?.active_events || 0) > 0 ? 'text-danger' : 'text-green'}`}>
+                {kpi?.active_events || 0}
+              </div>
+              <div className="kpi-sub">严重 {kpi?.critical_events || 0} · 已联动告警中心</div>
+            </div>
+            <div className="panel kpi-card">
+              <div className="kpi-label">待纳管发现 / 攻击源</div>
+              <div className="kpi-value">
+                {kpi?.undiscovered_count || 0}
+                <span className="kpi-unit"> / {kpi?.unique_attacker_ips || 0} IP</span>
+              </div>
+              <div className="kpi-sub">窗口攻击命中 {kpi?.window_attack_hits || 0} 次</div>
+            </div>
+          </div>
+
+          {/* Full-Stack Discovery Banner */}
+          {overview.discoveries.length > 0 && (
+            <div className="panel biz-discovery-panel">
+              <div className="panel-header-row">
+                <div className="biz-panel-title">
+                  <Sparkles size={16} className="accent-icon" />
+                  <strong>发现 {overview.discoveries.length} 个未纳管业务候选</strong>
+                  <span className="muted-inline">自动识别 NewAPI / Nginx·宝塔·Caddy / CMS / FRP / Tailscale / 数据库</span>
+                </div>
+                <button type="button" className="btn btn-ghost btn-xs" onClick={handleRestoreDiscoveries}>
+                  <RotateCcw size={12} /> 恢复已忽略项
+                </button>
+              </div>
+              <div className="biz-discovery-list">
+                {overview.discoveries.map((cand) => (
+                  <div key={cand.key} className="biz-discovery-item">
+                    <div className="biz-discovery-main">
+                      <div className="biz-discovery-head">
+                        <span className="pill pill-teal">{KIND_META[cand.kind]?.shortLabel || cand.kind}</span>
+                        <span className="pill pill-muted">{SENSITIVITY_LABELS[cand.suggested_group]}</span>
+                        <strong>{cand.name}</strong>
+                        <span className="mono muted-inline">
+                          @{cand.server_name} ({cand.server_host})
+                        </span>
+                      </div>
+                      <div className="biz-discovery-reasons">
+                        {(cand.match_reasons || []).join(' · ')}
+                        {cand.inferred_site_url && ` · ${cand.inferred_site_url}`}
+                      </div>
+                    </div>
+                    <div className="biz-discovery-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        onClick={() => openCreateModal(cand.kind, cand)}
+                      >
+                        <Plus size={12} /> 一键纳管
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => handleIgnoreDiscovery(cand.key)}
+                      >
+                        <EyeOff size={12} /> 忽略
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Cross-Layer Attack Chains */}
+          <div className="panel">
+            <div className="panel-header-row">
+              <div className="biz-panel-title">
+                <GitBranch size={16} className="text-danger" />
+                <strong>跨层攻击链与最优阻断点（Choke Point）</strong>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => onOpenServerAlerts()}
+              >
+                <Bell size={12} /> 查看告警中心
+              </button>
+            </div>
+            {overview.attack_chains.length === 0 ? (
+              <div className="biz-safe-banner">
+                <ShieldCheck size={18} />
+                <div>
+                  <strong>当前未检测到可串联利用的跨层攻击链</strong>
+                  <p>
+                    OSINT→SSRF、Web→权限倒挂、网关绕过→管理面、源站泄露→绕过WAF、Docker 绕过防火墙五大链路均处于阻断状态。
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="biz-chain-list">
+                {overview.attack_chains.map((ch) => (
+                  <div key={ch.id} className={`biz-chain-card sev-${ch.severity}`}>
+                    <div className="biz-chain-head">
+                      <div className="biz-chain-title-wrap">
+                        <span className={`pill ${ch.severity === 'critical' ? 'pill-danger' : 'pill-amber'}`}>
+                          {ch.severity === 'critical' ? '高危攻击链' : '中危攻击链'}
+                        </span>
+                        <span className="pill pill-muted">置信度：{ch.confidence}</span>
+                        <strong>{ch.title}</strong>
+                      </div>
+                      <div className="biz-chain-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs"
+                          onClick={() => triggerAIDiagnoseChain(ch)}
+                        >
+                          <Bot size={12} /> AI 诊断与加固
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Visual Step Flow */}
+                    <div className="biz-chain-steps">
+                      {ch.steps.map((st, idx) => (
+                        <React.Fragment key={`${ch.id}-${idx}`}>
+                          <div className="biz-chain-step">
+                            <div className="biz-chain-step-meta">
+                              <span className="biz-step-stage">{STAGE_LABELS[st.stage] || st.stage}</span>
+                              <span className="biz-step-layer">{st.layer}</span>
+                            </div>
+                            <div className="biz-step-title">{st.title}</div>
+                            <div className="biz-step-ev">{st.evidence}</div>
+                          </div>
+                          {idx < ch.steps.length - 1 && <span className="biz-step-arrow">→</span>}
+                        </React.Fragment>
+                      ))}
+                    </div>
+
+                    {/* Blast Radius & Optimal Choke Point */}
+                    <div className="biz-choke-bar">
+                      <div>
+                        <span className="biz-choke-label">💥 爆炸半径：</span>
+                        <strong>{ch.blast_radius}</strong>
+                      </div>
+                      <div>
+                        <span className="biz-choke-label">✂️ 最优阻断点：</span>
+                        <strong className="text-teal">{ch.choke_point}</strong>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Top Attackers */}
+          {overview.top_attackers.length > 0 && (
+            <div className="panel">
+              <div className="panel-header-row">
+                <div className="biz-panel-title">
+                  <ShieldAlert size={15} />
+                  <strong>活跃攻击源 IP Top 榜</strong>
+                </div>
+              </div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>来源 IP</th>
+                      <th>攻击命中</th>
+                      <th>登录/Key 失败</th>
+                      <th>漏洞扫描 / 429</th>
+                      <th>示例路径</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {overview.top_attackers.slice(0, 12).map((atk) => (
+                      <tr key={atk.ip}>
+                        <td className="mono">
+                          {atk.ip}
+                          {atk.is_private_or_cdn && (
+                            <span className="pill pill-amber" style={{ marginLeft: 6 }}>
+                              CDN/内网
+                            </span>
+                          )}
+                        </td>
+                        <td className="mono text-danger">{atk.attack_hits}</td>
+                        <td className="mono">
+                          {atk.login_fails || 0} / {atk.api_key_fails || 0}
+                        </td>
+                        <td className="mono">
+                          {atk.scan_hits || 0} / {atk.rate_limited_429 || 0}
+                        </td>
+                        <td className="mono muted-inline">
+                          {(atk.sample_paths || []).slice(0, 2).join(', ') || '—'}
+                        </td>
+                        <td>
+                          <div className="inline-actions">
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => handleAddWhitelist(atk.ip)}
+                            >
+                              加白
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              onClick={() => setBlockModal({ ip: atk.ip, serverId: servers[0]?.id })}
+                            >
+                              封禁命令
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================
+          TAB 2: BUSINESS ASSETS LIST & DEEP DRILLDOWN
+      ================================================================ */}
+      {overview && subTab === 'assets' && (
+        <div className="biz-section-stack">
+          {selectedAssetId && assetDetail ? (
+            <div className="biz-detail-view">
+              <div className="panel biz-detail-top">
+                <div className="biz-detail-top-left">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setSelectedAssetId('')}
+                  >
+                    <ArrowLeft size={14} /> 返回列表
+                  </button>
+                  <div>
+                    <div className="biz-detail-title-row">
+                      <span className="pill pill-teal">{KIND_META[assetDetail.asset.kind]?.shortLabel}</span>
+                      <span className="pill pill-muted">
+                        {SENSITIVITY_LABELS[assetDetail.asset.sensitivity_group]}
+                      </span>
+                      <h2>{assetDetail.asset.name}</h2>
+                    </div>
+                    <div className="muted-inline mono">
+                      {assetDetail.asset.site_url || assetDetail.asset.domains?.join(', ') || '无对外 URL'}
+                      {assetDetail.server_name ? ` · 主机：${assetDetail.server_name} (${assetDetail.server_host})` : ''}
+                    </div>
+                  </div>
+                </div>
+                <div className="biz-detail-top-actions">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={inspectingKey !== ''}
+                    onClick={() =>
+                      handleInspect({
+                        key: 'asset:' + assetDetail.asset.id,
+                        asset_id: assetDetail.asset.id,
+                        include_host_posture: true,
+                        include_active_mutation: false,
+                      })
+                    }
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={inspectingKey === 'asset:' + assetDetail.asset.id ? 'spin' : ''}
+                    />
+                    立即巡检
+                  </button>
+                  {assetDetail.asset.site_url && assetDetail.asset.kind !== 'retired' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={inspectingKey !== ''}
+                      onClick={() =>
+                        handleInspect({
+                          key: 'mut:' + assetDetail.asset.id,
+                          asset_id: assetDetail.asset.id,
+                          include_host_posture: true,
+                          include_active_mutation: true,
+                        })
+                      }
+                      title="发送无害大小写/双斜杠/XFF/敏感路径变异探针（自动携带加白 Header 与 QPS 限速）"
+                    >
+                      <Zap size={13} /> 主动变异复测
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => openEditModal(assetDetail.asset)}
+                  >
+                    <Edit3 size={13} /> 编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm text-danger"
+                    onClick={() => handleDeleteAsset(assetDetail.asset)}
+                  >
+                    <Trash2 size={13} /> 删除
+                  </button>
+                </div>
+              </div>
+
+              {detailLoading ? (
+                <div className="empty-state-box">
+                  <RefreshCw size={18} className="spin" /> 正在刷新详情…
+                </div>
+              ) : (
+                <>
+                  {/* Dual-Perspective Fault Banner */}
+                  {assetDetail.snapshot && (
+                    <div className={`panel na-fault-banner tone-${faultMeta(assetDetail.snapshot.fault_domain).tone}`}>
+                      <div className="na-fault-banner-left">
+                        <span className={`pill pill-${faultMeta(assetDetail.snapshot.fault_domain).tone}`}>
+                          {faultMeta(assetDetail.snapshot.fault_domain).label}
+                        </span>
+                        <strong>{assetDetail.snapshot.fault_summary}</strong>
+                      </div>
+                      <div className="na-fault-banner-right">
+                        <span>纵深得分：{assetDetail.snapshot.defense_score}/100</span>
+                        <span>· 威胁指数：{assetDetail.snapshot.threat_score}</span>
+                        <span>· 采样：{formatDateTime(assetDetail.snapshot.collected_at)}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Trend Charts */}
+                  <div className="biz-two-col">
+                    <DualLineChart
+                      title="双视角响应延迟趋势 (ms)"
+                      series={assetDetail.series}
+                      unit="ms"
+                      lines={[
+                        { label: '公网拨测', color: '#0ea5a4', accessor: (p) => p.site_ms || 0 },
+                        { label: '本机回环', color: '#6366f1', accessor: (p) => p.loop_ms || 0 },
+                      ]}
+                    />
+                    <DualLineChart
+                      title="请求量与安全威胁趋势"
+                      series={assetDetail.series}
+                      lines={[
+                        { label: '窗口请求', color: '#3b82f6', accessor: (p) => p.req || 0 },
+                        { label: '攻击命中', color: '#ef4444', accessor: (p) => p.atk || 0 },
+                        { label: '威胁指数', color: '#f59e0b', accessor: (p) => p.threat || 0 },
+                      ]}
+                    />
+                  </div>
+
+                  {/* Site / TLS / SAN / CDN Origin Panel */}
+                  {assetDetail.snapshot?.site?.configured && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <Globe size={14} /> 对外端点 · TLS / SAN 隔离 · CDN 源站对账
+                      </div>
+                      <div className="biz-kv-grid">
+                        <div>
+                          <span className="biz-kv-label">可达与状态码</span>
+                          <strong>
+                            {assetDetail.snapshot.site.reachable
+                              ? `HTTP ${assetDetail.snapshot.site.status_code} (${assetDetail.snapshot.site.latency_ms}ms)`
+                              : assetDetail.snapshot.site.error || '不可达'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">TLS 协议与有效期</span>
+                          <strong>
+                            {assetDetail.snapshot.site.tls_enabled
+                              ? `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 剩 ${assetDetail.snapshot.site.tls_days_left} 天`
+                              : '未启用 HTTPS'}
+                            {assetDetail.snapshot.site.weak_tls_detected && (
+                              <span className="pill pill-danger" style={{ marginLeft: 6 }}>弱 TLS</span>
+                            )}
+                            {assetDetail.snapshot.site.early_data_0rtt && (
+                              <span className="pill pill-amber" style={{ marginLeft: 6 }}>0-RTT</span>
+                            )}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">HTTP :80 明文检测</span>
+                          <strong>
+                            {assetDetail.snapshot.site.http_80_cleartext_open ? (
+                              <span className="text-danger">明文 :80 直接吐内容（建议 301/444）</span>
+                            ) : (
+                              <span className="text-green">已跳转或关闭</span>
+                            )}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">证书 SAN 跨组隔离</span>
+                          <strong>
+                            {assetDetail.snapshot.site.cert_san_cross_group?.length ? (
+                              <span className="text-danger">
+                                混签：{assetDetail.snapshot.site.cert_san_cross_group.join('；')}
+                              </span>
+                            ) : (
+                              <span className="text-green">
+                                未发现跨敏感组混签（SAN {assetDetail.snapshot.site.cert_sans?.length || 0} 项）
+                              </span>
+                            )}
+                          </strong>
+                        </div>
+                        {assetDetail.snapshot.site.origin_direct?.checked && (
+                          <div>
+                            <span className="biz-kv-label">CDN 源站防直连绕过</span>
+                            <strong>
+                              {assetDetail.snapshot.site.origin_direct.direct_bypass ? (
+                                <span className="text-danger">
+                                  ⚠️ {assetDetail.snapshot.site.origin_direct.detail}
+                                </span>
+                              ) : (
+                                <span className="text-green">
+                                  {assetDetail.snapshot.site.origin_direct.detail}
+                                </span>
+                              )}
+                            </strong>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Gateway White-box & Active Mutation Panel */}
+                  {assetDetail.snapshot?.gateway_audit?.checked && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <Shield size={14} /> Web 网关解析一致性审计 ({assetDetail.snapshot.gateway_audit.proxy_type || 'auto'})
+                      </div>
+                      <p className="muted-inline">{assetDetail.snapshot.gateway_audit.summary}</p>
+                      <div className="biz-tag-row">
+                        <span className={`pill ${assetDetail.snapshot.gateway_audit.xff_append_risk ? 'pill-danger' : 'pill-green'}`}>
+                          XFF 链：{assetDetail.snapshot.gateway_audit.xff_append_risk ? '可伪造风险' : '正常'}
+                        </span>
+                        <span className={`pill ${assetDetail.snapshot.gateway_audit.rate_limit_detected ? 'pill-green' : 'pill-amber'}`}>
+                          限流规则：{assetDetail.snapshot.gateway_audit.rate_limit_detected ? '已检出' : '未检出'}
+                        </span>
+                        <span className={`pill ${assetDetail.snapshot.gateway_audit.upload_exec_risk ? 'pill-danger' : 'pill-green'}`}>
+                          上传禁执行：{assetDetail.snapshot.gateway_audit.upload_exec_risk ? '缺失' : '达标'}
+                        </span>
+                      </div>
+                      {assetDetail.snapshot.gateway_audit.active_mutation_results?.length ? (
+                        <div className="table-scroll" style={{ marginTop: 10 }}>
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>主动变异探测项</th>
+                                <th>目标路径</th>
+                                <th>HTTP 状态</th>
+                                <th>结果说明</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {assetDetail.snapshot.gateway_audit.active_mutation_results.map((m, idx) => (
+                                <tr key={idx}>
+                                  <td className="mono">{m.kind}</td>
+                                  <td className="mono">{m.target}</td>
+                                  <td className="mono">{m.status_code}</td>
+                                  <td className={m.bypassed ? 'text-danger' : 'text-green'}>{m.detail}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+
+                  {/* NewAPI Specialist Telemetry */}
+                  {assetDetail.asset.kind === 'newapi' && assetDetail.snapshot && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <Activity size={14} /> NewAPI 容器与业务层专项观测
+                      </div>
+                      <div className="biz-kv-grid">
+                        <div>
+                          <span className="biz-kv-label">容器状态</span>
+                          <strong>
+                            {assetDetail.snapshot.container.container_name || assetDetail.asset.container_name} ·{' '}
+                            {assetDetail.snapshot.container.state || 'unknown'}
+                            {assetDetail.snapshot.container.oom_killed ? ' (OOMKilled!)' : ''}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">API 版本</span>
+                          <strong>
+                            {assetDetail.snapshot.site.api_version || '—'} ({assetDetail.snapshot.site.system_name || 'NewAPI'})
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">窗口额度消耗 / 新注册</span>
+                          <strong>
+                            {assetDetail.snapshot.newapi_business.enabled
+                              ? `${assetDetail.snapshot.newapi_business.window_quota_used} / +${assetDetail.snapshot.newapi_business.recent_new_users} 人`
+                              : '未配置可选 Admin Token'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">上游渠道健康</span>
+                          <strong>
+                            {assetDetail.snapshot.newapi_business.enabled
+                              ? `总 ${assetDetail.snapshot.newapi_business.total_channels} · 自动禁用 ${assetDetail.snapshot.newapi_business.auto_disabled_channels}`
+                              : '—'}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Private Admin Audit */}
+                  {assetDetail.snapshot?.admin_audit?.checked && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <Lock size={14} /> 私有管理面强防护基线
+                      </div>
+                      <p>{assetDetail.snapshot.admin_audit.risk_summary}</p>
+                      <div className="biz-tag-row">
+                        {(assetDetail.snapshot.admin_audit.controls_declared || []).map((c) => (
+                          <span key={c} className="pill pill-green">已声明：{c}</span>
+                        ))}
+                        {(assetDetail.snapshot.admin_audit.missing_hardening || []).map((m) => (
+                          <span key={m} className="pill pill-danger">缺失：{m}</span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Tunnel / Mesh Cross-Node Audit */}
+                  {assetDetail.snapshot?.tunnel_audit?.checked && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <Link2 size={14} /> 内网穿透 / 虚拟组网跨端审计
+                      </div>
+                      <div className="biz-kv-grid">
+                        <div>
+                          <span className="biz-kv-label">配置路径与语法</span>
+                          <strong className="mono">
+                            {assetDetail.snapshot.tunnel_audit.config_path || '未发现配置文件'} (
+                            {assetDetail.snapshot.tunnel_audit.config_format || 'unknown'})
+                            {assetDetail.snapshot.tunnel_audit.mixed_syntax_detected && (
+                              <span className="pill pill-danger" style={{ marginLeft: 6 }}>INI/TOML 混写!</span>
+                            )}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">强制 TLS / 端口白名单</span>
+                          <strong>
+                            ForceTLS: {assetDetail.snapshot.tunnel_audit.force_tls ? '已开启' : '未开启'} ·
+                            allowPorts: {assetDetail.snapshot.tunnel_audit.allow_ports_configured ? assetDetail.snapshot.tunnel_audit.allow_ports_value : '未配置!'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">对端客户端联查</span>
+                          <strong>
+                            {assetDetail.snapshot.tunnel_audit.peer_nodes_checked?.join(', ') || '未关联对端节点'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">僵尸死代理目标</span>
+                          <strong className={assetDetail.snapshot.tunnel_audit.dead_targets?.length ? 'text-danger' : 'text-green'}>
+                            {assetDetail.snapshot.tunnel_audit.dead_targets?.join('；') || '无僵尸映射'}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* CMS / Edge Audit */}
+                  {assetDetail.snapshot?.cms_audit?.checked && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <FileWarning size={14} /> CMS / 边缘站体检与 Web 目录 IOC
+                      </div>
+                      <div className="biz-kv-grid">
+                        <div>
+                          <span className="biz-kv-label">插件数量</span>
+                          <strong>{assetDetail.snapshot.cms_audit.plugin_count} 个</strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">xmlrpc.php 暴露</span>
+                          <strong className={assetDetail.snapshot.cms_audit.xmlrpc_exposed ? 'text-danger' : 'text-green'}>
+                            {assetDetail.snapshot.cms_audit.xmlrpc_exposed ? '存在风险' : '已安全隔离'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">备份残留文件</span>
+                          <strong className={assetDetail.snapshot.cms_audit.backup_residues?.length ? 'text-danger' : 'text-green'}>
+                            {assetDetail.snapshot.cms_audit.backup_residues?.join(', ') || '零残留'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">近 48h 变动脚本</span>
+                          <strong>{assetDetail.snapshot.cms_audit.recent_modified_scripts?.join(', ') || '无'}</strong>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Retired No-Resurrection Watchlist */}
+                  {assetDetail.snapshot?.retired_audit?.checked && (
+                    <div className="panel">
+                      <div className="panel-title-sm">
+                        <ShieldAlert size={14} /> 退役禁复活清单核查矩阵
+                      </div>
+                      <div className="table-scroll">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>退役目标</th>
+                              <th>DNS</th>
+                              <th>HTTP</th>
+                              <th>TCP</th>
+                              <th>主机监听</th>
+                              <th>判定</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(assetDetail.snapshot.retired_audit.targets || []).map((rt) => (
+                              <tr key={rt.target}>
+                                <td className="mono">{rt.target}</td>
+                                <td>{rt.dns_alive ? '存活' : '已清除'}</td>
+                                <td>{rt.http_alive ? '响应' : '无'}</td>
+                                <td>{rt.tcp_alive ? '开放' : '关闭'}</td>
+                                <td>{rt.host_listen ? '监听中' : '无'}</td>
+                                <td className={rt.resurrected ? 'text-danger' : 'text-green'}>
+                                  {rt.resurrected ? `异常复活：${rt.detail}` : '安全下线'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Related Asset Events */}
+                  <div className="panel">
+                    <div className="panel-title-sm">关联安全事件 ({assetDetail.events.length})</div>
+                    {assetDetail.events.length === 0 ? (
+                      <div className="empty-inline">该业务暂无安全告警事件</div>
+                    ) : (
+                      <div className="na-event-list">
+                        {assetDetail.events.slice(0, 15).map((ev) => (
+                          <div key={ev.id} className={`panel na-event-card sev-${ev.severity}`}>
+                            <div className="na-event-card-head">
+                              <div className="na-event-meta-row">
+                                <span className={`pill pill-${ev.severity === 'critical' ? 'danger' : 'amber'}`}>
+                                  {ev.severity.toUpperCase()}
+                                </span>
+                                <strong>{ev.title}</strong>
+                                <span className="pill pill-muted">{ev.status}</span>
+                              </div>
+                              <span className="muted-inline">{formatDateTime(ev.last_seen_at)}</span>
+                            </div>
+                            <p className="na-event-summary">{ev.summary}</p>
+                            {ev.choke_point && (
+                              <div className="biz-inline-choke">✂️ 阻断点：{ev.choke_point}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Asset Filter Bar */}
+              <div className="panel biz-filter-bar">
+                <div className="biz-kind-chips">
+                  <button
+                    type="button"
+                    className={`chip-btn ${kindFilter === 'all' ? 'active' : ''}`}
+                    onClick={() => setKindFilter('all')}
+                  >
+                    全部 ({overview.assets.length})
+                  </button>
+                  {(Object.keys(KIND_META) as BusinessKind[]).map((k) => {
+                    const cnt = overview.assets.filter((x) => x.asset.kind === k).length;
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        className={`chip-btn ${kindFilter === k ? 'active' : ''}`}
+                        onClick={() => setKindFilter(k)}
+                      >
+                        {KIND_META[k].shortLabel} ({cnt})
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="biz-filter-right">
+                  <select
+                    className="input input-sm"
+                    value={groupFilter}
+                    onChange={(e) => setGroupFilter(e.target.value as 'all' | BusinessSensitivityGroup)}
+                  >
+                    <option value="all">全部敏感度分组</option>
+                    {(Object.keys(SENSITIVITY_LABELS) as BusinessSensitivityGroup[]).map((g) => (
+                      <option key={g} value={g}>
+                        {SENSITIVITY_LABELS[g]}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="na-search-wrap">
+                    <Search size={14} />
+                    <input
+                      className="input input-sm"
+                      placeholder="搜索业务名、域名或服务器…"
+                      value={assetSearch}
+                      onChange={(e) => setAssetSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {filteredAssets.length === 0 ? (
+                <div className="empty-state-box">
+                  <Layers size={28} />
+                  <h3>尚未纳管匹配的业务资产</h3>
+                  <p>点击上方「全栈业务发现」自动识别服务器上的站点/NewAPI/CMS/FRP/数据库，或手工新增业务资产。</p>
+                  <div className="inline-actions">
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={handleDiscover}>
+                      <Search size={14} /> 立即全栈发现
+                    </button>
+                    <button type="button" className="btn btn-primary btn-sm" onClick={() => openCreateModal('web_api')}>
+                      <Plus size={14} /> 手动新增业务
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="biz-card-grid">
+                  {filteredAssets.map((item: BusinessAssetCardItem) => {
+                    const snap = item.snapshot;
+                    const tm = threatMeta(snap?.threat_level);
+                    const fm = faultMeta(snap?.fault_domain);
+                    const score = snap?.defense_score ?? 100;
+                    return (
+                      <div key={item.asset.id} className="panel biz-asset-card">
+                        <div className="biz-asset-card-head">
+                          <div className="biz-asset-title-block">
+                            <div className="biz-tag-row">
+                              <span className="pill pill-teal">{KIND_META[item.asset.kind]?.shortLabel}</span>
+                              <span className="pill pill-muted">{item.asset.sensitivity_group}</span>
+                              {item.asset.behind_cdn && <span className="pill pill-muted">CDN</span>}
+                              {item.asset.active_mutation_probe && <span className="pill pill-amber">主动变异</span>}
+                            </div>
+                            <h3 className="biz-asset-name" onClick={() => setSelectedAssetId(item.asset.id)}>
+                              {item.asset.name}
+                            </h3>
+                            <div className="muted-inline mono biz-asset-sub">
+                              {item.asset.site_url || item.asset.domains?.join(', ') || item.asset.retired_targets?.[0] || '宿主机内服务'}
+                              {item.server_name ? ` · ${item.server_name}` : ''}
+                            </div>
+                          </div>
+                          <div className="biz-score-ring">
+                            <span className={`biz-score-num text-${scoreTone(score)}`}>{score}</span>
+                            <span className="biz-score-cap">纵深分</span>
+                          </div>
+                        </div>
+
+                        <div className="biz-asset-metrics">
+                          <div className="biz-mini-metric">
+                            <span>态势</span>
+                            <span className={`pill pill-${tm.tone}`}>{tm.label}</span>
+                          </div>
+                          <div className="biz-mini-metric">
+                            <span>故障域</span>
+                            <span className={`pill pill-${fm.tone}`}>{fm.label}</span>
+                          </div>
+                          <div className="biz-mini-metric">
+                            <span>公网延迟</span>
+                            <strong className="mono">
+                              {snap?.site?.configured ? `${snap.site.latency_ms}ms` : '—'}
+                            </strong>
+                          </div>
+                          <div className="biz-mini-metric">
+                            <span>活跃事件</span>
+                            <strong className={`mono ${(snap?.active_event_count || 0) > 0 ? 'text-danger' : ''}`}>
+                              {snap?.active_event_count || 0}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="biz-card-spark-row">
+                          <CompactSparkline points={item.sparkline} />
+                          <span className="muted-inline">
+                            {snap?.site?.tls_enabled && snap.site.tls_expiry_at
+                              ? `TLS 剩 ${snap.site.tls_days_left} 天`
+                              : snap?.collected_at
+                              ? formatShortTime(snap.collected_at)
+                              : '尚未巡检'}
+                          </span>
+                        </div>
+
+                        <div className="biz-card-footer">
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-xs"
+                            onClick={() => setSelectedAssetId(item.asset.id)}
+                          >
+                            <ExternalLink size={12} /> 深度详情
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={inspectingKey !== ''}
+                            onClick={() =>
+                              handleInspect({
+                                key: 'asset:' + item.asset.id,
+                                asset_id: item.asset.id,
+                                include_host_posture: true,
+                              })
+                            }
+                          >
+                            <RefreshCw
+                              size={12}
+                              className={inspectingKey === 'asset:' + item.asset.id ? 'spin' : ''}
+                            />
+                            巡检
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => openEditModal(item.asset)}
+                          >
+                            <Edit3 size={12} /> 编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs text-danger"
+                            onClick={() => handleDeleteAsset(item.asset)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================
+          TAB 3: HOST DEFENSE-IN-DEPTH BOUNDARY (LAYER A)
+      ================================================================ */}
+      {overview && subTab === 'hosts' && (
+        <div className="biz-section-stack">
+          {overview.host_snapshots.length === 0 ? (
+            <div className="empty-state-box">
+              <Server size={28} />
+              <h3>暂无主机纵深边界快照</h3>
+              <p>点击「立即全量巡检」，系统将自动对所有已启用监控的服务器执行 443 黑洞、四方网络边界、权限倒挂、sshd -T 与容器基线审计。</p>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => handleInspect({ key: '_all', include_host_posture: true })}
+              >
+                <RefreshCw size={14} /> 立即执行主机纵深巡检
+              </button>
+            </div>
+          ) : (
+            overview.host_snapshots.map((hs) => {
+              const isOpen = expandedHosts[hs.server_id] !== false;
+              const tm = threatMeta(hs.risk_level);
+              return (
+                <div key={hs.server_id} className="panel biz-host-card">
+                  <div
+                    className="biz-host-head"
+                    onClick={() =>
+                      setExpandedHosts((prev) => ({ ...prev, [hs.server_id]: !isOpen }))
+                    }
+                  >
+                    <div className="biz-host-head-left">
+                      {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                      <strong>{hs.server_name}</strong>
+                      <span className="mono muted-inline">{hs.server_host}</span>
+                      <span className={`pill pill-${tm.tone}`}>{tm.label}</span>
+                      <span className={`pill pill-${scoreTone(hs.defense_score)}`}>
+                        纵深分 {hs.defense_score}/100
+                      </span>
+                      {hs.active_issue_count > 0 && (
+                        <span className="pill pill-danger">{hs.active_issue_count} 项红线风险</span>
+                      )}
+                    </div>
+                    <div className="inline-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        disabled={inspectingKey !== ''}
+                        onClick={() =>
+                          handleInspect({
+                            key: 'host:' + hs.server_id,
+                            server_id: hs.server_id,
+                            include_host_posture: true,
+                          })
+                        }
+                      >
+                        <RefreshCw size={12} className={inspectingKey === 'host:' + hs.server_id ? 'spin' : ''} />
+                        单机复检
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        onClick={() => triggerAIDiagnoseHost(hs)}
+                      >
+                        <Bot size={12} /> AI 诊断加固
+                      </button>
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="biz-host-body">
+                      {/* Quick Posture Strip */}
+                      <div className="biz-host-strip">
+                        <div className="biz-strip-cell">
+                          <span className="biz-kv-label">公网 IP :443 默认黑洞</span>
+                          <strong
+                            className={
+                              hs.blackhole_443.status === 'leaked'
+                                ? 'text-danger'
+                                : hs.blackhole_443.status === 'protected'
+                                ? 'text-green'
+                                : ''
+                            }
+                          >
+                            {hs.blackhole_443.status === 'leaked'
+                              ? `泄露 (${hs.blackhole_443.detail})`
+                              : hs.blackhole_443.status === 'protected'
+                              ? '黑洞保护有效'
+                              : hs.blackhole_443.detail || '未开放 :443'}
+                          </strong>
+                        </div>
+                        <div className="biz-strip-cell">
+                          <span className="biz-kv-label">sshd -T 生效认证</span>
+                          <strong className={hs.sshd_posture.weak_findings?.length ? 'text-danger' : 'text-green'}>
+                            {hs.sshd_posture.weak_findings?.length
+                              ? hs.sshd_posture.weak_findings.join('；')
+                              : hs.sshd_posture.checked
+                              ? '仅公钥认证达标'
+                              : '未检出'}
+                          </strong>
+                        </div>
+                        <div className="biz-strip-cell">
+                          <span className="biz-kv-label">同机 SSRF 跳板矩阵</span>
+                          <strong
+                            className={
+                              hs.ssrf_risk.risk_level === 'critical'
+                                ? 'text-danger'
+                                : hs.ssrf_risk.risk_level === 'warning'
+                                ? 'text-amber'
+                                : 'text-green'
+                            }
+                          >
+                            {hs.ssrf_risk.summary || '未发现公网 Web 与本地高敏口共驻风险'}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {/* 4-Way Network Boundary Reconciliation Table */}
+                      {hs.network_boundary && hs.network_boundary.length > 0 && (
+                        <div className="biz-subblock">
+                          <div className="biz-subblock-title">
+                            <Network size={13} /> 四方网络边界对账（ss 监听 × 宿主机防火墙 × Docker NAT × 公网实测）
+                          </div>
+                          <div className="table-scroll">
+                            <table className="data-table">
+                              <thead>
+                                <tr>
+                                  <th>端口 / 协议</th>
+                                  <th>绑定地址 / 进程</th>
+                                  <th>宿主机防火墙</th>
+                                  <th>Docker NAT</th>
+                                  <th>公网实测</th>
+                                  <th>风险判定</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {hs.network_boundary.map((nb, i) => (
+                                  <tr key={`${nb.proto}-${nb.port}-${i}`}>
+                                    <td className="mono">
+                                      {nb.port}/{nb.proto}
+                                    </td>
+                                    <td className="mono">
+                                      {nb.bind_addr} · {nb.service_label || nb.process || '—'}
+                                    </td>
+                                    <td>
+                                      {nb.firewall_backend || 'none'} ({nb.firewall_allows})
+                                    </td>
+                                    <td>
+                                      {nb.docker_nat_exposed ? (
+                                        <span className={nb.bypass_firewall ? 'pill pill-danger' : 'pill pill-amber'}>
+                                          {nb.bypass_firewall ? `绕过防火墙 (${nb.docker_container})` : nb.docker_container}
+                                        </span>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td>
+                                      <span
+                                        className={
+                                          nb.public_reachable === 'open'
+                                            ? nb.expected_allowed
+                                              ? 'text-teal'
+                                              : 'text-danger'
+                                            : 'muted-inline'
+                                        }
+                                      >
+                                        {nb.public_reachable}
+                                        {nb.public_probe_vantage ? ` (${nb.public_probe_vantage})` : ''}
+                                      </span>
+                                    </td>
+                                    <td>
+                                      {nb.risk_level === 'safe' ? (
+                                        <span className="pill pill-green">正常</span>
+                                      ) : (
+                                        <span className={`pill pill-${nb.risk_level === 'critical' ? 'danger' : 'amber'}`}>
+                                          {nb.summary || nb.risk_level}
+                                        </span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Privilege Inversions & Container / Sandbox / Webroot Findings */}
+                      <div className="biz-two-col">
+                        <div className="biz-subblock">
+                          <div className="biz-subblock-title">
+                            <KeyRound size={13} /> 权限倒挂审计 ({hs.privilege_inversions?.length || 0})
+                          </div>
+                          {hs.privilege_inversions?.length ? (
+                            <ul className="biz-finding-list">
+                              {hs.privilege_inversions.map((pi, i) => (
+                                <li key={i} className={pi.severity === 'critical' ? 'text-danger' : 'text-amber'}>
+                                  {pi.detail}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div className="muted-inline">未发现 UID=0 进程配置/程序权限倒挂</div>
+                          )}
+                        </div>
+                        <div className="biz-subblock">
+                          <div className="biz-subblock-title">
+                            <ShieldAlert size={13} /> 容器基线 / Systemd 沙箱 / Web IOC
+                          </div>
+                          {(hs.container_risks?.length || 0) +
+                            (hs.systemd_sandbox_risks?.length || 0) +
+                            (hs.webroot_findings?.length || 0) ===
+                          0 ? (
+                            <div className="muted-inline">容器权限、内存/PID 上限与 Web 目录均未检出异常</div>
+                          ) : (
+                            <ul className="biz-finding-list">
+                              {(hs.container_risks || []).map((c, i) => (
+                                <li key={`c-${i}`} className={c.severity === 'critical' ? 'text-danger' : 'text-amber'}>
+                                  [容器 {c.name}] {c.issues.join('；')}
+                                </li>
+                              ))}
+                              {(hs.systemd_sandbox_risks || []).map((s, i) => (
+                                <li key={`s-${i}`} className="text-amber">
+                                  [沙箱 {s.unit}] {s.missing_protections.join('；')}
+                                </li>
+                              ))}
+                              {(hs.webroot_findings || []).map((w, i) => (
+                                <li key={`w-${i}`} className={w.severity === 'critical' ? 'text-danger' : 'text-amber'}>
+                                  [Web IOC] {w.path}（{w.detail}）
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* ================================================================
+          TAB 4: UNIFIED SECURITY EVENTS STREAM
+      ================================================================ */}
+      {overview && subTab === 'events' && (
+        <div className="biz-section-stack">
+          <div className="na-events-filter-bar">
+            <div className="na-events-filter-controls">
+              <select
+                className="input input-sm"
+                value={eventStatusFilter}
+                onChange={(e) => setEventStatusFilter(e.target.value as 'all' | 'active' | 'resolved')}
+              >
+                <option value="active">活跃 / 已确认</option>
+                <option value="all">全部状态</option>
+                <option value="resolved">仅已解决</option>
+              </select>
+              <select
+                className="input input-sm"
+                value={eventScopeFilter}
+                onChange={(e) =>
+                  setEventScopeFilter(e.target.value as 'all' | 'business' | 'host' | 'attack_chain')
+                }
+              >
+                <option value="all">全部范围</option>
+                <option value="attack_chain">跨层攻击链</option>
+                <option value="business">业务资产</option>
+                <option value="host">主机纵深边界</option>
+              </select>
+              <select
+                className="input input-sm"
+                value={eventCatFilter}
+                onChange={(e) => setEventCatFilter(e.target.value)}
+              >
+                {Object.entries(RULE_CATEGORY_LABELS).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="input input-sm"
+                value={eventSevFilter}
+                onChange={(e) => setEventSevFilter(e.target.value as 'all' | AlertSeverity)}
+              >
+                <option value="all">全部等级</option>
+                <option value="critical">严重 (Critical)</option>
+                <option value="warning">预警 (Warning)</option>
+                <option value="info">提示 (Info)</option>
+              </select>
+              <div className="na-search-wrap">
+                <Search size={14} />
+                <input
+                  className="input input-sm"
+                  placeholder="搜索事件标题、业务、主机或来源 IP…"
+                  value={eventSearch}
+                  onChange={(e) => setEventSearch(e.target.value)}
+                />
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={handleClearResolved}>
+                <Trash2 size={13} /> 清理已解决
+              </button>
+            </div>
+          </div>
+
+          {filteredEvents.length === 0 ? (
+            <div className="empty-state-box">
+              <ShieldCheck size={24} />
+              <span>当前筛选条件下没有安全事件</span>
+            </div>
+          ) : (
+            <div className="na-event-list">
+              {filteredEvents.map((ev) => (
+                <div key={ev.id} className={`panel na-event-card sev-${ev.severity}`}>
+                  <div className="na-event-card-head">
+                    <div className="na-event-meta-row">
+                      <span className={`pill pill-${ev.severity === 'critical' ? 'danger' : ev.severity === 'warning' ? 'amber' : 'muted'}`}>
+                        {ev.severity.toUpperCase()}
+                      </span>
+                      <span className="pill pill-teal">
+                        {ev.scope === 'attack_chain' ? '跨层攻击链' : ev.scope === 'host' ? '主机边界' : ev.asset_name || '业务'}
+                      </span>
+                      <span className="pill pill-muted">
+                        {RULE_CATEGORY_LABELS[ev.category] || ev.category}
+                      </span>
+                      <strong>{ev.title}</strong>
+                    </div>
+                    <div className="muted-inline">
+                      <Clock size={12} style={{ verticalAlign: -2 }} /> {formatDateTime(ev.last_seen_at)} · 命中 {ev.hit_count} 次
+                    </div>
+                  </div>
+                  <p className="na-event-summary">{ev.summary}</p>
+                  {ev.choke_point && (
+                    <div className="biz-inline-choke">✂️ 最优阻断点：{ev.choke_point}</div>
+                  )}
+                  {ev.source_ips && ev.source_ips.length > 0 && (
+                    <div className="na-event-ips">
+                      {ev.source_ips.slice(0, 8).map((ip) => (
+                        <span key={ip} className="na-ip-chip mono">
+                          {ip}
+                          <button
+                            type="button"
+                            className="na-ip-chip-btn"
+                            onClick={() => handleAddWhitelist(ip, ev.asset_id || '')}
+                          >
+                            加白
+                          </button>
+                          <button
+                            type="button"
+                            className="na-ip-chip-btn"
+                            onClick={() => setBlockModal({ ip, serverId: ev.server_id })}
+                          >
+                            封禁
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {ev.evidence_samples && ev.evidence_samples.length > 0 && (
+                    <div className="na-evidence-box">
+                      <span className="na-evidence-title">脱敏取证样本</span>
+                      {ev.evidence_samples.slice(0, 4).map((line, i) => (
+                        <div key={i} className="na-evidence-line mono">
+                          {line}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="na-event-actions">
+                    {ev.status === 'firing' && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => handleEventStatus(ev.id, 'acknowledged')}
+                      >
+                        <Check size={12} /> 确认知晓
+                      </button>
+                    )}
+                    {ev.status !== 'resolved' && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => handleEventStatus(ev.id, 'resolved')}
+                      >
+                        <CheckCircle2 size={12} /> 标记已解决
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      onClick={() => triggerAIDiagnoseEvent(ev)}
+                    >
+                      <Bot size={12} /> AI 诊断与加固
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================
+          TAB 5: POLICY, PROBING VANTAGE & UNIFIED RULE MATRIX
+      ================================================================ */}
+      {policyDraft && subTab === 'policy' && (
+        <div className="biz-section-stack">
+          <div className="panel">
+            <div className="panel-header-row">
+              <div className="biz-panel-title">
+                <Settings2 size={15} />
+                <strong>调度周期、探测视角与防误封护栏</strong>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={handleSavePolicy}
+                disabled={savingPolicy}
+              >
+                <Save size={14} /> {savingPolicy ? '保存中…' : '保存全部策略'}
+              </button>
+            </div>
+
+            <div className="na-form-grid">
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.enabled}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, enabled: e.target.checked })}
+                />
+                <span>启用 7×24 业务与纵深安全自动巡检</span>
+              </label>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.active_mutation_global_enabled}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, active_mutation_global_enabled: e.target.checked })
+                  }
+                />
+                <span>允许按定时计划自动执行「主动变异探测」（仅对单独开启该开关的业务生效）</span>
+              </label>
+
+              <div className="field">
+                <label>快层存活与攻击日志周期（秒，20-3600）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={policyDraft.interval_sec}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, interval_sec: Number(e.target.value) })}
+                />
+              </div>
+              <div className="field">
+                <label>慢层主机与业务纵深巡检周期（分钟，5-1440）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={policyDraft.posture_interval_min}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, posture_interval_min: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>定时主动变异探测间隔（分钟，30-10080）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={policyDraft.active_probe_interval_min}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, active_probe_interval_min: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>单目标黑盒探测 QPS 上限（1-20，防触发 WAF 误封）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={policyDraft.probe_max_qps}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, probe_max_qps: Number(e.target.value) })}
+                />
+              </div>
+              <div className="field">
+                <label>外部探测参考节点（可选，通过异机 SSH 核验 443 黑洞与公网端口）</label>
+                <select
+                  className="input"
+                  value={policyDraft.probe_server_id || ''}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, probe_server_id: e.target.value })}
+                >
+                  <option value="">默认：由 ServerNeedSafe 本机直接发起探测</option>
+                  {servers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.host})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>宿主机 CPU 过载降级阈值（%，高负载自动跳过重型日志扫描）</label>
+                <input
+                  type="number"
+                  className="input"
+                  value={policyDraft.overload_cpu_threshold}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, overload_cpu_threshold: Number(e.target.value) })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>
+                  全局 HTTP 探测代理（加密存储
+                  {policyDraft.has_global_http_proxy ? ` · 当前：${policyDraft.global_http_proxy_display}` : ''}）
+                </label>
+                <input
+                  className="input"
+                  placeholder="留空保持不变，例如 http://127.0.0.1:7890"
+                  value={policyProxyInput}
+                  onChange={(e) => setPolicyProxyInput(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label>
+                  主动探测自定义加白请求头（便于自有 WAF / Fail2Ban 放行）
+                </label>
+                <div className="biz-two-col">
+                  <input
+                    className="input"
+                    placeholder="Header 名 (如 X-SNS-Probe)"
+                    value={policyDraft.probe_allow_header_name || ''}
+                    onChange={(e) =>
+                      setPolicyDraft({ ...policyDraft, probe_allow_header_name: e.target.value })
+                    }
+                  />
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder={policyDraft.has_probe_allow_header_value ? '已加密保存，留空保持' : '可选密钥值'}
+                    value={policyHeaderValInput}
+                    onChange={(e) => setPolicyHeaderValInput(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="na-form-section-title">可信白名单与全量告警通知路由</div>
+            <div className="na-form-grid">
+              <div className="field">
+                <label>全局可信 IP / CIDR（每行或逗号分隔，跳过攻击误报）</label>
+                <textarea
+                  className="input"
+                  rows={3}
+                  value={policyTrustedText}
+                  onChange={(e) => setPolicyTrustedText(e.target.value)}
+                  placeholder="例如 203.0.113.10 或 10.0.0.0/8"
+                />
+              </div>
+              <div className="field">
+                <label>自定义额外 CDN 回源网段 CIDR（内置已含 Cloudflare）</label>
+                <textarea
+                  className="input"
+                  rows={3}
+                  value={policyCDNText}
+                  onChange={(e) => setPolicyCDNText(e.target.value)}
+                  placeholder="例如阿里云/腾讯云 CDN 回源网段"
+                />
+              </div>
+            </div>
+
+            <div className="na-check-list" style={{ marginTop: 10 }}>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.sync_to_alert_center}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, sync_to_alert_center: e.target.checked })}
+                />
+                <span>全量同步业务异常、主机纵深基线与跨层攻击链至「告警中心」</span>
+              </label>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.notify_webhook}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, notify_webhook: e.target.checked })}
+                />
+                <span>启用 Webhook 实时推送</span>
+              </label>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.reuse_monitor_webhook}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, reuse_monitor_webhook: e.target.checked })
+                  }
+                />
+                <span>复用「状态监控」Webhook 通道</span>
+              </label>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.reuse_ai_patrol_webhook}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, reuse_ai_patrol_webhook: e.target.checked })
+                  }
+                />
+                <span>复用「AI 巡检」飞书/钉钉/企微签名通道</span>
+              </label>
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={policyDraft.notify_qqbot}
+                  onChange={(e) => setPolicyDraft({ ...policyDraft, notify_qqbot: e.target.checked })}
+                />
+                <span>启用 QQ 机器人通知推送</span>
+                {onOpenQQBotNotifications && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={onOpenQQBotNotifications}
+                    style={{ marginLeft: 8 }}
+                  >
+                    配置 QQBot
+                  </button>
+                )}
+              </label>
+            </div>
+
+            <div className="biz-webhook-row">
+              <input
+                className="input"
+                placeholder={
+                  policyDraft.has_custom_webhook
+                    ? `已配置独立 Webhook (${policyDraft.custom_webhook_display})，留空保持`
+                    : '可选独立 Webhook URL (https://...)'
+                }
+                value={policyWebhookInput}
+                onChange={(e) => setPolicyWebhookInput(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleTestWebhook}
+                disabled={testingWebhook}
+              >
+                <Bell size={13} /> {testingWebhook ? '发送中…' : '测试推送'}
+              </button>
+            </div>
+          </div>
+
+          {/* Unified Rules Matrix */}
+          <div className="panel">
+            <div className="panel-header-row">
+              <div className="biz-panel-title">
+                <ShieldCheck size={15} />
+                <strong>统一纵深巡检规则矩阵 ({policyDraft.rules.length} 条)</strong>
+              </div>
+              <select
+                className="input input-sm"
+                value={policyRuleCat}
+                onChange={(e) => setPolicyRuleCat(e.target.value)}
+              >
+                {Object.entries(RULE_CATEGORY_LABELS).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>启用</th>
+                    <th>规则名称与说明</th>
+                    <th>分类</th>
+                    <th>预警阈值</th>
+                    <th>严重阈值</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {policyDraft.rules
+                    .filter((r) => policyRuleCat === 'all' || r.category === policyRuleCat)
+                    .map((rule: BusinessRule) => (
+                      <tr key={rule.kind}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={rule.enabled}
+                            onChange={(e) => {
+                              const nextRules = policyDraft.rules.map((x) =>
+                                x.kind === rule.kind ? { ...x, enabled: e.target.checked } : x
+                              );
+                              setPolicyDraft({ ...policyDraft, rules: nextRules });
+                            }}
+                          />
+                        </td>
+                        <td>
+                          <div>
+                            <strong>{rule.name}</strong>
+                          </div>
+                          <div className="muted-inline" style={{ fontSize: 11.5 }}>
+                            {rule.description}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="pill pill-muted">
+                            {RULE_CATEGORY_LABELS[rule.category] || rule.category}
+                          </span>
+                        </td>
+                        <td>
+                          {rule.state_based ? (
+                            <span className="muted-inline">状态触发</span>
+                          ) : (
+                            <input
+                              type="number"
+                              className="input input-xs"
+                              style={{ width: 88 }}
+                              value={rule.warning_threshold}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                const nextRules = policyDraft.rules.map((x) =>
+                                  x.kind === rule.kind ? { ...x, warning_threshold: v } : x
+                                );
+                                setPolicyDraft({ ...policyDraft, rules: nextRules });
+                              }}
+                            />
+                          )}
+                        </td>
+                        <td>
+                          {rule.state_based ? (
+                            <span className="muted-inline">状态触发</span>
+                          ) : (
+                            <input
+                              type="number"
+                              className="input input-xs"
+                              style={{ width: 88 }}
+                              value={rule.critical_threshold}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                const nextRules = policyDraft.rules.map((x) =>
+                                  x.kind === rule.kind ? { ...x, critical_threshold: v } : x
+                                );
+                                setPolicyDraft({ ...policyDraft, rules: nextRules });
+                              }}
+                            />
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: CREATE / EDIT BUSINESS ASSET (7-TEMPLATE AWARE)
+      ================================================================ */}
+      {modalOpen && (
+        <div className="modal-overlay" onClick={() => setModalOpen(false)}>
+          <div className="na-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">{form.id ? '编辑业务资产' : '纳管新业务资产'}</h3>
+                <p className="modal-subtitle">{KIND_META[form.kind]?.desc}</p>
+              </div>
+              <button type="button" className="btn btn-ghost btn-xs" onClick={() => setModalOpen(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <form className="na-modal-body" onSubmit={handleSaveAsset}>
+              {/* 7 Business Template Picker */}
+              <div className="biz-template-grid">
+                {(Object.keys(KIND_META) as BusinessKind[]).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`biz-template-btn ${form.kind === k ? 'active' : ''}`}
+                    onClick={() =>
+                      setForm((prev) => ({
+                        ...prev,
+                        kind: k,
+                        sensitivity_group: KIND_META[k].defaultGroup,
+                        health_path: k === 'newapi' ? '/api/status' : prev.health_path || '/',
+                        container_port: k === 'newapi' ? prev.container_port || 3000 : prev.container_port,
+                        tunnel_tech: k === 'tunnel_mesh' ? prev.tunnel_tech || 'frp' : prev.tunnel_tech,
+                      }))
+                    }
+                  >
+                    <strong>{KIND_META[k].shortLabel}</strong>
+                  </button>
+                ))}
+              </div>
+
+              <div className="na-form-grid" style={{ marginTop: 12 }}>
+                <div className="field">
+                  <label>业务名称 *</label>
+                  <input
+                    className="input"
+                    required
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="例如：生产 API 网关 / 个人博客 / 家庭 FRP 穿透"
+                  />
+                </div>
+                <div className="field">
+                  <label>敏感度隔离分组（用于 SAN 混签与 SSRF 矩阵分析）</label>
+                  <select
+                    className="input"
+                    value={form.sensitivity_group}
+                    onChange={(e) =>
+                      setForm({ ...form, sensitivity_group: e.target.value as BusinessSensitivityGroup })
+                    }
+                  >
+                    {(Object.keys(SENSITIVITY_LABELS) as BusinessSensitivityGroup[]).map((g) => (
+                      <option key={g} value={g}>
+                        {SENSITIVITY_LABELS[g]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>主绑定服务器 {form.kind === 'newapi' ? '*' : '(可选)'}</label>
+                  <select
+                    className="input"
+                    value={form.server_id}
+                    onChange={(e) => setForm({ ...form, server_id: e.target.value })}
+                  >
+                    <option value="">不绑定特定主机（纯外部/退役资产）</option>
+                    {servers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>关联域名（逗号分隔，用于 SAN 隔离与源站对账）</label>
+                  <input
+                    className="input"
+                    value={form.domains_text}
+                    onChange={(e) => setForm({ ...form, domains_text: e.target.value })}
+                    placeholder="api.example.com, gateway.example.com"
+                  />
+                </div>
+              </div>
+
+              {/* Web / NewAPI / Private Admin / CMS fields */}
+              {form.kind !== 'tunnel_mesh' && form.kind !== 'data_internal' && form.kind !== 'retired' && (
+                <>
+                  <div className="na-form-section-title">对外站点、CDN 与网关审计配置</div>
+                  <div className="na-form-grid">
+                    <div className="field">
+                      <label>对外站点 URL</label>
+                      <input
+                        className="input"
+                        value={form.site_url}
+                        onChange={(e) => setForm({ ...form, site_url: e.target.value })}
+                        placeholder="https://api.example.com"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>健康探活路径</label>
+                      <input
+                        className="input"
+                        value={form.health_path}
+                        onChange={(e) => setForm({ ...form, health_path: e.target.value })}
+                        placeholder={form.kind === 'newapi' ? '/api/status' : '/'}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>同机本地回环 URL（双视角故障域定位）</label>
+                      <input
+                        className="input"
+                        value={form.loopback_url}
+                        onChange={(e) => setForm({ ...form, loopback_url: e.target.value })}
+                        placeholder="http://127.0.0.1:3000/api/status"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>反向代理类型</label>
+                      <select
+                        className="input"
+                        value={form.reverse_proxy_type}
+                        onChange={(e) => setForm({ ...form, reverse_proxy_type: e.target.value })}
+                      >
+                        <option value="auto">自动探测</option>
+                        <option value="nginx">Nginx</option>
+                        <option value="bt">宝塔 Nginx</option>
+                        <option value="1panel">1Panel / OpenResty</option>
+                        <option value="caddy">Caddy</option>
+                        <option value="traefik">Traefik</option>
+                        <option value="none">无反代</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>反代访问日志路径（可选，留空自动推断）</label>
+                      <input
+                        className="input"
+                        value={form.access_log_path}
+                        onChange={(e) => setForm({ ...form, access_log_path: e.target.value })}
+                        placeholder="/var/log/nginx/access.log"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>受保护敏感路由（逗号分隔，用于主动变异绕过测试）</label>
+                      <input
+                        className="input"
+                        value={form.protected_paths_text}
+                        onChange={(e) => setForm({ ...form, protected_paths_text: e.target.value })}
+                        placeholder="/api/auth/login, /admin"
+                      />
+                    </div>
+                  </div>
+                  <div className="na-check-list" style={{ marginTop: 8 }}>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.behind_cdn}
+                        onChange={(e) => setForm({ ...form, behind_cdn: e.target.checked })}
+                      />
+                      <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
+                    </label>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.active_mutation_probe}
+                        onChange={(e) => setForm({ ...form, active_mutation_probe: e.target.checked })}
+                      />
+                      <span>允许对该业务执行主动无害变异探测（大小写 / 双斜杠 / 编码 / XFF / .git/.env）</span>
+                    </label>
+                  </div>
+                </>
+              )}
+
+              {/* NewAPI Specialist Section */}
+              {form.kind === 'newapi' && (
+                <>
+                  <div className="na-form-section-title">NewAPI 容器与可选业务层观测</div>
+                  <div className="na-form-grid">
+                    <div className="field">
+                      <label>Docker 容器名 *</label>
+                      <input
+                        className="input"
+                        required
+                        value={form.container_name}
+                        onChange={(e) => setForm({ ...form, container_name: e.target.value })}
+                        placeholder="new-api"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>容器内部端口</label>
+                      <input
+                        type="number"
+                        className="input"
+                        value={form.container_port}
+                        onChange={(e) => setForm({ ...form, container_port: Number(e.target.value) })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>可选管理员 Token（加密存储，用于额度暴耗/注册/渠道观测）</label>
+                      <input
+                        className="input"
+                        type="password"
+                        value={form.admin_token}
+                        onChange={(e) => setForm({ ...form, admin_token: e.target.value })}
+                        placeholder={form.has_admin_token ? '已加密保存，留空保持' : '可选'}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>New-Api-User ID</label>
+                      <input
+                        type="number"
+                        className="input"
+                        value={form.admin_user_id}
+                        onChange={(e) => setForm({ ...form, admin_user_id: Number(e.target.value) })}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Private Admin Hardening Controls */}
+              {form.kind === 'private_admin' && (
+                <>
+                  <div className="na-form-section-title">私有管理面已部署纵深控制声明</div>
+                  <div className="biz-check-grid">
+                    {AUTH_HARDENING_OPTIONS.map((opt) => (
+                      <label key={opt.key} className="field-check">
+                        <input
+                          type="checkbox"
+                          checked={form.auth_hardening.includes(opt.key)}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...form.auth_hardening, opt.key]
+                              : form.auth_hardening.filter((x) => x !== opt.key);
+                            setForm({ ...form, auth_hardening: next });
+                          }}
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* CMS Fields */}
+              {form.kind === 'cms_edge' && (
+                <>
+                  <div className="na-form-section-title">CMS / 边缘站目录配置</div>
+                  <div className="na-form-grid">
+                    <div className="field">
+                      <label>Web 根目录（用于插件盘点、备份残留与近期脚本 IOC）</label>
+                      <input
+                        className="input"
+                        value={form.web_root}
+                        onChange={(e) => setForm({ ...form, web_root: e.target.value })}
+                        placeholder="/www/wwwroot/blog.example.com"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>CMS 类型</label>
+                      <select
+                        className="input"
+                        value={form.cms_type}
+                        onChange={(e) => setForm({ ...form, cms_type: e.target.value })}
+                      >
+                        <option value="auto">自动识别</option>
+                        <option value="wordpress">WordPress</option>
+                        <option value="typecho">Typecho</option>
+                        <option value="halo">Halo</option>
+                        <option value="generic">通用静态/动态站点</option>
+                      </select>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Tunnel / Mesh Cross-Node Fields */}
+              {form.kind === 'tunnel_mesh' && (
+                <>
+                  <div className="na-form-section-title">内网穿透 / 虚拟组网跨端联查配置</div>
+                  <div className="na-form-grid">
+                    <div className="field">
+                      <label>穿透/组网技术</label>
+                      <select
+                        className="input"
+                        value={form.tunnel_tech}
+                        onChange={(e) => setForm({ ...form, tunnel_tech: e.target.value })}
+                      >
+                        <option value="frp">FRP (frps / frpc)</option>
+                        <option value="tailscale">Tailscale</option>
+                        <option value="wireguard">WireGuard</option>
+                        <option value="cloudflared">Cloudflare Tunnel</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label>FRP 预期控制端口</label>
+                      <input
+                        type="number"
+                        className="input"
+                        value={form.tunnel_control_port}
+                        onChange={(e) => setForm({ ...form, tunnel_control_port: Number(e.target.value) })}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>服务端配置文件路径（可选，留空自动探测）</label>
+                      <input
+                        className="input"
+                        value={form.tunnel_config_path}
+                        onChange={(e) => setForm({ ...form, tunnel_config_path: e.target.value })}
+                        placeholder="/etc/frp/frps.toml"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>对端客户端配置路径（兼容 OpenWrt /etc/config/frpc）</label>
+                      <input
+                        className="input"
+                        value={form.tunnel_client_config_path}
+                        onChange={(e) => setForm({ ...form, tunnel_client_config_path: e.target.value })}
+                        placeholder="/etc/frp/frpc.toml"
+                      />
+                    </div>
+                  </div>
+                  <div className="field" style={{ marginTop: 8 }}>
+                    <label>关联对端客户端节点（如软路由/内网主机，勾选后跨端核查加密与僵尸死代理）</label>
+                    <div className="biz-check-grid">
+                      {servers
+                        .filter((s) => s.id !== form.server_id)
+                        .map((s) => (
+                          <label key={s.id} className="field-check">
+                            <input
+                              type="checkbox"
+                              checked={form.peer_server_ids.includes(s.id)}
+                              onChange={(e) => {
+                                const next = e.target.checked
+                                  ? [...form.peer_server_ids, s.id]
+                                  : form.peer_server_ids.filter((id) => id !== s.id);
+                                setForm({ ...form, peer_server_ids: next });
+                              }}
+                            />
+                            <span>
+                              {s.name} ({s.host})
+                            </span>
+                          </label>
+                        ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Data / Internal Service Ports */}
+              {form.kind === 'data_internal' && (
+                <>
+                  <div className="na-form-section-title">内部基础设施端口与容器</div>
+                  <div className="na-form-grid">
+                    <div className="field">
+                      <label>重点监控高敏端口（逗号分隔）</label>
+                      <input
+                        className="input"
+                        value={form.sensitive_ports_text}
+                        onChange={(e) => setForm({ ...form, sensitive_ports_text: e.target.value })}
+                        placeholder="3306, 5432, 6379, 27017, 2375"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>关联容器名或 Systemd 服务名（可选）</label>
+                      <input
+                        className="input"
+                        value={form.container_name || form.service_name}
+                        onChange={(e) => setForm({ ...form, container_name: e.target.value })}
+                        placeholder="mysql-prod"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Retired Watchlist Targets */}
+              {form.kind === 'retired' && (
+                <>
+                  <div className="na-form-section-title">退役与测试资产「禁复活清单」</div>
+                  <div className="field">
+                    <label>已下线域名 / URL / IP:端口（每行或逗号分隔）*</label>
+                    <textarea
+                      className="input"
+                      rows={4}
+                      value={form.retired_targets_text}
+                      onChange={(e) => setForm({ ...form, retired_targets_text: e.target.value })}
+                      placeholder={"old-staging.example.com\nhttps://legacy.example.com\n203.0.113.10:8088"}
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="na-form-section-title">补充信息</div>
+              <div className="na-form-grid">
+                <div className="field">
+                  <label>预期允许公开的端口白名单（逗号分隔，可选）</label>
+                  <input
+                    className="input"
+                    value={form.expected_public_ports_text}
+                    onChange={(e) => setForm({ ...form, expected_public_ports_text: e.target.value })}
+                    placeholder="80, 443"
+                  />
+                </div>
+                <div className="field">
+                  <label>备注</label>
+                  <input
+                    className="input"
+                    value={form.notes}
+                    onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                    placeholder="业务负责人、隔离要求或变更说明"
+                  />
+                </div>
+              </div>
+              <label className="field-check" style={{ marginTop: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={form.inspect_now}
+                  onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
+                />
+                <span>保存后立即执行一次纵深安全巡检</span>
+              </label>
+
+              <div className="modal-footer" style={{ marginTop: 14 }}>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingAsset}>
+                  <Save size={14} /> {savingAsset ? '保存中…' : '保存业务资产'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: SAFE IP BLOCK COMMAND PREVIEW (HITL)
+      ================================================================ */}
+      {blockModal && (
+        <div className="modal-overlay" onClick={() => setBlockModal(null)}>
+          <div className="na-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">人工核验阻断命令 · {blockModal.ip}</h3>
+                <p className="modal-subtitle">
+                  严禁误封 Cloudflare/CDN 回源 IP、内网网关或当前管理员 IP；请核对后在终端执行。
+                </p>
+              </div>
+              <button type="button" className="btn btn-ghost btn-xs" onClick={() => setBlockModal(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="na-modal-body">
+              <div className="na-cmd-list">
+                {[
+                  {
+                    label: 'UFW 置顶拒绝（推荐）',
+                    cmd: `sudo ufw insert 1 deny from ${blockModal.ip} to any comment 'sns-business-block'`,
+                  },
+                  {
+                    label: 'iptables / DOCKER-USER 阻断（含容器流量）',
+                    cmd: `sudo iptables -I INPUT 1 -s ${blockModal.ip} -j DROP && sudo iptables -I DOCKER-USER 1 -s ${blockModal.ip} -j DROP 2>/dev/null || true`,
+                  },
+                  {
+                    label: '只读核查该 IP 近期反代访问记录',
+                    cmd: `grep -F '${blockModal.ip}' /var/log/nginx/access.log /www/wwwlogs/*.log 2>/dev/null | tail -n 30`,
+                  },
+                ].map((item) => (
+                  <div key={item.label} className="na-cmd-card">
+                    <div className="na-cmd-card-head">
+                      <strong>{item.label}</strong>
+                      <div className="na-cmd-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={async () => {
+                            await copyTextToClipboard(item.cmd);
+                            onNotify('已复制命令');
+                          }}
+                        >
+                          <Copy size={12} /> 复制
+                        </button>
+                        {blockModal.serverId && serverMap[blockModal.serverId] && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => {
+                              const srv = serverMap[blockModal.serverId!];
+                              if (srv) {
+                                onRunTerminalCommand(srv, item.cmd, false);
+                                setBlockModal(null);
+                              }
+                            }}
+                          >
+                            <Terminal size={12} /> 发送至终端
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <pre className="na-cmd-pre">{item.cmd}</pre>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

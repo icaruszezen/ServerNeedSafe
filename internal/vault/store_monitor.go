@@ -2562,6 +2562,7 @@ func (s *Store) AcknowledgeMonitorAlert(alertID, clientIP string) (*MonitorAlert
 				al.Status = AlertStatusAcknowledged
 				al.AcknowledgedAt = &now
 				s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusAcknowledged, now)
+				s.mirrorAlertStatusToBusinessLocked(al.DedupKey, AlertStatusAcknowledged, now)
 				recomputeSnapshotHealthLocked(s.monitorRT, al.ServerID, nil)
 				s.dirtyMonitor = true
 				s.appendAuditRuntimeLocked("monitor.alert_ack", al.ServerName, al.Title, clientIP, true)
@@ -2610,6 +2611,7 @@ func (s *Store) AcknowledgeMonitorAlertsBulk(alertIDs []string, serverID, client
 		al.Status = AlertStatusAcknowledged
 		al.AcknowledgedAt = &now
 		s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusAcknowledged, now)
+		s.mirrorAlertStatusToBusinessLocked(al.DedupKey, AlertStatusAcknowledged, now)
 		affectedServers[al.ServerID] = true
 		acked++
 	}
@@ -2655,6 +2657,7 @@ func (s *Store) ResolveMonitorAlert(alertID, clientIP string) (*MonitorAlert, er
 				al.ResolvedAt = &now
 				al.LastSeenAt = now
 				s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusResolved, now)
+				s.mirrorAlertStatusToBusinessLocked(al.DedupKey, AlertStatusResolved, now)
 				delete(s.monitorRT.BreachStreaks, al.DedupKey)
 
 				if al.ManualResolve || IsRuleKindManualResolve(al.RuleKind) {

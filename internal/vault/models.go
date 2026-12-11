@@ -357,6 +357,7 @@ type SecretsState struct {
 	VulnSettings      VulnSettings            `json:"vuln_settings"`
 	QQBotSettings     QQBotSettings           `json:"qqbot_settings,omitempty"`
 	NewAPISettings    NewAPISettings          `json:"newapi_settings,omitempty"`
+	BusinessSettings  BusinessSettings        `json:"business_settings,omitempty"`
 }
 
 // ServerRuntimeMeta tracks volatile per-server telemetry/connection metadata outside secrets.enc.
@@ -412,8 +413,9 @@ type CoreConfigSnapshot struct {
 	MonitorRules    []MonitorAlertRule `json:"monitor_rules"`
 	AISettings      AISettings         `json:"ai_settings"`
 	VulnSettings    VulnSettings       `json:"vuln_settings,omitempty"`
-	QQBotSettings   QQBotSettings      `json:"qqbot_settings,omitempty"`
-	NewAPISettings  NewAPISettings     `json:"newapi_settings,omitempty"`
+	QQBotSettings    QQBotSettings      `json:"qqbot_settings,omitempty"`
+	NewAPISettings   NewAPISettings     `json:"newapi_settings,omitempty"`
+	BusinessSettings BusinessSettings   `json:"business_settings,omitempty"`
 }
 
 // AIKnowledgeSnapshot carries reusable SRE knowledge (host profiles, long-term memories, runbooks).
@@ -433,6 +435,7 @@ type RuntimeDataSnapshot struct {
 	AuditLogs         []AuditEntry             `json:"audit_logs,omitempty"`
 	Vuln              *VulnRuntimeState        `json:"vuln,omitempty"`
 	NewAPI            *NewAPIRuntimeState      `json:"newapi,omitempty"`
+	Business          *BusinessRuntimeState    `json:"business,omitempty"`
 }
 
 // BackupBundle is the structured payload inside v3 password-encrypted .sns backups and cross-instance sync.
@@ -460,6 +463,7 @@ type StorageFilesInfo struct {
 	AuditSizeBytes    int64  `json:"audit_size_bytes"`
 	VulnSizeBytes     int64  `json:"vuln_size_bytes"`
 	NewAPISizeBytes   int64  `json:"newapi_size_bytes,omitempty"`
+	BusinessSizeBytes int64  `json:"business_size_bytes,omitempty"`
 	RuntimeTotalBytes int64  `json:"runtime_total_bytes"`
 }
 
@@ -621,7 +625,8 @@ func DefaultSecretsState(vaultID string) *SecretsState {
 		MonitorRules:    def.Monitor.Rules,
 		AISettings:      def.AISettings,
 		VulnSettings:    DefaultVulnSettings(),
-		QQBotSettings:   DefaultQQBotSettings(),
-		NewAPISettings:  DefaultNewAPISettings(),
+		QQBotSettings:    DefaultQQBotSettings(),
+		NewAPISettings:   DefaultNewAPISettings(),
+		BusinessSettings: DefaultBusinessSettings(),
 	}
 }

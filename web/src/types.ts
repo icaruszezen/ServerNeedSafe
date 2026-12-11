@@ -21,6 +21,8 @@ export interface StorageFilesInfo {
   aiops_size_bytes: number;
   audit_size_bytes: number;
   vuln_size_bytes?: number;
+  newapi_size_bytes?: number;
+  business_size_bytes?: number;
   runtime_total_bytes: number;
 }
 
@@ -293,6 +295,9 @@ export interface WorkspaceBootstrapResponse {
   vuln_unread_high?: number;
   newapi_active_alerts?: number;
   newapi_undiscovered?: number;
+  business_active_alerts?: number;
+  business_undiscovered?: number;
+  business_attack_chains?: number;
   running_ai_sessions?: number;
 }
 
@@ -2488,6 +2493,722 @@ export interface NewAPIPolicyUpdatePayload {
   custom_webhook_url?: string;
   clear_custom_webhook?: boolean;
   rules?: NewAPIRule[];
+}
+
+// ============================================================================
+// Unified 7x24 Business & Defense-in-Depth Security Monitor Types
+// ============================================================================
+
+export type BusinessKind =
+  | 'newapi'
+  | 'web_api'
+  | 'private_admin'
+  | 'cms_edge'
+  | 'tunnel_mesh'
+  | 'data_internal'
+  | 'retired';
+
+export type BusinessSensitivityGroup =
+  | 'core'
+  | 'private_admin'
+  | 'edge'
+  | 'tunnel'
+  | 'internal'
+  | 'retired';
+
+export type BusinessThreatLevel = 'safe' | 'elevated' | 'under_attack' | 'critical' | 'unknown';
+
+export type BusinessFaultDomain =
+  | 'healthy'
+  | 'container_down'
+  | 'service_down'
+  | 'app_unresponsive'
+  | 'proxy_or_network_error'
+  | 'tls_warning'
+  | 'degraded'
+  | 'resurrected'
+  | 'unknown';
+
+export interface BusinessRule {
+  kind: string;
+  category: string;
+  name: string;
+  description: string;
+  unit?: string;
+  enabled: boolean;
+  state_based?: boolean;
+  lower_is_worse?: boolean;
+  warning_threshold: number;
+  critical_threshold: number;
+  window_minutes?: number;
+}
+
+export interface BusinessAssetView {
+  id: string;
+  name: string;
+  kind: BusinessKind;
+  sensitivity_group: BusinessSensitivityGroup;
+  enabled: boolean;
+  server_id?: string;
+  peer_server_ids: string[];
+  domains: string[];
+  site_url?: string;
+  health_path?: string;
+  loopback_url?: string;
+  origin_ip?: string;
+  behind_cdn: boolean;
+  cdn_provider?: string;
+  check_homepage: boolean;
+  skip_tls_verify: boolean;
+  active_mutation_probe: boolean;
+  protected_paths: string[];
+  custom_user_agent?: string;
+  custom_header_keys: string[];
+  has_http_proxy: boolean;
+  http_proxy_display?: string;
+  container_id?: string;
+  container_name?: string;
+  container_image?: string;
+  container_port?: number;
+  service_name?: string;
+  reverse_proxy_type: string;
+  proxy_config_path?: string;
+  access_log_path?: string;
+  web_root?: string;
+  cms_type?: string;
+  auth_hardening: string[];
+  tunnel_tech?: string;
+  tunnel_control_port?: number;
+  tunnel_config_path?: string;
+  tunnel_client_config_path?: string;
+  tunnel_dashboard_port?: number;
+  tunnel_allowed_ports: string[];
+  mesh_expected_subnets: string[];
+  expected_public_ports: number[];
+  sensitive_ports: number[];
+  trusted_ips: string[];
+  admin_api_endpoint?: string;
+  has_admin_token: boolean;
+  admin_user_id: number;
+  retired_targets: string[];
+  auto_discovered: boolean;
+  notes?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessSettingsView {
+  enabled: boolean;
+  interval_sec: number;
+  posture_interval_min: number;
+  active_probe_interval_min: number;
+  admin_api_interval_sec: number;
+  discovery_interval_min: number;
+  max_log_lines_per_sweep: number;
+  overload_cpu_threshold: number;
+  retention_points: number;
+  max_events: number;
+  probe_server_id?: string;
+  has_global_http_proxy: boolean;
+  global_http_proxy_display?: string;
+  probe_allow_header_name?: string;
+  has_probe_allow_header_value: boolean;
+  active_mutation_global_enabled: boolean;
+  probe_max_qps: number;
+  trusted_ips: string[];
+  trusted_cdn_cidrs: string[];
+  sync_to_alert_center: boolean;
+  notify_webhook: boolean;
+  reuse_monitor_webhook: boolean;
+  reuse_ai_patrol_webhook: boolean;
+  notify_qqbot: boolean;
+  has_custom_webhook: boolean;
+  custom_webhook_display?: string;
+  rules: BusinessRule[];
+  assets: BusinessAssetView[];
+  ignored_discoveries: string[];
+}
+
+export interface BusinessDiscoveredCandidate {
+  key: string;
+  kind: BusinessKind;
+  suggested_group: BusinessSensitivityGroup;
+  name: string;
+  server_id: string;
+  server_name: string;
+  server_host: string;
+  container_id?: string;
+  container_name?: string;
+  container_image?: string;
+  container_state?: string;
+  container_status?: string;
+  service_name?: string;
+  detected_port?: number;
+  domains?: string[];
+  inferred_site_url?: string;
+  inferred_proxy?: string;
+  inferred_log_path?: string;
+  inferred_config_path?: string;
+  inferred_web_root?: string;
+  tunnel_tech?: string;
+  sensitive_ports?: number[];
+  confidence: 'high' | 'medium' | string;
+  match_reasons: string[];
+  api_status_version?: string;
+  system_name?: string;
+  discovered_at: string;
+}
+
+export interface HostBlackhole443Result {
+  checked: boolean;
+  target_ip?: string;
+  port_443_open: boolean;
+  no_sni_leaked: boolean;
+  random_sni_leaked: boolean;
+  leaked_sans?: string[];
+  leaked_redirect?: string;
+  leaked_server_header?: string;
+  vantage?: string;
+  status: 'protected' | 'leaked' | 'closed' | 'error' | 'unchecked' | string;
+  detail?: string;
+  checked_at?: string;
+}
+
+export interface NetworkBoundaryEntry {
+  proto: string;
+  port: number;
+  bind_addr: string;
+  process?: string;
+  pid?: number;
+  service_label?: string;
+  listening: boolean;
+  firewall_backend?: string;
+  firewall_allows: 'allow' | 'deny' | 'unknown' | string;
+  docker_nat_exposed: boolean;
+  docker_container?: string;
+  public_reachable: 'open' | 'closed' | 'unchecked' | string;
+  public_probe_vantage?: string;
+  expected_allowed: boolean;
+  bypass_firewall: boolean;
+  config_port_mismatch?: boolean;
+  risk_level: 'safe' | 'warning' | 'critical' | string;
+  summary?: string;
+}
+
+export interface LocalListenerItem {
+  port: number;
+  bind_addr: string;
+  process?: string;
+  category: string;
+  service_label: string;
+  public_exposed: boolean;
+}
+
+export interface HostSSRFRiskMatrix {
+  has_public_web_exposure: boolean;
+  public_web_indicators?: string[];
+  local_high_risk_listeners?: LocalListenerItem[];
+  has_tunnel_server: boolean;
+  metadata_v1_suspected?: boolean;
+  risk_level: 'safe' | 'warning' | 'critical' | string;
+  summary?: string;
+}
+
+export interface PrivilegeInversionFinding {
+  pid: number;
+  process: string;
+  path_kind: string;
+  path: string;
+  owner: string;
+  mode: string;
+  writable_by_non_root: boolean;
+  readable_by_other: boolean;
+  severity: 'warning' | 'critical' | string;
+  detail: string;
+}
+
+export interface SSHDEffectivePosture {
+  checked: boolean;
+  password_auth?: string;
+  kbd_interactive_auth?: string;
+  permit_root_login?: string;
+  permit_empty_passwords?: string;
+  weak_findings?: string[];
+}
+
+export interface ContainerSecurityFinding {
+  container_id?: string;
+  name: string;
+  image?: string;
+  privileged: boolean;
+  docker_sock_mounted: boolean;
+  host_network: boolean;
+  host_pid: boolean;
+  runs_as_root: boolean;
+  no_mem_limit: boolean;
+  no_pid_limit: boolean;
+  issues: string[];
+  severity: 'warning' | 'critical' | string;
+}
+
+export interface SystemdSandboxFinding {
+  unit: string;
+  user: string;
+  port?: number;
+  missing_protections: string[];
+  detail: string;
+}
+
+export interface HostTunnelMeshSummary {
+  frp_processes?: string[];
+  frp_issues?: string[];
+  tailscale_installed?: boolean;
+  tailscale_running?: boolean;
+  advertised_subnets?: string[];
+  exit_node_advertised?: boolean;
+  ip_forward_enabled?: boolean;
+  route_anomalies?: string[];
+}
+
+export interface WebrootIOCFinding {
+  path: string;
+  kind: string;
+  detail: string;
+  severity: 'warning' | 'critical' | string;
+}
+
+export interface HostDefenseSnapshot {
+  server_id: string;
+  server_name: string;
+  server_host: string;
+  collected_at: string;
+  duration_ms: number;
+  reachable: boolean;
+  skipped_heavy?: boolean;
+  defense_score: number;
+  risk_level: BusinessThreatLevel;
+  blackhole_443: HostBlackhole443Result;
+  network_boundary?: NetworkBoundaryEntry[];
+  ssrf_risk: HostSSRFRiskMatrix;
+  privilege_inversions?: PrivilegeInversionFinding[];
+  sshd_posture: SSHDEffectivePosture;
+  container_risks?: ContainerSecurityFinding[];
+  systemd_sandbox_risks?: SystemdSandboxFinding[];
+  tunnel_mesh: HostTunnelMeshSummary;
+  webroot_findings?: WebrootIOCFinding[];
+  active_issue_count: number;
+  critical_count: number;
+  warning_count: number;
+  error?: string;
+}
+
+export interface OriginDirectResult {
+  checked: boolean;
+  origin_ip?: string;
+  domain?: string;
+  direct_bypass: boolean;
+  status_code?: number;
+  vantage?: string;
+  detail?: string;
+}
+
+export interface BusinessSiteProbeStatus {
+  configured: boolean;
+  url?: string;
+  reachable: boolean;
+  status_code: number;
+  latency_ms: number;
+  tls_enabled: boolean;
+  tls_valid: boolean;
+  tls_version?: string;
+  cipher_suite?: string;
+  weak_tls_detected?: boolean;
+  weak_tls_detail?: string;
+  early_data_0rtt?: boolean;
+  tls_expiry_at?: string;
+  tls_days_left: number;
+  tls_issuer?: string;
+  cert_sans?: string[];
+  cert_san_cross_group?: string[];
+  http_80_cleartext_open?: boolean;
+  api_status_ok: boolean;
+  api_version?: string;
+  system_name?: string;
+  homepage_ok: boolean;
+  stack_trace_leaked?: boolean;
+  server_fingerprint?: string;
+  origin_direct?: OriginDirectResult;
+  error?: string;
+  checked_at?: string;
+}
+
+export interface ActiveMutationProbeResult {
+  kind: string;
+  target: string;
+  status_code: number;
+  bypassed: boolean;
+  detail: string;
+}
+
+export interface GatewayAuditResult {
+  checked: boolean;
+  proxy_type?: string;
+  config_parsed: boolean;
+  missing_443_blackhole?: boolean;
+  weak_tls_config?: string[];
+  early_data_enabled?: boolean;
+  xff_append_risk?: boolean;
+  upload_exec_risk?: boolean;
+  sensitive_paths_unblocked?: string[];
+  case_insensitive_bypass_risk?: string[];
+  baota_overwrite_risk?: string[];
+  rate_limit_detected?: boolean;
+  active_mutation_results?: ActiveMutationProbeResult[];
+  issues?: string[];
+  summary?: string;
+}
+
+export interface TunnelAuditResult {
+  checked: boolean;
+  tech?: string;
+  config_path?: string;
+  config_format?: string;
+  mixed_syntax_detected?: boolean;
+  declared_control_port?: number;
+  actual_control_ports?: number[];
+  config_runtime_port_drift?: boolean;
+  force_tls?: boolean;
+  per_proxy_encryption?: boolean;
+  default_control_port?: boolean;
+  allow_ports_configured?: boolean;
+  allow_ports_value?: string;
+  dashboard_exposed?: boolean;
+  dead_targets?: string[];
+  non_tls_probe_hits?: number;
+  mesh_subnet_routes?: string[];
+  mesh_exit_node?: boolean;
+  mesh_ip_forward?: boolean;
+  peer_nodes_checked?: string[];
+  issues?: string[];
+}
+
+export interface CMSAuditResult {
+  checked: boolean;
+  cms_type?: string;
+  web_root?: string;
+  plugin_count: number;
+  plugins?: string[];
+  xmlrpc_exposed?: boolean;
+  rest_users_exposed?: boolean;
+  backup_residues?: string[];
+  recent_modified_scripts?: string[];
+  upload_dir_exec_risk?: boolean;
+  issues?: string[];
+}
+
+export interface PrivateAdminAuditResult {
+  checked: boolean;
+  public_exposed: boolean;
+  controls_declared?: string[];
+  detected_controls?: string[];
+  rate_limit_configured?: boolean;
+  missing_hardening?: string[];
+  risk_summary?: string;
+}
+
+export interface RetiredTargetCheck {
+  target: string;
+  dns_alive?: boolean;
+  http_alive?: boolean;
+  tcp_alive?: boolean;
+  host_listen?: boolean;
+  resurrected: boolean;
+  detail?: string;
+}
+
+export interface RetiredAssetAuditResult {
+  checked: boolean;
+  resurrected_count: number;
+  targets?: RetiredTargetCheck[];
+}
+
+export interface BusinessAssetSnapshot {
+  asset_id: string;
+  asset_name: string;
+  kind: BusinessKind;
+  sensitivity_group: BusinessSensitivityGroup;
+  server_id?: string;
+  server_name?: string;
+  server_host?: string;
+  collected_at: string;
+  posture_collected_at?: string;
+  active_probe_at?: string;
+  collect_duration_ms: number;
+  threat_level: BusinessThreatLevel;
+  threat_score: number;
+  defense_score: number;
+  fault_domain: BusinessFaultDomain;
+  fault_summary: string;
+  container: NewAPIContainerStatus;
+  site: BusinessSiteProbeStatus;
+  loopback: NewAPILoopbackStatus;
+  gateway_audit?: GatewayAuditResult;
+  tunnel_audit?: TunnelAuditResult;
+  cms_audit?: CMSAuditResult;
+  admin_audit?: PrivateAdminAuditResult;
+  retired_audit?: RetiredAssetAuditResult;
+  log_source_used?: string;
+  resolved_log_path?: string;
+  lines_scanned: number;
+  window_requests: number;
+  window_4xx: number;
+  window_5xx: number;
+  window_429: number;
+  window_attack_hits: number;
+  window_login_fail: number;
+  window_api_key_fail: number;
+  window_scan_hits: number;
+  window_port_attempts: number;
+  active_event_count: number;
+  top_attackers?: NewAPIAttackerStat[];
+  top_targets?: NewAPITargetHit[];
+  sensitive_ports?: NewAPIPortExposure[];
+  newapi_business: NewAPIBusinessTelemetry;
+  load_shedding_active: boolean;
+  load_shedding_reason?: string;
+  host_cpu_percent?: number;
+  error?: string;
+}
+
+export interface BusinessSamplePoint {
+  ts: string;
+  site_ok: boolean;
+  rt_ok: boolean;
+  site_ms: number;
+  loop_ms?: number;
+  req: number;
+  atk: number;
+  s4xx?: number;
+  s5xx?: number;
+  s429?: number;
+  port_try?: number;
+  threat: number;
+  defense: number;
+}
+
+export interface AttackChainStep {
+  stage: string;
+  layer: string;
+  title: string;
+  evidence: string;
+  source_rule?: string;
+}
+
+export interface AttackChainFinding {
+  id: string;
+  chain_type: string;
+  title: string;
+  severity: AlertSeverity;
+  confidence: string;
+  blast_radius: string;
+  choke_point: string;
+  remediation_steps: string[];
+  server_ids?: string[];
+  server_names?: string[];
+  asset_ids?: string[];
+  asset_names?: string[];
+  steps: AttackChainStep[];
+  detected_at: string;
+  updated_at: string;
+}
+
+export interface BusinessSecurityEvent {
+  id: string;
+  dedup_key: string;
+  scope: 'business' | 'host' | 'attack_chain' | string;
+  layer: 'outside_in' | 'inside_out' | 'cross_layer' | string;
+  asset_id?: string;
+  asset_name?: string;
+  asset_kind?: BusinessKind;
+  sensitivity_group?: BusinessSensitivityGroup;
+  server_id?: string;
+  server_name?: string;
+  category: string;
+  rule_kind: string;
+  rule_name: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  title: string;
+  summary: string;
+  metric_text?: string;
+  threshold_text?: string;
+  data_source: string;
+  choke_point?: string;
+  remediation_hint?: string;
+  source_ips?: string[];
+  target_paths?: string[];
+  target_ports?: number[];
+  hit_count: number;
+  evidence_samples?: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+  acknowledged_at?: string;
+  resolved_at?: string;
+}
+
+export interface BusinessRuntimeStatus {
+  running: boolean;
+  enabled: boolean;
+  discovering: boolean;
+  in_flight_count: number;
+  interval_sec: number;
+  posture_interval_min: number;
+  active_probe_interval_min: number;
+  overload_cpu_threshold: number;
+  probe_server_id?: string;
+  last_sweep_at?: string;
+  next_sweep_at?: string;
+  last_posture_sweep_at?: string;
+  last_discovery_at?: string;
+  last_discovery_error?: string;
+}
+
+export interface BusinessOverviewKPI {
+  total_assets: number;
+  enabled_assets: number;
+  healthy_assets: number;
+  abnormal_assets: number;
+  expiring_tls_count: number;
+  audited_hosts: number;
+  avg_defense_score: number;
+  attack_chain_count: number;
+  critical_chain_count: number;
+  active_events: number;
+  critical_events: number;
+  undiscovered_count: number;
+  unique_attacker_ips: number;
+  window_attack_hits: number;
+  window_requests: number;
+  host_redline_findings: number;
+}
+
+export interface BusinessAssetCardItem {
+  asset: BusinessAssetView;
+  server_name?: string;
+  server_host?: string;
+  snapshot?: BusinessAssetSnapshot;
+  sparkline: BusinessSamplePoint[];
+}
+
+export interface BusinessOverviewResponse {
+  runtime: BusinessRuntimeStatus;
+  settings: BusinessSettingsView;
+  kpi: BusinessOverviewKPI;
+  discoveries: BusinessDiscoveredCandidate[];
+  attack_chains: AttackChainFinding[];
+  assets: BusinessAssetCardItem[];
+  host_snapshots: HostDefenseSnapshot[];
+  events: BusinessSecurityEvent[];
+  top_attackers: NewAPIAttackerStat[];
+}
+
+export interface BusinessAssetDetailResponse {
+  asset: BusinessAssetView;
+  server_name?: string;
+  server_host?: string;
+  snapshot?: BusinessAssetSnapshot;
+  host_snapshot?: HostDefenseSnapshot;
+  series: BusinessSamplePoint[];
+  events: BusinessSecurityEvent[];
+  attack_chains: AttackChainFinding[];
+}
+
+export interface BusinessAssetMutationPayload {
+  id?: string;
+  name: string;
+  kind: BusinessKind;
+  sensitivity_group?: BusinessSensitivityGroup;
+  enabled?: boolean;
+  server_id?: string;
+  peer_server_ids?: string[];
+  domains?: string[];
+  site_url?: string;
+  health_path?: string;
+  loopback_url?: string;
+  origin_ip?: string;
+  behind_cdn?: boolean;
+  cdn_provider?: string;
+  check_homepage?: boolean;
+  skip_tls_verify?: boolean;
+  active_mutation_probe?: boolean;
+  protected_paths?: string[];
+  custom_user_agent?: string;
+  custom_headers?: Record<string, string>;
+  clear_custom_headers?: boolean;
+  http_proxy_url?: string;
+  clear_http_proxy?: boolean;
+  container_id?: string;
+  container_name?: string;
+  container_image?: string;
+  container_port?: number;
+  service_name?: string;
+  reverse_proxy_type?: string;
+  proxy_config_path?: string;
+  access_log_path?: string;
+  web_root?: string;
+  cms_type?: string;
+  auth_hardening?: string[];
+  tunnel_tech?: string;
+  tunnel_control_port?: number;
+  tunnel_config_path?: string;
+  tunnel_client_config_path?: string;
+  tunnel_dashboard_port?: number;
+  tunnel_allowed_ports?: string[];
+  mesh_expected_subnets?: string[];
+  expected_public_ports?: number[];
+  sensitive_ports?: number[];
+  trusted_ips?: string[];
+  admin_api_endpoint?: string;
+  admin_token?: string;
+  clear_admin_token?: boolean;
+  admin_user_id?: number;
+  retired_targets?: string[];
+  auto_discovered?: boolean;
+  discovery_key?: string;
+  notes?: string;
+  inspect_now?: boolean;
+  include_host_posture?: boolean;
+}
+
+export interface BusinessPolicyUpdatePayload {
+  enabled?: boolean;
+  interval_sec?: number;
+  posture_interval_min?: number;
+  active_probe_interval_min?: number;
+  admin_api_interval_sec?: number;
+  discovery_interval_min?: number;
+  max_log_lines_per_sweep?: number;
+  overload_cpu_threshold?: number;
+  retention_points?: number;
+  max_events?: number;
+  probe_server_id?: string;
+  global_http_proxy_url?: string;
+  clear_global_http_proxy?: boolean;
+  probe_allow_header_name?: string;
+  probe_allow_header_value?: string;
+  clear_probe_allow_header_value?: boolean;
+  active_mutation_global_enabled?: boolean;
+  probe_max_qps?: number;
+  trusted_ips?: string[];
+  trusted_cdn_cidrs?: string[];
+  sync_to_alert_center?: boolean;
+  notify_webhook?: boolean;
+  reuse_monitor_webhook?: boolean;
+  reuse_ai_patrol_webhook?: boolean;
+  notify_qqbot?: boolean;
+  custom_webhook_url?: string;
+  clear_custom_webhook?: boolean;
+  rules?: BusinessRule[];
 }
 
 

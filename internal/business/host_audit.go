@@ -1,0 +1,1184 @@
+package business
+
+import (
+	"fmt"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
+)
+
+var (
+	highRiskInternalPorts = map[int]struct {
+		label    string
+		category string
+	}{
+		2375:  {"Docker API (明文未加密)", "docker_api"},
+		2376:  {"Docker API TLS", "docker_api"},
+		3306:  {"MySQL / MariaDB", "database"},
+		5432:  {"PostgreSQL", "database"},
+		6379:  {"Redis", "database"},
+		27017: {"MongoDB", "database"},
+		9200:  {"Elasticsearch", "database"},
+		5672:  {"RabbitMQ", "database"},
+		11211: {"Memcached", "database"},
+		6060:  {"Go pprof 调试口", "internal_admin"},
+		9090:  {"Prometheus / Metrics", "internal_admin"},
+		9100:  {"Node Exporter Metrics", "internal_admin"},
+		8888:  {"宝塔运维面板", "dashboard"},
+		9999:  {"1Panel 运维面板", "dashboard"},
+		9000:  {"Portainer / 管理端口", "dashboard"},
+		7000:  {"FRP 默认控制口", "tunnel"},
+		7500:  {"FRP Dashboard 面板", "dashboard"},
+	}
+	ssHostPortRe = regexp.MustCompile(`^(.+):(\d+)$`)
+	ssProcPIDRe  = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
+	dockerPortRe = regexp.MustCompile(`(?:0\.0\.0\.0|\[::\]|::|\*):(\d+)->(\d+)/(tcp|udp)`)
+	ufwPortRe    = regexp.MustCompile(`(?i)^(\d+)(?::(\d+))?(?:/(tcp|udp))?\s+ALLOW\s+IN\s+(Anywhere|0\.0\.0\.0/0|::/0)`)
+)
+
+// BuildHostDefenseScript constructs a single-pass, strictly read-only, low-priority POSIX shell script
+// collecting Pillar 2 (ss + firewall + Docker NAT), Pillar 5 (local listeners), Pillar 6 (FRP/Tailscale/ip_forward),
+// Pillar 7 (privilege inversion on UID=0 processes, sshd -T, container security, systemd sandboxing), and Pillar 8/9 (webroot IOC).
+func BuildHostDefenseScript(webRoots []string, skipHeavy bool) string {
+	var cleanRoots []string
+	for _, r := range webRoots {
+		cr := sanitizeShellArg(r)
+		if strings.HasPrefix(cr, "/") && len(cr) > 1 && !strings.Contains(cr, "..") && !slices.Contains(cleanRoots, cr) {
+			cleanRoots = append(cleanRoots, cr)
+		}
+	}
+	if len(cleanRoots) > 6 {
+		cleanRoots = cleanRoots[:6]
+	}
+
+	var b strings.Builder
+	b.WriteString(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SNS_OS=$(uname -s 2>/dev/null || echo Linux)
+SNS_TO_MODE=0
+if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then
+  if timeout -k 1 2 true >/dev/null 2>&1; then SNS_TO_MODE=1
+  elif timeout 2 true >/dev/null 2>&1; then SNS_TO_MODE=2
+  fi
+fi
+HAS_NICE=0; command -v nice >/dev/null 2>&1 && HAS_NICE=1
+HAS_IONICE=0; [ "$SNS_OS" != "Darwin" ] && command -v ionice >/dev/null 2>&1 && HAS_IONICE=1
+sns_low() {
+  _t="$1"; shift
+  if [ "$HAS_IONICE" = "1" ] && [ "$HAS_NICE" = "1" ]; then
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    else ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    fi
+  elif [ "$HAS_NICE" = "1" ]; then
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" nice -n 19 "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" nice -n 19 "$@" 2>/dev/null
+    else nice -n 19 "$@" 2>/dev/null
+    fi
+  else
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" "$@" 2>/dev/null
+    else "$@" 2>/dev/null
+    fi
+  fi
+}
+echo "===BIZ_HOST:LISTEN==="
+if command -v ss >/dev/null 2>&1; then
+  sns_low 4 ss -tulnpH | awk '{print "LP=" $1 "|" $5 "|" $7}' | head -n 160
+elif command -v netstat >/dev/null 2>&1; then
+  sns_low 4 netstat -tulnp | awk 'NR>2 {print "LP=" $1 "|" $4 "|" $7}' | head -n 160
+fi
+
+echo "===BIZ_HOST:FIREWALL==="
+FW_BE="none"
+if command -v ufw >/dev/null 2>&1; then
+  UFW_OUT=$(sns_low 3 ufw status || true)
+  if printf "%s\n" "$UFW_OUT" | grep -qi "Status: active"; then
+    FW_BE="ufw"
+    printf "FW_BACKEND=ufw\n"
+    printf "%s\n" "$UFW_OUT" | awk 'NR>4 && NF>0 {print "FW_RULE=" $0}' | head -n 80
+  fi
+fi
+if [ "$FW_BE" = "none" ] && command -v firewall-cmd >/dev/null 2>&1; then
+  if [ "$(sns_low 3 firewall-cmd --state || true)" = "running" ]; then
+    FW_BE="firewalld"
+    printf "FW_BACKEND=firewalld\n"
+    printf "FWD_PORTS=%s\n" "$(sns_low 3 firewall-cmd --list-ports || true)"
+    printf "FWD_SERVICES=%s\n" "$(sns_low 3 firewall-cmd --list-services || true)"
+  fi
+fi
+if [ "$FW_BE" = "none" ] && command -v nft >/dev/null 2>&1; then
+  NFT_OUT=$(sns_low 3 nft list ruleset || true)
+  if [ -n "$NFT_OUT" ]; then
+    FW_BE="nftables"
+    printf "FW_BACKEND=nftables\n"
+    printf "%s\n" "$NFT_OUT" | grep -E 'dport|policy drop|policy reject' | head -n 60 | sed 's/^/NFT=/'
+  fi
+fi
+if [ "$FW_BE" = "none" ]; then
+  printf "FW_BACKEND=none\n"
+fi
+if command -v iptables >/dev/null 2>&1; then
+  sns_low 3 iptables -t nat -S DOCKER | awk '/-A DOCKER/ && /--dport/ {print "DOCKER_NAT=" $0}' | head -n 80
+  sns_low 3 iptables -S DOCKER-USER | awk '{print "DOCKER_USER=" $0}' | head -n 30
+fi
+
+echo "===BIZ_HOST:DOCKER==="
+if command -v docker >/dev/null 2>&1; then
+  echo "DOCKER_BIN=1"
+  sns_low 4 docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}' | head -n 60 | sed 's/^/DPS=/'
+  CIDS=$(sns_low 3 docker ps -q | head -n 40 | tr '\n' ' ')
+  if [ -n "$CIDS" ]; then
+    sns_low 5 docker inspect --format 'DINS={{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.PidMode}}|{{.Config.User}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{range .HostConfig.Binds}}{{.}};{{end}}|{{range .Mounts}}{{.Source}};{{end}}' $CIDS | head -n 40
+  fi
+fi
+
+echo "===BIZ_HOST:SSHD==="
+if command -v sshd >/dev/null 2>&1; then
+  sns_low 3 sshd -T | awk '/^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|permitrootlogin|permitemptypasswords)[[:space:]]/ {print "SSHD=" tolower($1) "=" tolower($2)}'
+elif [ -r /etc/ssh/sshd_config ]; then
+  awk '!/^[[:space:]]*#/ && NF>=2 {k=tolower($1); if(k=="passwordauthentication"||k=="kbdinteractiveauthentication"||k=="permitrootlogin"||k=="permitemptypasswords") print "SSHD_STATIC=" k "=" tolower($2)}' /etc/ssh/sshd_config 2>/dev/null
+fi
+
+echo "===BIZ_HOST:PRIV_INV==="
+if [ "$SNS_OS" != "Darwin" ] && [ -d /proc ]; then
+  sns_low 4 ps -eo pid=,uid=,comm=,args= | awk '$2 == 0 && $1 ~ /^[0-9]+$/ {print $0}' | head -n 120 | while read -r pid uid comm args; do
+    [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ] || continue
+    exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || readlink "/proc/$pid/exe" 2>/dev/null || true)
+    case "$exe" in
+      ""|/usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/lib/*|/usr/lib/*|/usr/libexec/*) ;;
+      /*)
+        st=$(stat -c '%U|%G|%a' "$exe" 2>/dev/null || true)
+        [ -n "$st" ] && printf "PI=exe|%s|%s|%s|%s\n" "$pid" "$comm" "$exe" "$st"
+        pdir=$(dirname "$exe")
+        dst=$(stat -c '%U|%G|%a' "$pdir" 2>/dev/null || true)
+        [ -n "$dst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$pdir" "$dst"
+        ;;
+    esac
+    cfg=$(printf "%s\n" "$args" | awk '{for(i=1;i<=NF;i++){if(($i=="-c"||$i=="--config"||$i=="-f") && $(i+1) ~ /^\//){print $(i+1); exit} else if($i ~ /^--config=\//){sub(/^--config=/,"",$i); print $i; exit}}}')
+    if [ -n "$cfg" ] && [ -e "$cfg" ]; then
+      cst=$(stat -c '%U|%G|%a' "$cfg" 2>/dev/null || true)
+      [ -n "$cst" ] && printf "PI=config|%s|%s|%s|%s\n" "$pid" "$comm" "$cfg" "$cst"
+      cdir=$(dirname "$cfg")
+      cdst=$(stat -c '%U|%G|%a' "$cdir" 2>/dev/null || true)
+      [ -n "$cdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$cdir" "$cdst"
+    fi
+  done | head -n 80
+fi
+
+echo "===BIZ_HOST:SYSTEMD_SANDBOX==="
+if command -v systemctl >/dev/null 2>&1; then
+  for svc in frps frpc new-api caddy traefik cloudflared; do
+    if [ "$(sns_low 2 systemctl is-active "$svc" || true)" = "active" ]; then
+      props=$(sns_low 2 systemctl show "$svc" -p User -p NoNewPrivileges -p ProtectSystem -p PrivateTmp -p ProtectHome | tr '\n' '|')
+      printf "SVC_SB=%s|%s\n" "$svc" "$props"
+    fi
+  done
+fi
+
+echo "===BIZ_HOST:TUNNEL_MESH==="
+sns_low 3 ps -eo pid=,user=,args= | awk 'tolower($0) ~ /(frps|frpc|tailscaled|wireguard)/ && $0 !~ /awk/ {print "TPROC=" $0}' | head -n 20
+[ -r /proc/sys/net/ipv4/ip_forward ] && printf "IP_FORWARD=%s\n" "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
+if command -v tailscale >/dev/null 2>&1; then
+  echo "TS_INSTALLED=1"
+  TS_ST=$(sns_low 3 tailscale status --json || true)
+  if [ -n "$TS_ST" ]; then
+    echo "TS_RUNNING=1"
+    printf "%s\n" "$TS_ST" | grep -E '"BackendState"|"PrimaryRoutes"|"ExitNodeOption"|"AllowedIPs"' | head -n 30 | sed 's/^/TS_JSON=/'
+  fi
+fi
+`)
+
+	if !skipHeavy {
+		b.WriteString("echo \"===BIZ_HOST:WEBROOT===\"\n")
+		rootsExpr := `"/var/www" "/www/wwwroot" "/srv/www"`
+		if len(cleanRoots) > 0 {
+			var parts []string
+			for _, cr := range cleanRoots {
+				parts = append(parts, fmt.Sprintf("'%s'", cr))
+			}
+			rootsExpr = strings.Join(parts, " ")
+		}
+		fmt.Fprintf(&b, `for wr in %s; do
+  [ -d "$wr" ] || continue
+  sns_low 3 find "$wr" -maxdepth 3 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '.env' \) 2>/dev/null | head -n 20 | sed 's/^/WR_BAK=/'
+  sns_low 3 find "$wr" -maxdepth 4 -type f \( -name '*.php' -o -name '*.jsp' -o -name '*.phtml' \) -mtime -2 2>/dev/null | head -n 15 | sed 's/^/WR_RECENT=/'
+done
+`, rootsExpr)
+	}
+
+	b.WriteString("echo \"===SNS_BIZ_HOST_END===\"\ntrue\n")
+	return b.String()
+}
+
+// HostAuditRawData holds parsed remote Inside-Out host defense telemetry prior to Outside-In correlation.
+type HostAuditRawData struct {
+	Complete            bool
+	Listening           []vault.ListeningPortStat
+	FirewallBackend     string
+	FirewallAllowsPorts map[int]bool
+	DockerNATPorts      map[int]string // hostPort -> containerName/rule
+	DockerUserHasRules  bool
+	PrivilegeInversions []vault.PrivilegeInversionFinding
+	SSHDPosture         vault.SSHDEffectivePosture
+	ContainerRisks      []vault.ContainerSecurityFinding
+	SystemdSandboxRisks []vault.SystemdSandboxFinding
+	TunnelMesh          vault.HostTunnelMeshSummary
+	WebrootFindings     []vault.WebrootIOCFinding
+}
+
+// ParseHostDefenseOutput parses the structured output emitted by BuildHostDefenseScript.
+func ParseHostDefenseOutput(stdout string) HostAuditRawData {
+	res := HostAuditRawData{
+		Complete:            strings.Contains(stdout, "===SNS_BIZ_HOST_END==="),
+		FirewallAllowsPorts: make(map[int]bool),
+		DockerNATPorts:      make(map[int]string),
+	}
+	section := ""
+	dockerPortOwner := make(map[int]string)
+
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "===BIZ_HOST:") && strings.HasSuffix(line, "===") {
+			section = strings.TrimSuffix(strings.TrimPrefix(line, "===BIZ_HOST:"), "===")
+			continue
+		}
+		switch section {
+		case "LISTEN":
+			if !strings.HasPrefix(line, "LP=") {
+				continue
+			}
+			parts := strings.SplitN(strings.TrimPrefix(line, "LP="), "|", 3)
+			if len(parts) < 2 {
+				continue
+			}
+			proto := strings.ToLower(strings.TrimSpace(parts[0]))
+			m := ssHostPortRe.FindStringSubmatch(strings.TrimSpace(parts[1]))
+			if len(m) != 3 {
+				continue
+			}
+			port, err := strconv.Atoi(m[2])
+			if err != nil || port <= 0 || port > 65535 {
+				continue
+			}
+			bindAddr := strings.Trim(strings.TrimSpace(m[1]), "[]")
+			if bindAddr == "*" {
+				bindAddr = "0.0.0.0"
+			}
+			procName := ""
+			pid := 0
+			if len(parts) == 3 {
+				if pm := ssProcPIDRe.FindStringSubmatch(parts[2]); len(pm) == 3 {
+					procName = pm[1]
+					pid, _ = strconv.Atoi(pm[2])
+				}
+			}
+			pub := isBindPublicExposed(bindAddr)
+			res.Listening = append(res.Listening, vault.ListeningPortStat{
+				Proto:         proto,
+				BindAddr:      bindAddr,
+				Port:          port,
+				PublicExposed: pub,
+				PID:           pid,
+				Process:       procName,
+			})
+
+		case "FIREWALL":
+			switch {
+			case strings.HasPrefix(line, "FW_BACKEND="):
+				res.FirewallBackend = strings.TrimSpace(strings.TrimPrefix(line, "FW_BACKEND="))
+			case strings.HasPrefix(line, "FW_RULE="):
+				rule := strings.TrimSpace(strings.TrimPrefix(line, "FW_RULE="))
+				if m := ufwPortRe.FindStringSubmatch(rule); len(m) >= 2 {
+					p1, _ := strconv.Atoi(m[1])
+					p2 := p1
+					if m[2] != "" {
+						p2, _ = strconv.Atoi(m[2])
+					}
+					if p1 > 0 && p2 >= p1 && p2-p1 <= 100 {
+						for p := p1; p <= p2; p++ {
+							res.FirewallAllowsPorts[p] = true
+						}
+					} else if p1 > 0 {
+						res.FirewallAllowsPorts[p1] = true
+					}
+				}
+			case strings.HasPrefix(line, "FWD_PORTS="):
+				for _, tok := range strings.Fields(strings.TrimPrefix(line, "FWD_PORTS=")) {
+					if idx := strings.IndexByte(tok, '/'); idx > 0 {
+						if p, err := strconv.Atoi(tok[:idx]); err == nil && p > 0 {
+							res.FirewallAllowsPorts[p] = true
+						}
+					}
+				}
+			case strings.HasPrefix(line, "FWD_SERVICES="):
+				for _, svc := range strings.Fields(strings.TrimPrefix(line, "FWD_SERVICES=")) {
+					switch strings.ToLower(svc) {
+					case "ssh":
+						res.FirewallAllowsPorts[22] = true
+					case "http":
+						res.FirewallAllowsPorts[80] = true
+					case "https":
+						res.FirewallAllowsPorts[443] = true
+					}
+				}
+			case strings.HasPrefix(line, "DOCKER_NAT="):
+				rule := strings.TrimPrefix(line, "DOCKER_NAT=")
+				if idx := strings.Index(rule, "--dport "); idx >= 0 {
+					rest := strings.Fields(rule[idx+len("--dport "):])
+					if len(rest) > 0 {
+						if p, err := strconv.Atoi(rest[0]); err == nil && p > 0 {
+							res.DockerNATPorts[p] = "iptables-DOCKER"
+						}
+					}
+				}
+			case strings.HasPrefix(line, "DOCKER_USER="):
+				rule := strings.TrimPrefix(line, "DOCKER_USER=")
+				if strings.Contains(rule, "DROP") || strings.Contains(rule, "REJECT") {
+					res.DockerUserHasRules = true
+				}
+			}
+
+		case "DOCKER":
+			if strings.HasPrefix(line, "DPS=") {
+				parts := strings.SplitN(strings.TrimPrefix(line, "DPS="), "|", 4)
+				if len(parts) == 4 {
+					cname := strings.TrimSpace(parts[1])
+					for _, m := range dockerPortRe.FindAllStringSubmatch(parts[3], -1) {
+						if len(m) >= 2 {
+							if hp, err := strconv.Atoi(m[1]); err == nil && hp > 0 {
+								dockerPortOwner[hp] = cname
+								res.DockerNATPorts[hp] = cname
+							}
+						}
+					}
+				}
+			} else if strings.HasPrefix(line, "DINS=") {
+				if finding, ok := parseDockerInspectSecurityLine(strings.TrimPrefix(line, "DINS=")); ok {
+					res.ContainerRisks = append(res.ContainerRisks, finding)
+				}
+			}
+
+		case "SSHD":
+			if strings.HasPrefix(line, "SSHD=") || strings.HasPrefix(line, "SSHD_STATIC=") {
+				res.SSHDPosture.Checked = true
+				kv := line[strings.IndexByte(line, '=')+1:]
+				parts := strings.SplitN(kv, "=", 2)
+				if len(parts) == 2 {
+					k, v := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+					switch k {
+					case "passwordauthentication":
+						res.SSHDPosture.PasswordAuth = v
+					case "kbdinteractiveauthentication", "challengeresponseauthentication":
+						if res.SSHDPosture.KbdInteractiveAuth == "" || v == "yes" {
+							res.SSHDPosture.KbdInteractiveAuth = v
+						}
+					case "permitrootlogin":
+						res.SSHDPosture.PermitRootLogin = v
+					case "permitemptypasswords":
+						res.SSHDPosture.PermitEmptyPasswords = v
+					}
+				}
+			}
+
+		case "PRIV_INV":
+			if strings.HasPrefix(line, "PI=") {
+				if f, ok := parsePrivilegeInversionLine(strings.TrimPrefix(line, "PI=")); ok {
+					res.PrivilegeInversions = append(res.PrivilegeInversions, f)
+				}
+			}
+
+		case "SYSTEMD_SANDBOX":
+			if strings.HasPrefix(line, "SVC_SB=") {
+				if f, ok := parseSystemdSandboxLine(strings.TrimPrefix(line, "SVC_SB=")); ok {
+					res.SystemdSandboxRisks = append(res.SystemdSandboxRisks, f)
+				}
+			}
+
+		case "TUNNEL_MESH":
+			switch {
+			case strings.HasPrefix(line, "TPROC="):
+				tp := strings.TrimSpace(strings.TrimPrefix(line, "TPROC="))
+				if len(tp) > 160 {
+					tp = tp[:160] + "..."
+				}
+				res.TunnelMesh.FRPProcesses = append(res.TunnelMesh.FRPProcesses, tp)
+			case strings.HasPrefix(line, "IP_FORWARD="):
+				res.TunnelMesh.IPForwardEnabled = strings.TrimSpace(strings.TrimPrefix(line, "IP_FORWARD=")) == "1"
+			case line == "TS_INSTALLED=1":
+				res.TunnelMesh.TailscaleInstalled = true
+			case line == "TS_RUNNING=1":
+				res.TunnelMesh.TailscaleRunning = true
+			case strings.HasPrefix(line, "TS_JSON="):
+				jline := strings.TrimSpace(strings.TrimPrefix(line, "TS_JSON="))
+				if strings.Contains(jline, `"ExitNodeOption": true`) {
+					res.TunnelMesh.ExitNodeAdvertised = true
+				}
+				if strings.Contains(jline, `"PrimaryRoutes"`) && !strings.Contains(jline, "null") && !strings.Contains(jline, "[]") {
+					res.TunnelMesh.AdvertisedSubnets = append(res.TunnelMesh.AdvertisedSubnets, jline)
+				}
+			}
+
+		case "WEBROOT":
+			if strings.HasPrefix(line, "WR_BAK=") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "WR_BAK="))
+				if p != "" {
+					res.WebrootFindings = append(res.WebrootFindings, vault.WebrootIOCFinding{
+						Path:     p,
+						Kind:     "backup_residue",
+						Detail:   "Web 可访问目录中残留敏感备份/环境文件，易被公开下载窃取数据与凭据",
+						Severity: "critical",
+					})
+				}
+			} else if strings.HasPrefix(line, "WR_RECENT=") {
+				p := strings.TrimSpace(strings.TrimPrefix(line, "WR_RECENT="))
+				if p != "" {
+					res.WebrootFindings = append(res.WebrootFindings, vault.WebrootIOCFinding{
+						Path:     p,
+						Kind:     "recent_script",
+						Detail:   "近 48 小时内发生修改的动态脚本文件，请核实是否为正常发布或疑似 WebShell 植入",
+						Severity: "warning",
+					})
+				}
+			}
+		}
+	}
+
+	// Merge container names into DockerNATPorts
+	for p, cname := range dockerPortOwner {
+		res.DockerNATPorts[p] = cname
+	}
+
+	// Evaluate sshd -T effective weaknesses
+	if res.SSHDPosture.Checked {
+		if res.SSHDPosture.PermitEmptyPasswords == "yes" {
+			res.SSHDPosture.WeakFindings = append(res.SSHDPosture.WeakFindings, "PermitEmptyPasswords=yes（允许空密码登录）")
+		}
+		if res.SSHDPosture.PasswordAuth == "yes" {
+			res.SSHDPosture.WeakFindings = append(res.SSHDPosture.WeakFindings, "PasswordAuthentication=yes（仍启用 SSH 密码认证）")
+		}
+		if res.SSHDPosture.KbdInteractiveAuth == "yes" {
+			res.SSHDPosture.WeakFindings = append(res.SSHDPosture.WeakFindings, "KbdInteractiveAuthentication=yes（仍启用键盘交互认证）")
+		}
+		if res.SSHDPosture.PermitRootLogin == "yes" && (res.SSHDPosture.PasswordAuth == "yes" || res.SSHDPosture.KbdInteractiveAuth == "yes") {
+			res.SSHDPosture.WeakFindings = append(res.SSHDPosture.WeakFindings, "PermitRootLogin=yes 且未禁密码认证")
+		}
+	}
+
+	return res
+}
+
+func isBindPublicExposed(bindAddr string) bool {
+	b := strings.Trim(strings.TrimSpace(bindAddr), "[]")
+	if b == "" || b == "0.0.0.0" || b == "::" || b == "*" {
+		return true
+	}
+	addr, err := netip.ParseAddr(b)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	// Tailscale CGNAT 100.64.0.0/10 & Docker bridge 172.16.0.0/12 are private overlay/bridge, not direct public internet
+	if cgnat, err := netip.ParsePrefix("100.64.0.0/10"); err == nil && cgnat.Contains(addr) {
+		return false
+	}
+	return !addr.IsPrivate()
+}
+
+func parsePrivilegeInversionLine(raw string) (vault.PrivilegeInversionFinding, bool) {
+	// Format: pathKind|pid|comm|path|owner|group|octalMode
+	parts := strings.SplitN(raw, "|", 7)
+	if len(parts) < 7 {
+		return vault.PrivilegeInversionFinding{}, false
+	}
+	pathKind := strings.TrimSpace(parts[0])
+	pid, _ := strconv.Atoi(strings.TrimSpace(parts[1]))
+	proc := strings.TrimSpace(parts[2])
+	targetPath := strings.TrimSpace(parts[3])
+	owner := strings.TrimSpace(parts[4])
+	group := strings.TrimSpace(parts[5])
+	modeStr := strings.TrimSpace(parts[6])
+
+	// Ignore harmless system temp or root-only safe files
+	if targetPath == "" || targetPath == "/" || targetPath == "/etc" || targetPath == "/var" || targetPath == "/usr" {
+		return vault.PrivilegeInversionFinding{}, false
+	}
+	modeVal, err := strconv.ParseUint(modeStr, 8, 32)
+	if err != nil {
+		return vault.PrivilegeInversionFinding{}, false
+	}
+
+	ownerNonRoot := owner != "" && owner != "root" && owner != "0"
+	groupNonRoot := group != "" && group != "root" && group != "0"
+	worldWritable := (modeVal & 0o002) != 0
+	groupWritableByNonRoot := (modeVal&0o020) != 0 && groupNonRoot
+	worldReadable := (modeVal & 0o004) != 0
+	stickyDir := pathKind == "parent_dir" && (modeVal&0o1000) != 0
+
+	writableByNonRoot := (ownerNonRoot || worldWritable || groupWritableByNonRoot) && !stickyDir
+	readableSensitiveConfig := pathKind == "config" && (worldReadable || ownerNonRoot) && isSensitiveConfigPath(targetPath)
+
+	if !writableByNonRoot && !readableSensitiveConfig {
+		return vault.PrivilegeInversionFinding{}, false
+	}
+
+	sev := "warning"
+	var reasons []string
+	if ownerNonRoot {
+		sev = "critical"
+		reasons = append(reasons, fmt.Sprintf("归属非 root 用户 %s:%s", owner, group))
+	}
+	if worldWritable {
+		sev = "critical"
+		reasons = append(reasons, fmt.Sprintf("权限 %s 允许任意用户写入", modeStr))
+	} else if groupWritableByNonRoot {
+		sev = "critical"
+		reasons = append(reasons, fmt.Sprintf("权限 %s 允许非 root 属组 (%s) 写入", modeStr, group))
+	}
+	if readableSensitiveConfig && !writableByNonRoot {
+		reasons = append(reasons, fmt.Sprintf("敏感配置权限 %s 允许其他低权用户读取凭据（建议收敛为 0600/0640）", modeStr))
+	}
+
+	return vault.PrivilegeInversionFinding{
+		PID:               pid,
+		Process:           proc,
+		PathKind:          pathKind,
+		Path:              targetPath,
+		Owner:             owner + ":" + group,
+		Mode:              modeStr,
+		WritableByNonRoot: writableByNonRoot,
+		ReadableByOther:   worldReadable,
+		Severity:          sev,
+		Detail:            fmt.Sprintf("root 进程 %s (PID %d) 关联的 %s (%s) %s", proc, pid, pathKind, targetPath, strings.Join(reasons, "，")),
+	}, true
+}
+
+func isSensitiveConfigPath(p string) bool {
+	low := strings.ToLower(p)
+	for _, kw := range []string{"frps", "frpc", ".env", "secret", "token", "passwd", "key", "traefik", "caddy", "redis", "mysql", "postgres", "mongo"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDockerInspectSecurityLine(raw string) (vault.ContainerSecurityFinding, bool) {
+	// Format: id|name|image|privileged|netMode|pidMode|user|memory|pidsLimit|binds|mounts
+	parts := strings.SplitN(raw, "|", 11)
+	if len(parts) < 10 {
+		return vault.ContainerSecurityFinding{}, false
+	}
+	cid := strings.TrimSpace(parts[0])
+	if len(cid) > 12 {
+		cid = cid[:12]
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(parts[1]), "/")
+	image := strings.TrimSpace(parts[2])
+	privileged := strings.EqualFold(strings.TrimSpace(parts[3]), "true")
+	netMode := strings.ToLower(strings.TrimSpace(parts[4]))
+	pidMode := strings.ToLower(strings.TrimSpace(parts[5]))
+	user := strings.TrimSpace(parts[6])
+	memLimit, _ := strconv.ParseInt(strings.TrimSpace(parts[7]), 10, 64)
+	pidsLimit, _ := strconv.ParseInt(strings.TrimSpace(parts[8]), 10, 64)
+	binds := strings.ToLower(parts[9])
+	mounts := ""
+	if len(parts) > 10 {
+		mounts = strings.ToLower(parts[10])
+	}
+
+	sockMounted := strings.Contains(binds, "docker.sock") || strings.Contains(mounts, "docker.sock")
+	hostNet := netMode == "host"
+	hostPID := pidMode == "host"
+	runsAsRoot := user == "" || user == "0" || strings.EqualFold(user, "root") || strings.HasPrefix(user, "0:")
+	noMem := memLimit <= 0
+	noPID := pidsLimit <= 0
+
+	var issues []string
+	sev := "warning"
+	if privileged {
+		sev = "critical"
+		issues = append(issues, "启用 --privileged 特权容器（等同宿主机 root）")
+	}
+	if sockMounted {
+		sev = "critical"
+		issues = append(issues, "挂载宿主机 docker.sock（容器逃逸即可接管整机）")
+	}
+	if hostNet {
+		issues = append(issues, "使用 hostNetwork 共享宿主机网络命名空间")
+	}
+	if hostPID {
+		sev = "critical"
+		issues = append(issues, "使用 hostPID 共享宿主机进程空间")
+	}
+	if noMem {
+		issues = append(issues, "未设置内存上限（易被攻击 OOM 拖垮宿主机）")
+	}
+	if noPID {
+		issues = append(issues, "未设置 PID 数量上限（防 Fork 炸弹不足）")
+	}
+	if len(issues) == 0 {
+		return vault.ContainerSecurityFinding{}, false
+	}
+
+	return vault.ContainerSecurityFinding{
+		ContainerID:       cid,
+		Name:              name,
+		Image:             image,
+		Privileged:        privileged,
+		DockerSockMounted: sockMounted,
+		HostNetwork:       hostNet,
+		HostPID:           hostPID,
+		RunsAsRoot:        runsAsRoot,
+		NoMemLimit:        noMem,
+		NoPIDLimit:        noPID,
+		Issues:            issues,
+		Severity:          sev,
+	}, true
+}
+
+func parseSystemdSandboxLine(raw string) (vault.SystemdSandboxFinding, bool) {
+	// Format: svc|User=...|NoNewPrivileges=...|ProtectSystem=...|PrivateTmp=...|ProtectHome=...
+	parts := strings.Split(raw, "|")
+	if len(parts) < 2 {
+		return vault.SystemdSandboxFinding{}, false
+	}
+	unit := strings.TrimSpace(parts[0])
+	kv := make(map[string]string)
+	for _, p := range parts[1:] {
+		if idx := strings.IndexByte(p, '='); idx > 0 {
+			kv[strings.TrimSpace(p[:idx])] = strings.TrimSpace(p[idx+1:])
+		}
+	}
+	user := kv["User"]
+	if user == "" {
+		user = "root"
+	}
+	var missing []string
+	if user == "root" || user == "0" {
+		missing = append(missing, "以 root 运行（建议独立低权系统账号）")
+	}
+	if !strings.EqualFold(kv["NoNewPrivileges"], "yes") {
+		missing = append(missing, "缺少 NoNewPrivileges=yes")
+	}
+	if kv["ProtectSystem"] == "" || strings.EqualFold(kv["ProtectSystem"], "no") {
+		missing = append(missing, "缺少 ProtectSystem=strict/full")
+	}
+	if !strings.EqualFold(kv["PrivateTmp"], "yes") {
+		missing = append(missing, "缺少 PrivateTmp=yes")
+	}
+	if len(missing) == 0 {
+		return vault.SystemdSandboxFinding{}, false
+	}
+	return vault.SystemdSandboxFinding{
+		Unit:               unit,
+		User:               user,
+		MissingProtections: missing,
+		Detail:             fmt.Sprintf("服务 %s (运行用户 %s) 缺少沙箱加固：%s", unit, user, strings.Join(missing, "、")),
+	}, true
+}
+
+// BuildHostDefenseSnapshot synthesizes Pillar 1, 2, 5, 6, 7, 8/9 host findings from Inside-Out raw telemetry,
+// Outside-In blackhole/TCP probes, and registered business assets hosted on this server.
+func BuildHostDefenseSnapshot(
+	srv vault.ServerView,
+	raw HostAuditRawData,
+	blackhole vault.HostBlackhole443Result,
+	publicPortReachable map[int]string,
+	publicProbeVantage string,
+	hostedAssets []vault.BusinessAsset,
+	durationMs int64,
+	now time.Time,
+) (*vault.HostDefenseSnapshot, []vault.BusinessSecurityEvent) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	// Build expected public ports allowlist for this server
+	expectedPublic := map[int]bool{
+		srv.Port: true,
+		22:       true,
+		80:       true,
+		443:      true,
+	}
+	for _, a := range hostedAssets {
+		for _, p := range a.ExpectedPublicPorts {
+			expectedPublic[p] = true
+		}
+		if a.Kind == vault.BusinessKindTunnelMesh && a.TunnelControlPort > 0 {
+			expectedPublic[a.TunnelControlPort] = true
+		}
+	}
+
+	// 1. Pillar 2: Four-Way Network Boundary Reconciliation
+	seenPort := make(map[string]bool)
+	var boundary []vault.NetworkBoundaryEntry
+	var localHighRisk []vault.LocalListenerItem
+	hasPublicWeb := false
+	var publicWebIndicators []string
+	hasTunnelServer := false
+
+	for _, a := range hostedAssets {
+		if a.Kind == vault.BusinessKindWebAPI || a.Kind == vault.BusinessKindCMSEdge || a.Kind == vault.BusinessKindNewAPI {
+			hasPublicWeb = true
+			publicWebIndicators = append(publicWebIndicators, fmt.Sprintf("%s (%s)", a.Name, a.Kind))
+		}
+		if a.Kind == vault.BusinessKindTunnelMesh {
+			hasTunnelServer = true
+		}
+	}
+
+	for _, lp := range raw.Listening {
+		if strings.HasPrefix(lp.Proto, "udp") && lp.Port >= 32768 {
+			continue
+		}
+		if (lp.Port == 80 || lp.Port == 443) && lp.PublicExposed {
+			hasPublicWeb = true
+			if len(publicWebIndicators) == 0 {
+				publicWebIndicators = append(publicWebIndicators, fmt.Sprintf("公网监听 :%d (%s)", lp.Port, lp.Process))
+			}
+		}
+		if strings.Contains(strings.ToLower(lp.Process), "frps") {
+			hasTunnelServer = true
+		}
+
+		// Record high-risk local/internal listeners for Pillar 5 Co-location SSRF Matrix
+		if info, isHigh := highRiskInternalPorts[lp.Port]; isHigh {
+			localHighRisk = append(localHighRisk, vault.LocalListenerItem{
+				Port:          lp.Port,
+				BindAddr:      lp.BindAddr,
+				Process:       lp.Process,
+				Category:      info.category,
+				ServiceLabel:  info.label,
+				PublicExposed: lp.PublicExposed,
+			})
+		} else if strings.Contains(strings.ToLower(lp.Process), "frps") && lp.Port != 7000 {
+			localHighRisk = append(localHighRisk, vault.LocalListenerItem{
+				Port:          lp.Port,
+				BindAddr:      lp.BindAddr,
+				Process:       lp.Process,
+				Category:      "tunnel",
+				ServiceLabel:  fmt.Sprintf("FRP 隧道映射口 :%d", lp.Port),
+				PublicExposed: lp.PublicExposed,
+			})
+		}
+
+		key := fmt.Sprintf("%s|%d|%s", lp.Proto, lp.Port, lp.BindAddr)
+		if seenPort[key] {
+			continue
+		}
+		seenPort[key] = true
+
+		dockerContainer, isDockerNAT := raw.DockerNATPorts[lp.Port]
+		if !lp.PublicExposed && !isDockerNAT {
+			continue
+		}
+
+		fwAllows := "unknown"
+		if raw.FirewallBackend == "ufw" || raw.FirewallBackend == "firewalld" {
+			if raw.FirewallAllowsPorts[lp.Port] {
+				fwAllows = "allow"
+			} else {
+				fwAllows = "deny"
+			}
+		} else if raw.FirewallBackend == "none" {
+			fwAllows = "allow"
+		}
+
+		pubReach := publicPortReachable[lp.Port]
+		if pubReach == "" {
+			pubReach = "unchecked"
+		}
+
+		bypassFW := isDockerNAT && fwAllows == "deny" && !raw.DockerUserHasRules
+		_, isHighRiskPort := highRiskInternalPorts[lp.Port]
+		expAllowed := expectedPublic[lp.Port]
+
+		label := lp.Process
+		if info, ok := highRiskInternalPorts[lp.Port]; ok {
+			label = info.label
+		}
+		if label == "" {
+			label = fmt.Sprintf("端口 %d", lp.Port)
+		}
+
+		risk := "safe"
+		var summaryParts []string
+		if bypassFW {
+			risk = "critical"
+			summaryParts = append(summaryParts, fmt.Sprintf("Docker NAT (%s) 绕过 %s 防火墙直出公网", dockerContainer, raw.FirewallBackend))
+		}
+		if isHighRiskPort && (pubReach == "open" || bypassFW || (lp.PublicExposed && fwAllows != "deny")) {
+			risk = "critical"
+			summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 直接暴露公网", label))
+		} else if pubReach == "open" && !expAllowed {
+			risk = "warning"
+			summaryParts = append(summaryParts, "公网实测可达但不在预期暴露白名单中")
+		} else if pubReach == "open" && fwAllows == "deny" {
+			risk = "critical"
+			summaryParts = append(summaryParts, "宿主机防火墙显示拒绝，但公网实测仍可直接连通（存在绕过或云安全组/规则不一致）")
+		}
+
+		boundary = append(boundary, vault.NetworkBoundaryEntry{
+			Proto:              lp.Proto,
+			Port:               lp.Port,
+			BindAddr:           lp.BindAddr,
+			Process:            lp.Process,
+			PID:                lp.PID,
+			ServiceLabel:       label,
+			Listening:          true,
+			FirewallBackend:    raw.FirewallBackend,
+			FirewallAllows:     fwAllows,
+			DockerNATExposed:   isDockerNAT,
+			DockerContainer:    dockerContainer,
+			PublicReachable:    pubReach,
+			PublicProbeVantage: publicProbeVantage,
+			ExpectedAllowed:    expAllowed,
+			BypassFirewall:     bypassFW,
+			RiskLevel:          risk,
+			Summary:            strings.Join(summaryParts, "；"),
+		})
+	}
+
+	// 2. Pillar 5: Co-location SSRF Jump-Host Risk Matrix
+	ssrfMatrix := vault.HostSSRFRiskMatrix{
+		HasPublicWebExposure:   hasPublicWeb,
+		PublicWebIndicators:    publicWebIndicators,
+		LocalHighRiskListeners: localHighRisk,
+		HasTunnelServer:        hasTunnelServer,
+		RiskLevel:              "safe",
+	}
+	if hasPublicWeb && len(localHighRisk) > 0 {
+		hasTunnelOrDockerAPI := false
+		for _, item := range localHighRisk {
+			if item.Category == "tunnel" || item.Category == "docker_api" {
+				hasTunnelOrDockerAPI = true
+				break
+			}
+		}
+		if hasTunnelOrDockerAPI || hasTunnelServer {
+			ssrfMatrix.RiskLevel = "critical"
+			ssrfMatrix.Summary = fmt.Sprintf("同机共驻高危跳板：公网 Web/业务与 %d 个本机高敏/穿透监听口共处同一网络命名空间，一旦发生 SSRF 可直接穿透内网或接管容器", len(localHighRisk))
+		} else {
+			ssrfMatrix.RiskLevel = "warning"
+			ssrfMatrix.Summary = fmt.Sprintf("同机存在公网 Web 业务与 %d 个本机数据库/管理监听口，需确保应用出网限制已封禁回环与私有网段", len(localHighRisk))
+		}
+	}
+
+	// 3. Generate deterministic host-level events & compute DefenseScore
+	snap := &vault.HostDefenseSnapshot{
+		ServerID:            srv.ID,
+		ServerName:          srv.Name,
+		ServerHost:          srv.Host,
+		CollectedAt:         now,
+		DurationMs:          durationMs,
+		Reachable:           true,
+		DefenseScore:        100,
+		RiskLevel:           vault.BusinessThreatSafe,
+		Blackhole443:        blackhole,
+		NetworkBoundary:     boundary,
+		SSRFRisk:            ssrfMatrix,
+		PrivilegeInversions: raw.PrivilegeInversions,
+		SSHDPosture:         raw.SSHDPosture,
+		ContainerRisks:      raw.ContainerRisks,
+		SystemdSandboxRisks: raw.SystemdSandboxRisks,
+		TunnelMesh:          raw.TunnelMesh,
+		WebrootFindings:     raw.WebrootFindings,
+	}
+
+	var events []vault.BusinessSecurityEvent
+	addHostEvent := func(ruleKind, cat, ruleName string, sev vault.AlertSeverity, title, summary, metric, dataSource, choke, hint string, ports []int, samples []string) {
+		ev := vault.BusinessSecurityEvent{
+			DedupKey:        fmt.Sprintf("bizhost|%s|%s", srv.ID, ruleKind),
+			Scope:           "host",
+			Layer:           "inside_out",
+			ServerID:        srv.ID,
+			ServerName:      srv.Name,
+			Category:        cat,
+			RuleKind:        ruleKind,
+			RuleName:        ruleName,
+			Severity:        sev,
+			Status:          vault.AlertStatusFiring,
+			Title:           title,
+			Summary:         summary,
+			MetricText:      metric,
+			DataSource:      dataSource,
+			ChokePoint:      choke,
+			RemediationHint: hint,
+			TargetPorts:     ports,
+			HitCount:        1,
+			EvidenceSamples: samples,
+			FirstSeenAt:     now,
+			LastSeenAt:      now,
+		}
+		if ruleKind == "biz_443_blackhole_missing" {
+			ev.Layer = "outside_in"
+		} else if ruleKind == "biz_docker_bypass_firewall" || ruleKind == "biz_fourway_boundary_drift" {
+			ev.Layer = "cross_layer"
+		}
+		events = append(events, ev)
+		snap.ActiveIssueCount++
+		if sev == vault.SeverityCritical {
+			snap.CriticalCount++
+			snap.DefenseScore -= 22
+		} else {
+			snap.WarningCount++
+			snap.DefenseScore -= 10
+		}
+	}
+
+	// Event: Pillar 1 - 443 Blackhole missing
+	if blackhole.Status == "leaked" {
+		addHostEvent(
+			"biz_443_blackhole_missing", "anti_osint",
+			"公网 IP :443 缺失默认黑洞", vault.SeverityWarning,
+			"公网 IP:443 无/随机 SNI 泄露默认证书或指纹",
+			blackhole.Detail,
+			fmt.Sprintf("%d 个泄露 SAN", len(blackhole.LeakedSANs)),
+			"outside_in_443",
+			"在 Nginx/Caddy 配置 default_server 443 黑洞（ssl_reject_handshake on / return 444）",
+			"添加监听 443 default_server 的空站点并启用 ssl_reject_handshake on，拒绝非合法 SNI 握手。",
+			[]int{443}, blackhole.LeakedSANs,
+		)
+	}
+
+	// Event: Pillar 2 - Docker bypassing firewall & internal ports public & 4-way drift
+	var dockerBypassPorts, internalPublicPorts, driftPorts []int
+	var dockerSamples, internalSamples, driftSamples []string
+	for _, nb := range boundary {
+		if nb.BypassFirewall {
+			dockerBypassPorts = append(dockerBypassPorts, nb.Port)
+			dockerSamples = append(dockerSamples, fmt.Sprintf(":%d (%s) 绕过 %s", nb.Port, nb.DockerContainer, nb.FirewallBackend))
+		}
+		if _, isHigh := highRiskInternalPorts[nb.Port]; isHigh && nb.RiskLevel == "critical" {
+			internalPublicPorts = append(internalPublicPorts, nb.Port)
+			internalSamples = append(internalSamples, fmt.Sprintf("%s:%d (%s, 公网=%s)", nb.BindAddr, nb.Port, nb.ServiceLabel, nb.PublicReachable))
+		} else if nb.RiskLevel != "safe" && !nb.BypassFirewall {
+			driftPorts = append(driftPorts, nb.Port)
+			driftSamples = append(driftSamples, fmt.Sprintf(":%d %s (%s)", nb.Port, nb.Process, nb.Summary))
+		}
+	}
+	if len(dockerBypassPorts) > 0 {
+		addHostEvent(
+			"biz_docker_bypass_firewall", "network_boundary",
+			"Docker NAT 绕过宿主机防火墙", vault.SeverityCritical,
+			fmt.Sprintf("检测到 %d 个容器端口绕过宿主机防火墙直出公网", len(dockerBypassPorts)),
+			strings.Join(dockerSamples, "；"),
+			fmt.Sprintf("%d 端口绕过", len(dockerBypassPorts)),
+			"fourway_reconcile",
+			"将容器端口映射改为 127.0.0.1:<port>:<port> 或在 DOCKER-USER 链配置默认拒绝策略",
+			"核查 docker-compose ports 绑定地址，避免对数据库/内部 API 使用 0.0.0.0 发布。",
+			dockerBypassPorts, dockerSamples,
+		)
+	}
+	if len(internalPublicPorts) > 0 {
+		addHostEvent(
+			"biz_internal_port_public", "network_boundary",
+			"数据库 / 内部高敏端口公网暴露", vault.SeverityCritical,
+			fmt.Sprintf("检测到 %d 个高敏内部服务端口公网暴露", len(internalPublicPorts)),
+			strings.Join(internalSamples, "；"),
+			fmt.Sprintf("%d 个高危口", len(internalPublicPorts)),
+			"fourway_reconcile",
+			"将数据库/Redis/Docker API/面板绑定收敛至 127.0.0.1 或私有内网",
+			"修改服务 bind 配置与云安全组，禁止内部基础设施对 0.0.0.0 公网开放。",
+			internalPublicPorts, internalSamples,
+		)
+	}
+	if len(driftPorts) > 0 {
+		addHostEvent(
+			"biz_fourway_boundary_drift", "network_boundary",
+			"四方网络边界对账不一致", vault.SeverityWarning,
+			fmt.Sprintf("发现 %d 个端口存在防火墙/白名单/公网实测口径偏差", len(driftPorts)),
+			strings.Join(driftSamples, "；"),
+			fmt.Sprintf("%d 项偏差", len(driftPorts)),
+			"fourway_reconcile",
+			"核对云安全组、宿主机防火墙与业务预期公开端口白名单",
+			"清理非预期暴露端口，或将合法公开端口登记至对应业务的预期公开端口白名单。",
+			driftPorts, driftSamples,
+		)
+	}
+
+	// Event: Pillar 5 - Co-location SSRF jump-host risk
+	if ssrfMatrix.RiskLevel != "safe" {
+		sev := vault.SeverityWarning
+		if ssrfMatrix.RiskLevel == "critical" {
+			sev = vault.SeverityCritical
+		}
+		var ssrfPorts []int
+		var ssrfSamples []string
+		for _, l := range localHighRisk {
+			ssrfPorts = append(ssrfPorts, l.Port)
+			ssrfSamples = append(ssrfSamples, fmt.Sprintf("%s:%d (%s)", l.BindAddr, l.Port, l.ServiceLabel))
+		}
+		addHostEvent(
+			"biz_ssrf_colocation_jump", "ssrf_colocation",
+			"同机共驻潜在本地 SSRF 跳板风险", sev,
+			"公网 Web 业务与本机高敏/穿透端口共驻同一主机",
+			ssrfMatrix.Summary,
+			fmt.Sprintf("%d 个本机跳板口", len(localHighRisk)),
+			"ssrf_colocation_matrix",
+			"停用多余穿透监听与本机面板，将高风险公网 Web/CMS 与隧道服务端拆机隔离",
+			"在应用出网侧封禁 127.0.0.0/8、RFC1918、169.254.169.254，并关闭未使用的本地穿透映射。",
+			ssrfPorts, ssrfSamples,
+		)
+	}
+
+	// Event: Pillar 7 - Privilege inversion
+	if len(raw.PrivilegeInversions) > 0 {
+		sev := vault.SeverityWarning
+		var samples []string
+		for _, pi := range raw.PrivilegeInversions {
+			if pi.Severity == "critical" {
+				sev = vault.SeverityCritical
+			}
+			samples = append(samples, pi.Detail)
+		}
+		addHostEvent(
+			"biz_privilege_inversion", "host_privilege",
+			"高危权限倒挂检测", sev,
+			fmt.Sprintf("检测到 %d 处 root 进程文件/配置权限倒挂", len(raw.PrivilegeInversions)),
+			strings.Join(samples[:min(3, len(samples))], "；"),
+			fmt.Sprintf("%d 处倒挂", len(raw.PrivilegeInversions)),
+			"host_priv_audit",
+			"立即将 root 进程二进制、配置与父目录属主改为 root:root，敏感配置收敛至 0600/0640",
+			"对监听 >1024 端口的守护进程改为专用低权系统账号运行并配置 systemd 沙箱。",
+			nil, samples[:min(6, len(samples))],
+		)
+	}
+
+	// Event: Pillar 7 - sshd -T effective weak auth
+	if len(raw.SSHDPosture.WeakFindings) > 0 {
+		sev := vault.SeverityWarning
+		if raw.SSHDPosture.PermitEmptyPasswords == "yes" ||
+			(raw.SSHDPosture.PermitRootLogin == "yes" && raw.SSHDPosture.PasswordAuth == "yes") {
+			sev = vault.SeverityCritical
+		}
+		addHostEvent(
+			"biz_sshd_effective_weak", "host_privilege",
+			"SSH 生效配置（sshd -T）弱认证告警", sev,
+			"sshd -T 最终生效配置仍允许密码/键盘交互认证",
+			strings.Join(raw.SSHDPosture.WeakFindings, "；"),
+			fmt.Sprintf("%d 项弱配置", len(raw.SSHDPosture.WeakFindings)),
+			"sshd_effective",
+			"排查 /etc/ssh/sshd_config.d/*.conf 覆盖项并强制关闭 PasswordAuthentication 与 KbdInteractiveAuthentication",
+			"确认公钥登录正常后禁用密码认证，执行 sshd -t 预检后再优雅重载 sshd。",
+			[]int{srv.Port}, raw.SSHDPosture.WeakFindings,
+		)
+	}
+
+	// Event: Pillar 7 - Container security baseline
+	if len(raw.ContainerRisks) > 0 {
+		sev := vault.SeverityWarning
+		var samples []string
+		for _, cr := range raw.ContainerRisks {
+			if cr.Severity == "critical" {
+				sev = vault.SeverityCritical
+			}
+			samples = append(samples, fmt.Sprintf("%s: %s", cr.Name, strings.Join(cr.Issues, "、")))
+		}
+		addHostEvent(
+			"biz_container_security_baseline", "host_privilege",
+			"容器安全基线与资源隔离风险", sev,
+			fmt.Sprintf("检测到 %d 个运行容器存在高危特权或缺少资源限制", len(raw.ContainerRisks)),
+			strings.Join(samples[:min(3, len(samples))], "；"),
+			fmt.Sprintf("%d 个容器", len(raw.ContainerRisks)),
+			"docker_inspect",
+			"移除 --privileged / docker.sock 挂载并为所有容器配置 mem_limit 与 pids_limit",
+			"遵循最小权限容器规范，避免单容器失陷或遭打爆拖垮整台宿主机。",
+			nil, samples[:min(6, len(samples))],
+		)
+	}
+
+	// Event: Pillar 7 - Systemd sandbox missing
+	if len(raw.SystemdSandboxRisks) > 0 {
+		var samples []string
+		for _, sb := range raw.SystemdSandboxRisks {
+			samples = append(samples, sb.Detail)
+		}
+		addHostEvent(
+			"biz_systemd_sandbox_missing", "host_privilege",
+			"守护进程缺少降权或 systemd 沙箱约束", vault.SeverityWarning,
+			fmt.Sprintf("%d 个非特权守护服务仍以 root 运行或缺少 systemd 沙箱", len(raw.SystemdSandboxRisks)),
+			strings.Join(samples[:min(3, len(samples))], "；"),
+			fmt.Sprintf("%d 个服务", len(raw.SystemdSandboxRisks)),
+			"systemd_sandbox",
+			"为服务配置独立无登录系统账号，并开启 NoNewPrivileges=yes、ProtectSystem=strict、PrivateTmp=yes",
+			"使用 systemd drop-in override 为业务守护进程启用最小沙箱边界。",
+			nil, samples[:min(5, len(samples))],
+		)
+	}
+
+	// Event: Pillar 6 - Tailscale / Mesh route drift on host
+	if raw.TunnelMesh.TailscaleRunning && (raw.TunnelMesh.ExitNodeAdvertised || len(raw.TunnelMesh.AdvertisedSubnets) > 0) {
+		var reasons []string
+		if raw.TunnelMesh.ExitNodeAdvertised {
+			reasons = append(reasons, "已发布 Exit Node 出口节点")
+		}
+		if len(raw.TunnelMesh.AdvertisedSubnets) > 0 {
+			reasons = append(reasons, fmt.Sprintf("发布子网路由 (%d 项)", len(raw.TunnelMesh.AdvertisedSubnets)))
+		}
+		if raw.TunnelMesh.IPForwardEnabled {
+			reasons = append(reasons, "内核 ip_forward=1")
+		}
+		raw.TunnelMesh.RouteAnomalies = reasons
+		snap.TunnelMesh = raw.TunnelMesh
+		addHostEvent(
+			"biz_mesh_route_drift", "tunnel_mesh",
+			"虚拟组网路由 / Exit Node 暴露检测", vault.SeverityWarning,
+			"检测到 Tailscale 节点对外发布子网路由或 Exit Node",
+			strings.Join(reasons, "；"),
+			fmt.Sprintf("%d 项路由信号", len(reasons)),
+			"host_mesh_audit",
+			"核对是否确需发布 Subnet Route / Exit Node，非必要请关闭并收敛 ACL 标签权限",
+			"执行 tailscale set --advertise-exit-node=false --advertise-routes= 并核查虚拟内网路由表。",
+			nil, reasons,
+		)
+	}
+
+	// Event: Pillar 8/9 - Webroot backup residue / recent suspicious scripts
+	if len(raw.WebrootFindings) > 0 {
+		sev := vault.SeverityWarning
+		var samples []string
+		for _, wf := range raw.WebrootFindings {
+			if wf.Severity == "critical" {
+				sev = vault.SeverityCritical
+			}
+			samples = append(samples, fmt.Sprintf("[%s] %s", wf.Kind, wf.Path))
+		}
+		addHostEvent(
+			"biz_webroot_ioc_or_backup", "ioc_attack",
+			"Web 目录备份残留或近期可疑脚本变更", sev,
+			fmt.Sprintf("Web 目录检出 %d 项备份残留或近期动态脚本变动", len(raw.WebrootFindings)),
+			strings.Join(samples[:min(3, len(samples))], "；"),
+			fmt.Sprintf("%d 项异常", len(raw.WebrootFindings)),
+			"webroot_ioc",
+			"立刻移出 Web 公开目录中的 .sql/.tar.gz/.bak/.env 备份文件并核验近期改动脚本",
+			"数据库备份应落盘至独立受限目录或异机只读拉取，严禁存放于 Web 根目录。",
+			nil, samples[:min(6, len(samples))],
+		)
+	}
+
+	if snap.DefenseScore < 0 {
+		snap.DefenseScore = 0
+	}
+	switch {
+	case snap.CriticalCount > 0 || snap.DefenseScore < 45:
+		snap.RiskLevel = vault.BusinessThreatCritical
+	case snap.WarningCount > 0 || snap.DefenseScore < 80:
+		snap.RiskLevel = vault.BusinessThreatElevated
+	default:
+		snap.RiskLevel = vault.BusinessThreatSafe
+	}
+
+	return snap, events
+}

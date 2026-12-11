@@ -90,6 +90,9 @@ func buildRuleCategoryIndex() map[string]string {
 
 // RuleCategoryForKind returns the canonical category key for a monitoring rule kind.
 func RuleCategoryForKind(kind string) string {
+	if strings.HasPrefix(kind, "biz_") {
+		return "business"
+	}
 	if strings.HasPrefix(kind, "newapi_") {
 		return "newapi"
 	}
@@ -1998,6 +2001,94 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 				Label:       "统计最近反代或防火墙高频来源 IP",
 				Description: "只读查看实时连接数 Top 15 来源 IP",
 				Command:     "ss -ntu state established | awk 'NR>1 {print $5}' | sed 's/:[0-9]*$//' | sort | uniq -c | sort -nr | head -n 15",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_443_blackhole_missing", "biz_cert_san_cross_group", "biz_cdn_origin_bypass", "biz_retired_resurrected":
+		adv.Summary = "反 OSINT / 资产隔离防线检出异常，可能导致源站 IP 或跨敏感度业务拓扑被串联暴露"
+		adv.RootCause = fallbackStr(al.Detail, "公网 IP:443 缺默认黑洞、证书 SAN 跨组混签、CDN 源站可直连或已退役资产异常存活。")
+		adv.Steps = []string{
+			"前往左侧「业务监控」核对 443 黑洞、证书 SAN 混签列表与源站直连实测结果",
+			"在 Nginx/Caddy 为 443 配置 default_server + ssl_reject_handshake on 拒绝无 SNI/随机 SNI 握手",
+			"套 CDN 的业务在源站防火墙仅放行 CDN 回源网段或开启 Authenticated Origin Pulls，并彻底下线退役资产",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "检查反代 443 default_server 黑洞配置",
+				Description: "只读检索生效 Nginx 配置中的 443 default_server 与 ssl_reject_handshake",
+				Command:     "nginx -T 2>/dev/null | grep -nE 'listen.*443|default_server|ssl_reject_handshake|return 444' | head -n 40 || true",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_docker_bypass_firewall", "biz_internal_port_public", "biz_fourway_boundary_drift":
+		adv.Summary = "四方网络边界对账检出高危暴露或 Docker NAT 绕过宿主机防火墙"
+		adv.RootCause = fallbackStr(al.Detail, "容器发布 0.0.0.0 端口绕过 UFW/firewalld，或内部高敏端口公网可达。")
+		adv.Steps = []string{
+			"在「业务监控 → 主机纵深边界」核对监听端口 × 防火墙 × Docker NAT × 公网实测四方矩阵",
+			"将数据库/Redis/内部服务容器端口绑定改为 127.0.0.1:<port>:<port> 或撤除宿主机端口映射",
+			"检查 iptables DOCKER-USER 链与云安全组入站白名单",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "核对 Docker NAT 转发与 UFW 规则",
+				Description: "只读查看 DOCKER NAT 链、DOCKER-USER 链及宿主机监听口",
+				Command:     "iptables -t nat -S DOCKER 2>/dev/null | head -n 40; echo '--- DOCKER-USER ---'; iptables -S DOCKER-USER 2>/dev/null; echo '--- LISTEN ---'; ss -tulnp | head -n 40",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_privilege_inversion", "biz_sshd_effective_weak", "biz_container_security_baseline", "biz_systemd_sandbox_missing":
+		adv.Summary = "主机权限边界或容器/守护进程隔离基线存在高危提权风险"
+		adv.RootCause = fallbackStr(al.Detail, "存在 UID=0 进程配置/程序权限倒挂、sshd -T 弱认证生效、容器特权挂载或守护服务缺少 systemd 沙箱。")
+		adv.Steps = []string{
+			"立即修正权限倒挂文件的属主为 root:root，敏感配置权限收紧为 0600/0640",
+			"执行 sshd -T 核查 drop-in 配置覆盖项，彻底禁用密码与键盘交互认证",
+			"移除容器 --privileged / docker.sock 挂载并补充内存与 PID 限额",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "核查 sshd -T 生效认证参数与高危容器",
+				Description: "只读确认 SSH 生效配置与特权容器参数",
+				Command:     "sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|permitemptypasswords) ' || true; docker ps -q 2>/dev/null | xargs -r docker inspect --format '{{.Name}} priv={{.HostConfig.Privileged}} net={{.HostConfig.NetworkMode}} mem={{.HostConfig.Memory}}' 2>/dev/null || true",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_ssrf_colocation_jump", "biz_tunnel_crypto_missing", "biz_tunnel_policy_or_zombie", "biz_mesh_route_drift":
+		adv.Summary = "检测到跨界跳板风险（同机 SSRF 共驻、内网穿透明文/僵尸代理或虚拟组网路由漂移）"
+		adv.RootCause = fallbackStr(al.Detail, "公网 Web 与本机高敏/穿透监听共驻，或 FRP/Tailscale 存在加密/白名单/僵尸映射/路由风险。")
+		adv.Steps = []string{
+			"清理本地已停服却仍挂载的僵尸穿透映射，并停用多余面板监听",
+			"FRP 服务端强制 transport.tls.force=true、配置 allowPorts，客户端逐代理开启 useEncryption=true",
+			"检查 Tailscale Subnet Route / Exit Node 与内核 ip_forward 是否存在非预期漂移",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "检查本机高敏/隧道监听与 Tailscale 状态",
+				Description: "只读盘点本机回环/穿透监听口与虚拟组网状态",
+				Command:     "ss -tulnp | grep -E '(frp|3306|5432|6379|27017|2375|7000|7500|8888|9999)' || true; tailscale status 2>/dev/null | head -n 25 || true",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_tls_weak_or_0rtt", "biz_http_cleartext_open", "biz_gateway_bypass_risk", "biz_gateway_xff_spoof",
+		"biz_private_admin_exposed", "biz_cms_hardening_risk", "biz_error_stacktrace_leak", "biz_webroot_ioc_or_backup",
+		"biz_site_down", "biz_site_slow", "biz_tls_expiring", "biz_runtime_down",
+		"biz_log_bruteforce_or_scan", "biz_log_cc_or_5xx", "biz_attack_chain_detected":
+		adv.Summary = "业务监控纵深防线或跨层攻击链合成触发告警，请优先按「最优阻断点 (Choke Point)」实施收敛加固"
+		adv.RootCause = fallbackStr(al.Detail, "业务端点可用性、网关解析一致性、私有管理面防护或跨层攻击链检测到高危风险。")
+		adv.Steps = []string{
+			"前往左侧「业务监控」查看完整攻击链路径、最优阻断点建议与脱敏证据样本",
+			"对私有管理面启用 Zero Trust / mTLS / MFA 与严格限流，边缘反代强制覆写 X-Forwarded-For",
+			"如需自动生成修复方案，可点击「AI 深度诊断」并通过执行审批单人工确认后落地",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "核查反代配置语法与近期错误日志",
+				Description: "只读检验反代配置与最近 50 行错误日志",
+				Command:     "nginx -t 2>&1 || true; tail -n 50 /var/log/nginx/error.log 2>/dev/null || true",
 				Risk:        "readonly",
 			},
 		}
