@@ -1678,16 +1678,57 @@ GW_LINE=proxy_set_header X-Forwarded-For $remote_addr;
 			}
 			// Verify biz_gateway_bypass_risk stayed firing (not falsely auto-resolved).
 			foundFiringBypass := false
+			foundFiringAdmin := false
 			for _, ev := range store.GetBusinessRuntimeState().Events {
 				if ev.AssetID == tc.assetID && ev.RuleKind == "biz_gateway_bypass_risk" && ev.Status == vault.AlertStatusFiring {
 					foundFiringBypass = true
-					break
+				}
+				if ev.AssetID == tc.assetID && ev.RuleKind == "biz_private_admin_exposed" && ev.Status == vault.AlertStatusFiring {
+					foundFiringAdmin = true
 				}
 			}
 			if !foundFiringBypass {
 				t.Fatalf("expected biz_gateway_bypass_risk to remain firing while site is unreachable")
 			}
+			if tc.assetID == adminAsset.ID && !foundFiringAdmin {
+				t.Fatalf("expected biz_private_admin_exposed to remain firing during transient site outage (not falsely auto-resolved)")
+			}
 		})
+	}
+
+	// Also verify carrySlowTierSnapshot preserves site-level slow posture (OriginDirect, WeakTLS, HTTP80, 0-RTT)
+	// when includePosture=true and the site is temporarily unreachable, so Chain 4 does not flap.
+	cdnAsset := vault.BusinessAsset{ID: "biz-cdn", BehindCDN: true, CDNProvider: "cloudflare"}
+	prevCDNSnap := &vault.BusinessAssetSnapshot{
+		AssetID:      cdnAsset.ID,
+		DefenseScore: 40,
+		ThreatLevel:  vault.BusinessThreatCritical,
+		Site: vault.BusinessSiteProbeStatus{
+			Configured:          true,
+			Reachable:           true,
+			OriginDirect:        &vault.OriginDirectResult{Checked: true, DirectBypass: true, StatusCode: 200, Detail: "direct bypass"},
+			WeakTLSDetected:     true,
+			WeakTLSDetail:       "TLS 1.0",
+			HTTP80CleartextOpen: true,
+			EarlyData0RTT:       true,
+		},
+	}
+	curUnreachSnap := &vault.BusinessAssetSnapshot{
+		AssetID:      cdnAsset.ID,
+		DefenseScore: 80,
+		ThreatLevel:  vault.BusinessThreatElevated,
+		Site: vault.BusinessSiteProbeStatus{
+			Configured: true,
+			Reachable:  false,
+			Error:      "connection refused",
+		},
+	}
+	carrySlowTierSnapshot(curUnreachSnap, prevCDNSnap, cdnAsset, true, true, false)
+	if curUnreachSnap.Site.OriginDirect == nil || !curUnreachSnap.Site.OriginDirect.DirectBypass {
+		t.Fatalf("expected OriginDirect bypass carried forward when includePosture=true and site unreachable, got %+v", curUnreachSnap.Site.OriginDirect)
+	}
+	if !curUnreachSnap.Site.WeakTLSDetected || !curUnreachSnap.Site.HTTP80CleartextOpen || !curUnreachSnap.Site.EarlyData0RTT {
+		t.Fatalf("expected site slow-tier posture flags preserved on unreachable posture sweep, got %+v", curUnreachSnap.Site)
 	}
 }
 
@@ -1709,10 +1750,15 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 		t.Fatalf("CreateServer: %v", err)
 	}
 
-	// Verify NormalizeBusinessAsset also prevents BehindCDN=true with CDNProvider="none"
+	// Verify NormalizeBusinessAsset normalizes ""/"none" -> "cloudflare" when BehindCDN=true,
+	// while preserving explicit "auto" ("自动 / 其他") so UI selection round-trips cleanly.
 	normCDN := vault.NormalizeBusinessAsset(vault.BusinessAsset{BehindCDN: true, CDNProvider: "none"})
 	if normCDN.CDNProvider != "cloudflare" {
 		t.Fatalf("expected BehindCDN=true + CDNProvider=none to normalize to cloudflare, got %q", normCDN.CDNProvider)
+	}
+	normAutoCDN := vault.NormalizeBusinessAsset(vault.BusinessAsset{BehindCDN: true, CDNProvider: "auto"})
+	if normAutoCDN.CDNProvider != "auto" {
+		t.Fatalf("expected BehindCDN=true + CDNProvider=auto to preserve auto, got %q", normAutoCDN.CDNProvider)
 	}
 
 	assetA, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
@@ -1736,7 +1782,12 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 
 	now := time.Now().UTC()
 	_, _, _ = store.RecordBusinessAssetSweep(
-		&vault.BusinessAssetSnapshot{AssetID: assetA.ID, AssetName: assetA.Name, ServerID: srv.ID, CollectedAt: now},
+		&vault.BusinessAssetSnapshot{
+			AssetID: assetA.ID, AssetName: assetA.Name, ServerID: srv.ID, CollectedAt: now,
+			FaultDomain: vault.BusinessFaultProxyOrNetwork, ThreatLevel: vault.BusinessThreatCritical, DefenseScore: 20,
+			WindowAttackHits: 99,
+			TopAttackers:     []vault.NewAPIAttackerStat{{IP: "198.51.100.99", AttackHits: 99, TotalHits: 99, MaxSeverity: vault.SeverityCritical}},
+		},
 		nil, vault.NewAPILogCursor{},
 		[]vault.BusinessSecurityEvent{
 			{
@@ -1761,7 +1812,10 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 		}, nil,
 	)
 	_, _, _ = store.RecordBusinessAssetSweep(
-		&vault.BusinessAssetSnapshot{AssetID: assetB.ID, AssetName: assetB.Name, ServerID: srv.ID, CollectedAt: now},
+		&vault.BusinessAssetSnapshot{
+			AssetID: assetB.ID, AssetName: assetB.Name, ServerID: srv.ID, CollectedAt: now,
+			FaultDomain: vault.BusinessFaultHealthy, ThreatLevel: vault.BusinessThreatSafe, DefenseScore: 100,
+		},
 		nil, vault.NewAPILogCursor{},
 		[]vault.BusinessSecurityEvent{
 			{
@@ -1792,7 +1846,18 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 			RuleKind: "biz_attack_chain_detected", RuleName: "Attack Chain", Severity: vault.SeverityWarning,
 			Status: vault.AlertStatusFiring, Title: "Only Chain B",
 		},
+		// Orphaned chain event referencing assetA via AssetID even though AttackChains list doesn't contain it.
+		{
+			DedupKey: "bizchain|chain-orphan-a", Scope: "attack_chain", AssetID: assetA.ID, ServerID: srv.ID,
+			RuleKind: "biz_attack_chain_detected", RuleName: "Attack Chain", Severity: vault.SeverityWarning,
+			Status: vault.AlertStatusFiring, Title: "Orphan Chain A",
+		},
 	}, now)
+
+	// Immediately after RecordAttackChains, assetB.ActiveEventCount must already reflect 3 (biz_site_down + 2 chains).
+	if preRT := store.GetBusinessRuntimeState(); preRT.AssetSnapshots[assetB.ID] == nil || preRT.AssetSnapshots[assetB.ID].ActiveEventCount != 3 {
+		t.Fatalf("expected assetB ActiveEventCount=3 immediately after RecordAttackChains, got %+v", preRT.AssetSnapshots[assetB.ID])
+	}
 
 	// Disable assetA via UpsertBusinessAsset
 	disabled := false
@@ -1823,7 +1888,7 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 		t.Fatalf("expected only chain-only-b to remain, got %+v", rt.AttackChains)
 	}
 	for _, ev := range rt.Events {
-		if (ev.AssetID == assetA.ID || ev.DedupKey == "bizchain|chain-shared-ab") && ev.Status != vault.AlertStatusResolved {
+		if (ev.AssetID == assetA.ID || ev.DedupKey == "bizchain|chain-shared-ab" || ev.DedupKey == "bizchain|chain-orphan-a") && ev.Status != vault.AlertStatusResolved {
 			t.Fatalf("expected disabled asset / pruned chain event resolved, got %+v", ev)
 		}
 		if (ev.DedupKey == "biz|"+assetB.ID+"|biz_site_down" || ev.DedupKey == "bizchain|chain-only-b") && ev.Status != vault.AlertStatusFiring {
@@ -1838,7 +1903,8 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 	for _, al := range firingAlerts {
 		if strings.HasPrefix(al.DedupKey, "biz|"+assetA.ID+"|") ||
 			strings.HasPrefix(al.DedupKey, "newapi|"+assetA.ID+"|") ||
-			al.DedupKey == "bizchain|chain-shared-ab" {
+			al.DedupKey == "bizchain|chain-shared-ab" ||
+			al.DedupKey == "bizchain|chain-orphan-a" {
 			t.Fatalf("expected AlertCenter alert for disabled asset/chain to be resolved, still firing: %+v", al)
 		}
 	}
@@ -1850,6 +1916,26 @@ func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
 	}
 	if !hasBAlert {
 		t.Fatalf("expected unrelated assetB AlertCenter alert to remain firing")
+	}
+
+	// BuildOverview must exclude disabled assetA's frozen historical snapshot from active KPIs & TopAttackers.
+	svc := NewService(ServiceConfig{Store: store, DisableAutoLoop: true})
+	ov, err := svc.BuildOverview()
+	if err != nil {
+		t.Fatalf("BuildOverview: %v", err)
+	}
+	if ov.KPI.TotalAssets != 2 || ov.KPI.EnabledAssets != 1 || ov.KPI.HealthyAssets != 1 || ov.KPI.AbnormalAssets != 0 {
+		t.Fatalf("unexpected overview asset KPIs with disabled abnormal assetA: %+v", ov.KPI)
+	}
+	if ov.KPI.AvgDefenseScore != 100 || ov.KPI.WindowAttackHits != 0 || len(ov.TopAttackers) != 0 {
+		t.Fatalf("expected disabled assetA frozen score/attackers excluded from overview KPI, got score=%d hits=%d attackers=%+v",
+			ov.KPI.AvgDefenseScore, ov.KPI.WindowAttackHits, ov.TopAttackers)
+	}
+
+	// Clearing remaining attack chains via RecordAttackChains must immediately decrement assetB.ActiveEventCount from 2 -> 1.
+	_, _, _ = store.RecordAttackChains(nil, nil, now.Add(time.Second))
+	if postRT := store.GetBusinessRuntimeState(); postRT.AssetSnapshots[assetB.ID] == nil || postRT.AssetSnapshots[assetB.ID].ActiveEventCount != 1 {
+		t.Fatalf("expected assetB ActiveEventCount=1 after RecordAttackChains resolved chain-only-b, got %+v", postRT.AssetSnapshots[assetB.ID])
 	}
 }
 

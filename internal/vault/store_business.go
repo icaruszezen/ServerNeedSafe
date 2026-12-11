@@ -548,6 +548,7 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 	}
 	if !saved.Enabled {
 		removedChainKeys := make(map[string]bool)
+		resolvedDedupKeys := make(map[string]bool)
 		prefixBiz := "biz|" + saved.ID + "|"
 		prefixNA := "newapi|" + saved.ID + "|"
 		if s.businessRT != nil {
@@ -569,6 +570,9 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 					ev.Status = AlertStatusResolved
 					ev.ResolvedAt = &t
 					ev.LastSeenAt = now
+					if ev.DedupKey != "" {
+						resolvedDedupKeys[ev.DedupKey] = true
+					}
 					if ev.AssetID != "" && ev.AssetID != saved.ID {
 						touchedAssets[ev.AssetID] = true
 					}
@@ -591,7 +595,7 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 			monChanged := false
 			for i := range s.monitorRT.Alerts {
 				al := &s.monitorRT.Alerts[i]
-				if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey]) &&
+				if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey] || resolvedDedupKeys[al.DedupKey]) &&
 					al.Status != AlertStatusResolved {
 					t := now
 					al.Status = AlertStatusResolved
@@ -654,6 +658,9 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 
 	now := time.Now().UTC()
 	removedChainKeys := make(map[string]bool)
+	resolvedDedupKeys := make(map[string]bool)
+	prefixBiz := "biz|" + id + "|"
+	prefixNA := "newapi|" + id + "|"
 	s.rtMu.Lock()
 	if s.businessRT != nil {
 		delete(s.businessRT.AssetSnapshots, id)
@@ -669,10 +676,14 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
-			if (ev.AssetID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+			if (ev.AssetID == id || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
+				ev.LastSeenAt = now
+				if ev.DedupKey != "" {
+					resolvedDedupKeys[ev.DedupKey] = true
+				}
 				if ev.AssetID != "" && ev.AssetID != id {
 					touchedAssets[ev.AssetID] = true
 				}
@@ -684,16 +695,15 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		s.dirtyBusiness = true
 	}
 	if s.monitorRT != nil {
-		prefixBiz := "biz|" + id + "|"
-		prefixNA := "newapi|" + id + "|"
 		changed := false
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey]) &&
+			if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey] || resolvedDedupKeys[al.DedupKey]) &&
 				al.Status != AlertStatusResolved {
 				t := now
 				al.Status = AlertStatusResolved
 				al.ResolvedAt = &t
+				al.LastSeenAt = now
 				changed = true
 			}
 		}
@@ -1086,6 +1096,18 @@ func (s *Store) RecordAttackChains(
 	}
 	s.businessRT.AttackChains = clonedChains
 
+	touchedAssets := make(map[string]bool)
+	for _, ev := range s.businessRT.Events {
+		if ev.Scope == "attack_chain" && ev.AssetID != "" {
+			touchedAssets[ev.AssetID] = true
+		}
+	}
+	for _, ev := range incomingEvents {
+		if ev.AssetID != "" {
+			touchedAssets[ev.AssetID] = true
+		}
+	}
+
 	stateful := map[string]bool{"biz_attack_chain_detected": true}
 	triggered, resolved = s.reconcileBusinessEventsLocked(
 		cfg,
@@ -1099,6 +1121,9 @@ func (s *Store) RecordAttackChains(
 		stateful,
 		now,
 	)
+	for aid := range touchedAssets {
+		s.recomputeAssetActiveEventCountLocked(aid)
+	}
 
 	s.dirtyBusiness = true
 	s.rtMu.Unlock()

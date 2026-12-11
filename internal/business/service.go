@@ -1129,7 +1129,7 @@ func (s *Service) inspectAssetInternal(
 			statefulAssetRules["biz_gateway_xff_spoof"] = true
 		}
 	}
-	if asset.Kind == vault.BusinessKindPrivateAdmin && site.Configured && (includePosture || !sshRan || prevSnap == nil || prevSnap.GatewayAudit == nil) {
+	if asset.Kind == vault.BusinessKindPrivateAdmin && (!site.Configured || (site.Reachable && (includePosture || !sshRan || prevSnap == nil || prevSnap.GatewayAudit == nil))) {
 		statefulAssetRules["biz_private_admin_exposed"] = true
 	}
 	if asset.Kind == vault.BusinessKindTunnelMesh && sshRan && sshErr == nil {
@@ -1646,32 +1646,30 @@ func carrySlowTierSnapshot(
 	if snap == nil || prev == nil {
 		return
 	}
-	if !includePosture {
-		if prev.PostureCollectedAt != nil {
-			t := *prev.PostureCollectedAt
-			snap.PostureCollectedAt = &t
+	if !includePosture && prev.PostureCollectedAt != nil {
+		t := *prev.PostureCollectedAt
+		snap.PostureCollectedAt = &t
+	}
+	if snap.Site.Configured && (!includePosture || !snap.Site.Reachable) {
+		if snap.Site.OriginDirect == nil && prev.Site.OriginDirect != nil && asset.BehindCDN {
+			od := *prev.Site.OriginDirect
+			snap.Site.OriginDirect = &od
+			if od.DirectBypass {
+				snap.DefenseScore = max(0, snap.DefenseScore-24)
+			}
 		}
-		if snap.Site.Configured {
-			if snap.Site.OriginDirect == nil && prev.Site.OriginDirect != nil && asset.BehindCDN {
-				od := *prev.Site.OriginDirect
-				snap.Site.OriginDirect = &od
-				if od.DirectBypass {
-					snap.DefenseScore = max(0, snap.DefenseScore-24)
-				}
-			}
-			if !snap.Site.WeakTLSDetected && prev.Site.WeakTLSDetected {
-				snap.Site.WeakTLSDetected = true
-				snap.Site.WeakTLSDetail = prev.Site.WeakTLSDetail
-				snap.DefenseScore = max(0, snap.DefenseScore-12)
-			}
-			if !snap.Site.HTTP80CleartextOpen && prev.Site.HTTP80CleartextOpen {
-				snap.Site.HTTP80CleartextOpen = true
-				snap.DefenseScore = max(0, snap.DefenseScore-12)
-			}
-			if !snap.Site.EarlyData0RTT && prev.Site.EarlyData0RTT {
-				snap.Site.EarlyData0RTT = true
-				snap.DefenseScore = max(0, snap.DefenseScore-12)
-			}
+		if !snap.Site.WeakTLSDetected && prev.Site.WeakTLSDetected {
+			snap.Site.WeakTLSDetected = true
+			snap.Site.WeakTLSDetail = prev.Site.WeakTLSDetail
+			snap.DefenseScore = max(0, snap.DefenseScore-12)
+		}
+		if !snap.Site.HTTP80CleartextOpen && prev.Site.HTTP80CleartextOpen {
+			snap.Site.HTTP80CleartextOpen = true
+			snap.DefenseScore = max(0, snap.DefenseScore-12)
+		}
+		if !snap.Site.EarlyData0RTT && prev.Site.EarlyData0RTT {
+			snap.Site.EarlyData0RTT = true
+			snap.DefenseScore = max(0, snap.DefenseScore-12)
 		}
 	}
 
@@ -1881,7 +1879,7 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 			spark = slices.Clone(spark)
 		}
 
-		if snap != nil {
+		if av.Enabled && snap != nil {
 			scoreSum += snap.DefenseScore
 			scoreCnt++
 			kpi.WindowRequests += snap.WindowRequests

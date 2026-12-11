@@ -471,7 +471,27 @@ function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]
   return f;
 }
 
-function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormState {
+export function normalizeCDNProviderForForm(raw?: string): string {
+  const val = (raw || '').trim().toLowerCase();
+  if (!val || val === 'none') {
+    return 'cloudflare';
+  }
+  return val;
+}
+
+export function applyBehindCDNToggle(form: AssetFormState, behindCDN: boolean): AssetFormState {
+  return {
+    ...form,
+    behind_cdn: behindCDN,
+    cdn_provider: behindCDN ? normalizeCDNProviderForForm(form.cdn_provider) : form.cdn_provider,
+  };
+}
+
+export function resolveCDNProviderForPayload(behindCDN: boolean, cdnProvider: string): string {
+  return behindCDN ? normalizeCDNProviderForForm(cdnProvider) : 'none';
+}
+
+export function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormState {
   const f = emptyAssetForm(servers, a.kind);
   f.id = a.id;
   f.name = a.name;
@@ -485,7 +505,7 @@ function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormSt
   f.loopback_url = a.loopback_url || '';
   f.origin_ip = a.origin_ip || '';
   f.behind_cdn = a.behind_cdn;
-  f.cdn_provider = a.cdn_provider && a.cdn_provider !== 'none' ? a.cdn_provider : 'cloudflare';
+  f.cdn_provider = normalizeCDNProviderForForm(a.cdn_provider);
   f.check_homepage = a.check_homepage;
   f.skip_tls_verify = a.skip_tls_verify;
   f.active_mutation_probe = a.active_mutation_probe;
@@ -761,7 +781,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         loopback_url: form.loopback_url.trim() || undefined,
         origin_ip: form.origin_ip.trim() || undefined,
         behind_cdn: form.behind_cdn,
-        cdn_provider: form.behind_cdn ? (form.cdn_provider === 'none' ? 'cloudflare' : form.cdn_provider) : 'none',
+        cdn_provider: resolveCDNProviderForPayload(form.behind_cdn, form.cdn_provider),
         check_homepage: form.check_homepage,
         skip_tls_verify: form.skip_tls_verify,
         active_mutation_probe: form.active_mutation_probe,
@@ -2988,16 +3008,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <input
                         type="checkbox"
                         checked={form.behind_cdn}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            behind_cdn: e.target.checked,
-                            cdn_provider:
-                              e.target.checked && (!form.cdn_provider || form.cdn_provider === 'none')
-                                ? 'cloudflare'
-                                : form.cdn_provider,
-                          })
-                        }
+                        onChange={(e) => setForm(applyBehindCDNToggle(form, e.target.checked))}
                       />
                       <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
                     </label>
@@ -3044,7 +3055,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           value={form.cdn_provider}
                           onChange={(e) => setForm({ ...form, cdn_provider: e.target.value })}
                         >
-                          <option value="">自动 / 其他</option>
+                          <option value="auto">自动 / 其他</option>
                           <option value="cloudflare">Cloudflare</option>
                           <option value="aliyun">阿里云 CDN / ESA</option>
                           <option value="tencent">腾讯云 EdgeOne / CDN</option>

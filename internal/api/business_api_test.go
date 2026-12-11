@@ -449,6 +449,18 @@ SSHD=permitemptypasswords=no
 	if err != nil {
 		t.Fatalf("CreateServer probe: %v", err)
 	}
+	unauthUnbalancedSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Hidden-Unbalanced (JP", Host: "hidden-jp.invalid", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer unbalanced probe: %v", err)
+	}
+	unauthSameNameSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Allowed-Edge", Host: "shadow-edge.invalid", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer colliding-name probe: %v", err)
+	}
 	allowedAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
 		Name:     "Edge Web",
 		Kind:     vault.BusinessKindWebAPI,
@@ -457,13 +469,22 @@ SSHD=permitemptypasswords=no
 	if err != nil {
 		t.Fatalf("UpsertBusinessAsset: %v", err)
 	}
+	peerDisallowedAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:          "SECRET_PEER_MESH_ASSET",
+		Kind:          vault.BusinessKindTunnelMesh,
+		ServerID:      allowedSrv.ID,
+		PeerServerIDs: []string{unauthProbeSrv.ID},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset peer: %v", err)
+	}
 	if _, err := store.UpdateBusinessSettings(vault.BusinessSettingsUpdateInput{
 		ProbeServerID: &unauthProbeSrv.ID,
 	}, "127.0.0.1"); err != nil {
 		t.Fatalf("UpdateBusinessSettings: %v", err)
 	}
 
-	// 1. Simulate a prior unrestricted background sweep recording unauthorized probe vantage in HostSnapshot, Event, and AttackChain.
+	// 1. Simulate a prior unrestricted background sweep recording unauthorized probe vantage in HostSnapshot, Event (including EvidenceSamples), AttackChain, and mirrored AlertCenter alerts.
 	now := time.Now().UTC()
 	_, _, err = store.RecordHostDefenseSweep(&vault.HostDefenseSnapshot{
 		ServerID:    allowedSrv.ID,
@@ -476,7 +497,7 @@ SSHD=permitemptypasswords=no
 			TargetIP: allowedSrv.Host,
 			Status:   "leaked",
 			Vantage:  "remote:" + unauthProbeSrv.Name,
-			Detail:   "外部探测节点 (remote:" + unauthProbeSrv.Name + ") 直连 :443 检出默认证书/跳转泄露：SAN=leak.demo.local",
+			Detail:   "外部探测节点 (remote:" + unauthProbeSrv.Name + ") 直连 :443 检出默认证书/跳转泄露；历史节点 (remote:" + unauthUnbalancedSrv.Name + ") 与同名碰撞节点 (remote:" + unauthSameNameSrv.Name + ")",
 		},
 		NetworkBoundary: []vault.NetworkBoundaryEntry{
 			{
@@ -487,24 +508,52 @@ SSHD=permitemptypasswords=no
 				PublicProbeVantage: "remote:" + unauthProbeSrv.ID,
 				RiskLevel:          "critical",
 			},
+			{
+				Proto:              "tcp",
+				Port:               6379,
+				BindAddr:           "0.0.0.0",
+				PublicReachable:    "open",
+				PublicProbeVantage: "remote:" + unauthSameNameSrv.Name,
+				RiskLevel:          "critical",
+			},
 		},
 	}, []vault.BusinessSecurityEvent{
 		{
-			DedupKey:   "bizhost|" + allowedSrv.ID + "|biz_443_blackhole_missing",
-			Scope:      "host",
-			ServerID:   allowedSrv.ID,
-			ServerName: allowedSrv.Name,
-			RuleKind:   "biz_443_blackhole_missing",
-			RuleName:   "443 Blackhole",
-			Severity:   vault.SeverityWarning,
-			Status:     vault.AlertStatusFiring,
-			Title:      "443 Leaked",
-			Summary:    "外部探测节点 (remote:" + unauthProbeSrv.Name + ") 直连 :443 检出默认证书/跳转泄露",
+			DedupKey:        "bizhost|" + allowedSrv.ID + "|biz_443_blackhole_missing",
+			Scope:           "host",
+			ServerID:        allowedSrv.ID,
+			ServerName:      allowedSrv.Name,
+			RuleKind:        "biz_443_blackhole_missing",
+			RuleName:        "443 Blackhole",
+			Severity:        vault.SeverityWarning,
+			Status:          vault.AlertStatusFiring,
+			Title:           "443 Leaked",
+			Summary:         "外部探测节点 (remote:" + unauthProbeSrv.Name + ") 直连 :443 检出默认证书/跳转泄露",
+			EvidenceSamples: []string{"raw vantage remote:" + unauthProbeSrv.ID + " detected SAN leak", "fallback (remote:" + unauthUnbalancedSrv.Name + ")"},
 		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("RecordHostDefenseSweep: %v", err)
 	}
+	// Seed a mirrored business alert for the disallowed peer-scoped asset hosted on allowedSrv.
+	_, _, _ = store.RecordBusinessAssetSweep(&vault.BusinessAssetSnapshot{
+		AssetID: peerDisallowedAsset.ID, AssetName: peerDisallowedAsset.Name, ServerID: allowedSrv.ID, CollectedAt: now,
+	}, nil, vault.NewAPILogCursor{}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:   "biz|" + peerDisallowedAsset.ID + "|biz_tunnel_crypto_missing",
+			Scope:      "business",
+			AssetID:    peerDisallowedAsset.ID,
+			AssetName:  peerDisallowedAsset.Name,
+			ServerID:   allowedSrv.ID,
+			ServerName: allowedSrv.Name,
+			RuleKind:   "biz_tunnel_crypto_missing",
+			RuleName:   "Tunnel Crypto",
+			Severity:   vault.SeverityCritical,
+			Status:     vault.AlertStatusFiring,
+			Title:      "SECRET_PEER_ALERT_TITLE",
+			Summary:    "SECRET_PEER_ALERT_SUMMARY",
+		},
+	}, nil)
 	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
 		{
 			ID:        "chain-bh-allowed",
@@ -521,7 +570,50 @@ SSHD=permitemptypasswords=no
 				},
 			},
 		},
-	}, nil, now)
+		{
+			ID:         "chain-mixed-disallowed-peer",
+			ChainType:  "osint_ssrf_intranet",
+			Title:      "MIXED_PEER_CHAIN_SHOULD_BE_HIDDEN",
+			Severity:   vault.SeverityCritical,
+			ServerIDs:  []string{allowedSrv.ID},
+			AssetIDs:   []string{allowedAsset.ID, peerDisallowedAsset.ID},
+			AssetNames: []string{allowedAsset.Name, peerDisallowedAsset.Name},
+			Steps: []vault.AttackChainStep{
+				{Stage: "pivot", Title: "Peer Tunnel", Evidence: peerDisallowedAsset.Name},
+			},
+		},
+	}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:        "bizchain|chain-bh-allowed",
+			Scope:           "attack_chain",
+			AssetID:         allowedAsset.ID,
+			AssetName:       allowedAsset.Name,
+			ServerID:        allowedSrv.ID,
+			ServerName:      allowedSrv.Name,
+			RuleKind:        "biz_attack_chain_detected",
+			RuleName:        "Attack Chain",
+			Severity:        vault.SeverityCritical,
+			Status:          vault.AlertStatusFiring,
+			Title:           "OSINT Chain",
+			Summary:         "爆炸半径：内网失陷",
+			EvidenceSamples: []string{"1) 443 Leak: 外部探测节点 (remote:" + unauthProbeSrv.Name + ") 直连 :443 检出默认证书/跳转泄露"},
+		},
+		{
+			DedupKey:        "bizchain|chain-mixed-disallowed-peer",
+			Scope:           "attack_chain",
+			AssetID:         allowedAsset.ID,
+			AssetName:       allowedAsset.Name,
+			ServerID:        allowedSrv.ID,
+			ServerName:      allowedSrv.Name,
+			RuleKind:        "biz_attack_chain_detected",
+			RuleName:        "Attack Chain",
+			Severity:        vault.SeverityCritical,
+			Status:          vault.AlertStatusFiring,
+			Title:           "MIXED_PEER_CHAIN_SHOULD_BE_HIDDEN",
+			Summary:         peerDisallowedAsset.Name,
+			EvidenceSamples: []string{peerDisallowedAsset.Name},
+		},
+	}, now)
 
 	mcpEnabled := true
 	if _, err := store.UpdateMCPConfig(vault.MCPConfigMutationInput{Enabled: &mcpEnabled}, "127.0.0.1"); err != nil {
@@ -553,7 +645,9 @@ SSHD=permitemptypasswords=no
 		return r
 	}
 
-	// 2. All read paths must redact unauthorized remote probe server name/ID from Vantage, Detail, PublicProbeVantage, Event, and Chain.
+	// 2. All business & AlertCenter MCP read paths must redact unauthorized remote probe markers (including
+	// EvidenceSamples, MonitorAlert.Detail, unbalanced parens, unparenthesized markers, and colliding names)
+	// and hide chains/alerts referencing disallowed peer-scoped assets.
 	for _, check := range []struct {
 		name   string
 		method string
@@ -563,15 +657,31 @@ SSHD=permitemptypasswords=no
 		{"resource_business_overview", "resources/read", map[string]any{"uri": "serverneedsafe://business/overview"}},
 		{"get_business_detail", "tools/call", map[string]any{"name": "get_business_detail", "arguments": map[string]any{"asset_id": allowedAsset.ID}}},
 		{"list_business_attack_chains", "tools/call", map[string]any{"name": "list_business_attack_chains", "arguments": map[string]any{}}},
+		{"list_alerts", "tools/call", map[string]any{"name": "list_alerts", "arguments": map[string]any{"limit": 100}}},
+		{"get_monitor_overview", "tools/call", map[string]any{"name": "get_monitor_overview", "arguments": map[string]any{}}},
+		{"resource_monitor_overview", "resources/read", map[string]any{"uri": "serverneedsafe://monitor/overview"}},
+		{"get_server_detail", "tools/call", map[string]any{"name": "get_server_detail", "arguments": map[string]any{"server_id": allowedSrv.ID}}},
 	} {
 		rec := mcpRPC(check.method, check.params)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s failed (%d): %s", check.name, rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
-		for _, forbidden := range []string{unauthProbeSrv.ID, unauthProbeSrv.Name, "remote:" + unauthProbeSrv.ID, "remote:" + unauthProbeSrv.Name} {
+		for _, forbidden := range []string{
+			unauthProbeSrv.ID,
+			unauthProbeSrv.Name,
+			"remote:" + unauthProbeSrv.ID,
+			"remote:" + unauthProbeSrv.Name,
+			unauthUnbalancedSrv.ID,
+			unauthUnbalancedSrv.Name,
+			"remote:" + unauthUnbalancedSrv.Name,
+			"remote:" + unauthSameNameSrv.Name, // colliding display name must fail closed to "remote"
+			peerDisallowedAsset.Name,
+			"SECRET_PEER_ALERT_TITLE",
+			"MIXED_PEER_CHAIN_SHOULD_BE_HIDDEN",
+		} {
 			if strings.Contains(body, forbidden) {
-				t.Fatalf("%s leaked unauthorized probe server marker %q: %s", check.name, forbidden, body)
+				t.Fatalf("%s leaked unauthorized marker %q: %s", check.name, forbidden, body)
 			}
 		}
 	}
