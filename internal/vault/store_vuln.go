@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // VulnSettingsUpdateInput represents a partial or full update payload from the Web UI.
@@ -26,6 +28,7 @@ type VulnSettingsUpdateInput struct {
 	NotifyWebhook        *bool           `json:"notify_webhook,omitempty"`
 	NotifyMinSeverity    *VulnSeverity   `json:"notify_min_severity,omitempty"`
 	NotifyKEVOnly        *bool           `json:"notify_kev_only,omitempty"`
+	NotifyOnlyAffected   *bool           `json:"notify_only_affected,omitempty"`
 	ReuseAIPatrolWebhook *bool           `json:"reuse_ai_patrol_webhook,omitempty"`
 	CustomWebhookURL     *string         `json:"custom_webhook_url,omitempty"`
 	ClearCustomWebhook   bool            `json:"clear_custom_webhook,omitempty"`
@@ -105,6 +108,9 @@ func (s *Store) UpdateVulnSettings(in VulnSettingsUpdateInput, clientIP string) 
 		}
 		if in.NotifyKEVOnly != nil {
 			cur.NotifyKEVOnly = *in.NotifyKEVOnly
+		}
+		if in.NotifyOnlyAffected != nil {
+			cur.NotifyOnlyAffected = *in.NotifyOnlyAffected
 		}
 		if in.ReuseAIPatrolWebhook != nil {
 			cur.ReuseAIPatrolWebhook = *in.ReuseAIPatrolWebhook
@@ -387,6 +393,7 @@ func (s *Store) SaveVulnSyncResults(
 		a.IsIgnored = false
 		a.IsNew = false
 		a.AIAnalysis = nil
+		a.Exploitability = nil
 		all = append(all, a)
 	}
 	sortAdvisoriesNewestFirst(all)
@@ -783,4 +790,157 @@ func validateWebhookURL(raw string) error {
 		return fmt.Errorf("%w: Webhook 地址必须以 http:// 或 https:// 开头", ErrInvalidInput)
 	}
 	return nil
+}
+
+// SyncVulnExploitableAlerts mirrors currently exploitable_now Critical/High/KEV advisories into
+// AlertCenter (monitorRT.Alerts) and auto-resolves previously mirrored vulnerability alerts that
+// are now patched, ignored, or no longer exploitable_now.
+func (s *Store) SyncVulnExploitableAlerts(advisories []VulnAdvisory, now time.Time) (triggered []MonitorAlert, resolved []MonitorAlert) {
+	if s == nil {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	monCfg, _, _ := s.GetMonitorPolicy()
+	maxAlerts := max(50, monCfg.MaxAlertRecords)
+
+	activeByDedup := make(map[string]MonitorAlert)
+	for _, adv := range advisories {
+		if adv.IsIgnored || adv.Exploitability == nil || adv.Exploitability.Tier != VulnTierExploitableNow {
+			continue
+		}
+		if adv.Severity != VulnSeverityCritical && adv.Severity != VulnSeverityHigh && !adv.IsKEV {
+			continue
+		}
+		dk := "vuln_exploitable|" + strings.ToUpper(strings.TrimSpace(adv.ID))
+		sev := SeverityWarning
+		if adv.Severity == VulnSeverityCritical || adv.IsKEV {
+			sev = SeverityCritical
+		}
+		primarySrvID := ""
+		primarySrvName := ""
+		var hostNames []string
+		for _, t := range adv.Exploitability.Targets {
+			if t.Tier != VulnTierExploitableNow {
+				continue
+			}
+			if primarySrvID == "" {
+				primarySrvID = t.ServerID
+				primarySrvName = t.ServerName
+			}
+			label := t.ServerName
+			if label == "" {
+				label = t.ServerID
+			}
+			if label != "" && !slices.Contains(hostNames, label) {
+				hostNames = append(hostNames, label)
+			}
+		}
+		kevPrefix := ""
+		if adv.IsKEV {
+			kevPrefix = "[KEV在野利用] "
+		}
+		fixHint := "暂未发布官方补丁，请先加强边界/WAF缓解"
+		if adv.FixedVersion != "" {
+			fixHint = "建议升级至 " + adv.FixedVersion
+		}
+		detailParts := []string{
+			fmt.Sprintf("命中主机: %s", strings.Join(hostNames, ", ")),
+			adv.Exploitability.Summary,
+			fixHint,
+		}
+		if adv.Exploitability.BlastRadius != "" {
+			detailParts = append(detailParts, "爆炸半径: "+adv.Exploitability.BlastRadius)
+		}
+		activeByDedup[dk] = MonitorAlert{
+			ID:            "al-" + uuid.NewString()[:8],
+			DedupKey:      dk,
+			ServerID:      primarySrvID,
+			ServerName:    primarySrvName,
+			RuleKind:      "vuln_exploitable_now",
+			RuleName:      "真实可远程利用漏洞（实态命中受管主机）",
+			Severity:      sev,
+			Status:        AlertStatusFiring,
+			Title:         fmt.Sprintf("[真实可打穿漏洞] %s%s (%s)", kevPrefix, adv.ID, strings.Join(adv.AppNames, "/")),
+			Detail:        strings.Join(detailParts, " | "),
+			MetricText:    fmt.Sprintf("命中 %d 台主机", adv.Exploitability.AffectedHostCount),
+			ThresholdText: "真实暴露可利用",
+			Occurrences:   1,
+			TriggeredAt:   now,
+			LastSeenAt:    now,
+		}
+	}
+
+	s.rtMu.Lock()
+	if s.monitorRT == nil {
+		s.monitorRT = DefaultMonitorRuntimeState()
+	}
+	ensureMonitorRuntimeDefaults(s.monitorRT)
+
+	monChanged := false
+	for dk, incoming := range activeByDedup {
+		found := false
+		for i := range s.monitorRT.Alerts {
+			ex := &s.monitorRT.Alerts[i]
+			if ex.DedupKey == dk && ex.Status != AlertStatusResolved {
+				found = true
+				ex.LastSeenAt = now
+				ex.Title = incoming.Title
+				ex.Detail = incoming.Detail
+				ex.MetricText = incoming.MetricText
+				ex.ServerID = incoming.ServerID
+				ex.ServerName = incoming.ServerName
+				if severityRank(incoming.Severity) > severityRank(ex.Severity) {
+					ex.Severity = incoming.Severity
+				}
+				monChanged = true
+				break
+			}
+		}
+		if !found {
+			s.monitorRT.Alerts = append([]MonitorAlert{incoming}, s.monitorRT.Alerts...)
+			triggered = append(triggered, incoming)
+			monChanged = true
+		}
+	}
+
+	for i := range s.monitorRT.Alerts {
+		al := &s.monitorRT.Alerts[i]
+		if !strings.HasPrefix(al.DedupKey, "vuln_exploitable|") || al.Status == AlertStatusResolved {
+			continue
+		}
+		if _, stillActive := activeByDedup[al.DedupKey]; stillActive {
+			continue
+		}
+		t := now
+		al.Status = AlertStatusResolved
+		al.ResolvedAt = &t
+		al.LastSeenAt = now
+		resolved = append(resolved, *al)
+		monChanged = true
+	}
+
+	if len(s.monitorRT.Alerts) > maxAlerts {
+		trimmed := make([]MonitorAlert, 0, maxAlerts)
+		for _, a := range s.monitorRT.Alerts {
+			if a.Status != AlertStatusResolved && len(trimmed) < maxAlerts {
+				trimmed = append(trimmed, a)
+			}
+		}
+		for _, a := range s.monitorRT.Alerts {
+			if a.Status == AlertStatusResolved && len(trimmed) < maxAlerts {
+				trimmed = append(trimmed, a)
+			}
+		}
+		s.monitorRT.Alerts = trimmed
+	}
+	if monChanged {
+		s.dirtyMonitor = true
+	}
+	s.rtMu.Unlock()
+	if monChanged {
+		s.triggerFlush()
+	}
+	return triggered, resolved
 }

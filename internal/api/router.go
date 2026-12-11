@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -119,6 +120,57 @@ func NewServer(cfg Config) *Server {
 				AICompleter:     aiSvc.CompleteTextPrompt,
 				EventNotifier:   vulnNotifier,
 				DisableAutoLoop: cfg.DisableAutoVulnSync || cfg.DisableAutoUpdateCheck,
+			})
+		}
+		if cfg.Business != nil && cfg.Vuln != nil {
+			vulnSvc := cfg.Vuln
+			cfg.Business.SetPostHostSweepHook(func() {
+				vulnSvc.SyncExploitableAlerts()
+			})
+		}
+		if cfg.AI != nil && cfg.Business != nil {
+			bizSvc := cfg.Business
+			storeRef := cfg.Store
+			cfg.AI.SetApprovalPostExecHook(func(ctx context.Context, ap vault.ExternalApproval) *vault.DualVerificationReport {
+				// Auto-run dual verification when approval explicitly links business targets OR targets servers
+				// that host enabled business assets / have active business security events.
+				hasTargets := len(ap.BusinessAssetIDs) > 0 || len(ap.BusinessEventIDs) > 0 || len(ap.AttackChainIDs) > 0
+				if !hasTargets && len(ap.ServerIDs) > 0 && storeRef != nil {
+					if bcfg, bErr := storeRef.GetBusinessSettings(); bErr == nil {
+						for _, a := range bcfg.Assets {
+							if a.Enabled && slices.Contains(ap.ServerIDs, a.ServerID) {
+								hasTargets = true
+								break
+							}
+						}
+					}
+					if !hasTargets {
+						rt := storeRef.GetBusinessRuntimeState()
+						for _, ev := range rt.Events {
+							if ev.Status != vault.AlertStatusResolved && ev.ServerID != "" && slices.Contains(ap.ServerIDs, ev.ServerID) {
+								hasTargets = true
+								break
+							}
+						}
+					}
+				}
+				if !hasTargets {
+					return nil
+				}
+				rep, err := bizSvc.RunDualVerification(ctx, business.DualVerifyRequest{
+					TriggerSource:         "approval_auto",
+					ApprovalID:            ap.ID,
+					AssetIDs:              ap.BusinessAssetIDs,
+					ServerIDs:             ap.ServerIDs,
+					EventIDs:              ap.BusinessEventIDs,
+					ChainIDs:              ap.AttackChainIDs,
+					IncludeActiveMutation: true,
+					AutoResolve:           ap.AutoResolveOnPass,
+				})
+				if err != nil {
+					return nil
+				}
+				return rep
 			})
 		}
 	}
@@ -389,6 +441,14 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/business/events/status", s.requireAuth(s.handleUpdateBusinessEventStatus))
 	s.mux.HandleFunc("POST /api/business/events/clear-resolved", s.requireAuth(s.handleClearResolvedBusinessEvents))
 	s.mux.HandleFunc("POST /api/business/test-webhook", s.requireAuth(s.handleTestBusinessWebhook))
+	s.mux.HandleFunc("POST /api/business/verify", s.requireAuth(s.handleRunBusinessDualVerification))
+	s.mux.HandleFunc("GET /api/business/verifications", s.requireAuth(s.handleListBusinessDualVerifications))
+	s.mux.HandleFunc("POST /api/business/preflight-gate", s.requireAuth(s.handleRunBusinessPreFlightGate))
+	s.mux.HandleFunc("POST /api/business/backups", s.requireAuth(s.handleUpsertBusinessBackupTarget))
+	s.mux.HandleFunc("DELETE /api/business/backups/{id}", s.requireAuth(s.handleDeleteBusinessBackupTarget))
+	s.mux.HandleFunc("POST /api/business/backups/{id}/drill", s.requireAuth(s.handleRecordBackupRestoreDrill))
+	s.mux.HandleFunc("POST /api/business/backups/inspect", s.requireAuth(s.handleInspectBusinessBackups))
+	s.mux.HandleFunc("POST /api/business/ct-scan", s.requireAuth(s.handleRunBusinessCTScan))
 
 	// 7x24 AI Ops Agent, SSE Streaming, Global AGENTS.md, Hybrid Memory, Runbooks & Scheduled Patrol
 	s.mux.HandleFunc("GET /api/ai/overview", s.requireAuth(s.handleGetAIOverview))
@@ -446,6 +506,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/ai/external-approvals/{id}", s.requireAuth(s.handleGetExternalApproval))
 	s.mux.HandleFunc("POST /api/ai/external-approvals/{id}/resolve", s.requireAuth(s.handleResolveExternalApproval))
 	s.mux.HandleFunc("POST /api/ai/external-approvals/{id}/cancel", s.requireAuth(s.handleCancelExternalApproval))
+	s.mux.HandleFunc("POST /api/ai/external-approvals/{id}/verify", s.requireAuth(s.handleVerifyExternalApproval))
 
 	// Built-in MCP Streamable HTTP endpoint (authenticates strictly via scoped MCP Bearer Token, never admin session)
 	if s.mcpServer != nil {

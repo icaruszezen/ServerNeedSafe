@@ -48,14 +48,19 @@ type ExternalApprovalStepInput struct {
 
 // ExternalChangePlanInput encapsulates an ordered multi-step change plan submitted via MCP for HITL approval.
 type ExternalChangePlanInput struct {
-	Title          string
-	Reason         string
-	PatrolRecordID string
-	TokenID        string
-	TokenName      string
-	ClientName     string
-	Steps          []ExternalApprovalStepInput
-	ClientIP       string
+	Title               string
+	Reason              string
+	PatrolRecordID      string
+	TokenID             string
+	TokenName           string
+	ClientName          string
+	BusinessAssetIDs    []string
+	BusinessEventIDs    []string
+	AttackChainIDs      []string
+	AutoVerifyAfterExec *bool
+	AutoResolveOnPass   bool
+	Steps               []ExternalApprovalStepInput
+	ClientIP            string
 }
 
 // ResolveExternalApprovalInput captures an administrator's Approve/Reject decision and optional per-step selection.
@@ -294,17 +299,22 @@ func (s *Service) CreateExternalChangePlan(ctx context.Context, in ExternalChang
 	}
 
 	ap := vault.ExternalApproval{
-		ID:             uuid.NewString(),
-		Title:          planTitle,
-		PatrolRecordID: strings.TrimSpace(in.PatrolRecordID),
-		TokenID:        in.TokenID,
-		TokenName:      in.TokenName,
-		ClientName:     clientName,
-		ToolName:       "change_plan",
-		Reason:         planReason,
-		Steps:          steps,
-		Status:         "pending",
-		CreatedAt:      time.Now().UTC(),
+		ID:                  uuid.NewString(),
+		Title:               planTitle,
+		PatrolRecordID:      strings.TrimSpace(in.PatrolRecordID),
+		TokenID:             in.TokenID,
+		TokenName:           in.TokenName,
+		ClientName:          clientName,
+		ToolName:            "change_plan",
+		Reason:              planReason,
+		BusinessAssetIDs:    slices.Clone(in.BusinessAssetIDs),
+		BusinessEventIDs:    slices.Clone(in.BusinessEventIDs),
+		AttackChainIDs:      slices.Clone(in.AttackChainIDs),
+		AutoVerifyAfterExec: in.AutoVerifyAfterExec,
+		AutoResolveOnPass:   in.AutoResolveOnPass,
+		Steps:               steps,
+		Status:              "pending",
+		CreatedAt:           time.Now().UTC(),
 	}
 	ap.RecalculateSummary()
 
@@ -850,6 +860,50 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 	}
 	s.notifyExternalApprovalChanged(approvalID)
 	s.notifyPersist()
+
+	// Trigger optional post-remediation Positive+Negative Dual Verification asynchronously after successful plan execution!
+	if finalAP.Status == "completed" && (finalAP.AutoVerifyAfterExec == nil || *finalAP.AutoVerifyAfterExec) {
+		s.mu.Lock()
+		postHook := s.approvalPostExecHook
+		s.mu.Unlock()
+		if postHook != nil {
+			s.extExecWG.Add(1)
+			go func(completedAP vault.ExternalApproval) {
+				defer s.extExecWG.Done()
+				vCtx, vCancel := context.WithTimeout(s.baseCtx, 45*time.Second)
+				defer vCancel()
+				if rep := postHook(vCtx, completedAP); rep != nil {
+					_, _ = s.AttachApprovalDualVerification(completedAP.ID, rep)
+				}
+			}(finalAP)
+		}
+	}
+}
+
+// AttachApprovalDualVerification stores a DualVerificationReport onto an existing ExternalApproval safely.
+func (s *Service) AttachApprovalDualVerification(approvalID string, report *vault.DualVerificationReport) (*vault.ExternalApproval, error) {
+	if !s.store.IsReady() {
+		return nil, vault.ErrVaultLocked
+	}
+	trimmedID := strings.TrimSpace(approvalID)
+	unlock := s.lockExternalApproval(trimmedID)
+	ap, err := s.store.GetExternalApproval(trimmedID)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if report != nil {
+		cp := *report
+		ap.DualVerification = &cp
+	}
+	if err := s.store.UpdateExternalApproval(*ap); err != nil {
+		unlock()
+		return nil, err
+	}
+	unlock()
+	s.notifyExternalApprovalChanged(trimmedID)
+	s.notifyPersist()
+	return ap, nil
 }
 
 func (s *Service) executeExternalApprovalStep(ctx context.Context, st vault.ExternalApprovalStep, clientName, clientIP string) (string, error) {

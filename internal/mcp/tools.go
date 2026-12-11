@@ -79,6 +79,36 @@ func (s *Server) listToolsForToken(tok *vault.MCPToken) []mcpToolDef {
 			},
 		},
 		{
+			Name:        "run_business_dual_verification",
+			Description: "【修复后正负向双复验】对指定业务资产、服务器、安全事件、攻击链或已完成的审批单执行正向（正常页面/健康接口/回环探活零误伤）+ 负向（原触发规则定向复测已清零）双复验，返回修复前后对比报告。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：目标业务资产 ID 列表"},
+					"server_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：目标服务器 ID 列表"},
+					"event_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待复验的安全事件 ID 列表"},
+					"chain_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待复验的跨层攻击链 ID 列表"},
+					"approval_id":             map[string]any{"type": "string", "description": "可选：关联的变更审批单 ID"},
+					"include_active_mutation": map[string]any{"type": "boolean", "description": "是否对已开启授权的业务执行无害主动变异复测（默认 true）"},
+					"auto_resolve":            map[string]any{"type": "boolean", "description": "正负向全部通过时是否自动将关联事件与告警标记 resolved（默认 false）"},
+				},
+			},
+		},
+		{
+			Name:        "run_business_preflight_gate",
+			Description: "【只读 · 上线前安全门禁 Pre-Flight Gate】在发布或上线前一键检验目标业务与主机的 443 黑洞、敏感路径拦截、XFF 与 TRUSTED_PROXIES、权限倒挂、sshd -T、IMDSv2、高敏端口边界及跨层攻击链是否达标，返回 pass / warn / fail 门禁裁决与逐项清单。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"asset_ids":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：指定检验的业务资产 ID 列表（留空则检查全部授权资产与主机）"},
+					"server_ids":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：指定检验的服务器 ID 列表"},
+					"refresh":                 map[string]any{"type": "boolean", "description": "是否发起实时只读探针刷新（默认 true；false 则秒级评估最新巡检缓存）"},
+					"strict":                  map[string]any{"type": "boolean", "description": "严格模式：为 true 时任何 warning 也会触发门禁 FAIL（默认 false，仅 critical 判 FAIL）"},
+					"include_active_mutation": map[string]any{"type": "boolean", "description": "是否对已开启主动变异授权的业务一并做无害变异复测（默认 false）"},
+				},
+			},
+		},
+		{
 			Name:        "list_alerts",
 			Description: "查询 7×24 监控告警列表（默认返回 firing 活跃告警）。",
 			InputSchema: map[string]any{
@@ -341,9 +371,14 @@ func (s *Server) listToolsForToken(tok *vault.MCPToken) []mcpToolDef {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"title":            map[string]any{"type": "string", "description": "变更计划简明标题（如：调整 Nginx 超时并平滑重载）"},
-						"reason":           map[string]any{"type": "string", "description": "整体变更目的、业务影响范围与回滚方案（展示在审批卡片与聚合 Webhook 通知中）"},
-						"patrol_record_id": map[string]any{"type": "string", "description": "可选：关联的巡检记录 ID"},
+						"title":                  map[string]any{"type": "string", "description": "变更计划简明标题（如：调整 Nginx 超时并平滑重载）"},
+						"reason":                 map[string]any{"type": "string", "description": "整体变更目的、业务影响范围与回滚方案（展示在审批卡片与聚合 Webhook 通知中）"},
+						"patrol_record_id":       map[string]any{"type": "string", "description": "可选：关联的巡检记录 ID"},
+						"business_asset_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：关联修复的业务资产 ID 列表（用于执行完成后自动触发正负向双复验）"},
+						"business_event_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：关联修复的业务安全事件 ID 列表"},
+						"attack_chain_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：关联阻断的跨层攻击链 ID 列表"},
+						"auto_verify_after_exec": map[string]any{"type": "boolean", "description": "可选：变更计划全部执行完成后是否自动触发正负向双复验（默认 true）"},
+						"auto_resolve_on_pass":   map[string]any{"type": "boolean", "description": "可选：双复验正负向全部通过后是否自动关闭关联事件与告警（默认 false）"},
 						"steps": map[string]any{
 							"type":        "array",
 							"minItems":    1,
@@ -778,6 +813,97 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			"attack_chains_count":  len(chains),
 			"attack_chains":        chains,
 		}), false
+
+	case "run_business_dual_verification":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		var args struct {
+			AssetIDs              []string `json:"asset_ids"`
+			ServerIDs             []string `json:"server_ids"`
+			EventIDs              []string `json:"event_ids"`
+			ChainIDs              []string `json:"chain_ids"`
+			ApprovalID            string   `json:"approval_id"`
+			IncludeActiveMutation *bool    `json:"include_active_mutation"`
+			AutoResolve           bool     `json:"auto_resolve"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		for _, sid := range args.ServerIDs {
+			if !isServerAllowed(c.token, sid) {
+				return fmt.Sprintf("当前 MCP 令牌无权复验服务器 %s", sid), true
+			}
+		}
+		for _, aid := range args.AssetIDs {
+			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+				return fmt.Sprintf("当前 MCP 令牌无权复验业务资产 %s", aid), true
+			}
+		}
+		incActive := true
+		if args.IncludeActiveMutation != nil {
+			incActive = *args.IncludeActiveMutation
+		}
+		var allowedServers []string
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			allowedServers = c.token.AllowedServers
+		}
+		report, err := s.business.RunDualVerification(c.reqCtx, business.DualVerifyRequest{
+			TriggerSource:         "mcp",
+			ApprovalID:            strings.TrimSpace(args.ApprovalID),
+			AssetIDs:              args.AssetIDs,
+			ServerIDs:             args.ServerIDs,
+			EventIDs:              args.EventIDs,
+			ChainIDs:              args.ChainIDs,
+			IncludeActiveMutation: incActive,
+			AutoResolve:           args.AutoResolve,
+			AllowedServerIDs:      allowedServers,
+			ClientIP:              c.clientIP,
+		})
+		if err != nil {
+			return "执行修复后双复验失败: " + err.Error(), true
+		}
+		if args.ApprovalID != "" && s.ai != nil {
+			_, _ = s.ai.AttachApprovalDualVerification(args.ApprovalID, report)
+		}
+		return mustMarshalPretty(report), false
+
+	case "run_business_preflight_gate":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		var args struct {
+			AssetIDs              []string `json:"asset_ids"`
+			ServerIDs             []string `json:"server_ids"`
+			Refresh               *bool    `json:"refresh"`
+			Strict                bool     `json:"strict"`
+			IncludeActiveMutation bool     `json:"include_active_mutation"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		for _, sid := range args.ServerIDs {
+			if !isServerAllowed(c.token, sid) {
+				return fmt.Sprintf("当前 MCP 令牌无权检验服务器 %s", sid), true
+			}
+		}
+		for _, aid := range args.AssetIDs {
+			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+				return fmt.Sprintf("当前 MCP 令牌无权检验业务资产 %s", aid), true
+			}
+		}
+		var allowedServers []string
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			allowedServers = c.token.AllowedServers
+		}
+		report, err := s.business.RunPreFlightGate(c.reqCtx, business.PreFlightGateRequest{
+			AssetIDs:              args.AssetIDs,
+			ServerIDs:             args.ServerIDs,
+			Refresh:               args.Refresh,
+			Strict:                args.Strict,
+			IncludeActiveMutation: args.IncludeActiveMutation,
+			AllowedServerIDs:      allowedServers,
+		})
+		if err != nil {
+			return "执行上线前安全门禁失败: " + err.Error(), true
+		}
+		return mustMarshalPretty(report), false
 
 	case "list_alerts":
 		var args struct {
@@ -1216,10 +1342,15 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			return "权限不足：当前 MCP 令牌作用域为 patrol_readonly，仅支持只读取证与报告回写；如需提交变更审批计划，请使用 ops_propose 作用域令牌。", true
 		}
 		var args struct {
-			Title          string `json:"title"`
-			Reason         string `json:"reason"`
-			PatrolRecordID string `json:"patrol_record_id"`
-			Steps          []struct {
+			Title               string   `json:"title"`
+			Reason              string   `json:"reason"`
+			PatrolRecordID      string   `json:"patrol_record_id"`
+			BusinessAssetIDs    []string `json:"business_asset_ids"`
+			BusinessEventIDs    []string `json:"business_event_ids"`
+			AttackChainIDs      []string `json:"attack_chain_ids"`
+			AutoVerifyAfterExec *bool    `json:"auto_verify_after_exec"`
+			AutoResolveOnPass   bool     `json:"auto_resolve_on_pass"`
+			Steps               []struct {
 				Type            string   `json:"type"`
 				Title           string   `json:"title"`
 				Reason          string   `json:"reason"`
@@ -1271,15 +1402,28 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			})
 		}
 
+		for _, aid := range args.BusinessAssetIDs {
+			if s.business != nil {
+				if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+					return fmt.Sprintf("当前 MCP 令牌无权关联业务资产 %s", aid), true
+				}
+			}
+		}
+
 		ap, err := s.ai.CreateExternalChangePlan(c.reqCtx, aiops.ExternalChangePlanInput{
-			Title:          args.Title,
-			Reason:         args.Reason,
-			PatrolRecordID: args.PatrolRecordID,
-			TokenID:        c.token.ID,
-			TokenName:      c.token.Name,
-			ClientName:     clientName,
-			Steps:          stepInputs,
-			ClientIP:       c.clientIP,
+			Title:               args.Title,
+			Reason:              args.Reason,
+			PatrolRecordID:      args.PatrolRecordID,
+			BusinessAssetIDs:    args.BusinessAssetIDs,
+			BusinessEventIDs:    args.BusinessEventIDs,
+			AttackChainIDs:      args.AttackChainIDs,
+			AutoVerifyAfterExec: args.AutoVerifyAfterExec,
+			AutoResolveOnPass:   args.AutoResolveOnPass,
+			TokenID:             c.token.ID,
+			TokenName:           c.token.Name,
+			ClientName:          clientName,
+			Steps:               stepInputs,
+			ClientIP:            c.clientIP,
 		})
 		if err != nil {
 			return "提交变更审批计划失败: " + err.Error(), true
@@ -1965,11 +2109,24 @@ func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business
 		}
 	}
 	cp.Settings.Assets = filteredSettingsAssets
+	filteredBackupTargets := make([]vault.BusinessBackupTarget, 0, len(ov.Settings.BackupTargets))
+	for _, bt := range ov.Settings.BackupTargets {
+		if isServerAllowed(tok, bt.ServerID) && (bt.AssetID == "" || !disallowedAssetIDs[bt.AssetID]) {
+			filteredBackupTargets = append(filteredBackupTargets, bt)
+		}
+	}
+	cp.Settings.BackupTargets = filteredBackupTargets
 
+	allowedApexes := make(map[string]bool)
 	cp.Assets = make([]business.AssetCardItem, 0, len(ov.Assets))
 	for _, item := range ov.Assets {
 		if isBusinessAssetAllowedByToken(tok, item.Asset) {
 			cp.Assets = append(cp.Assets, item)
+			for _, d := range item.Asset.Domains {
+				if ap := business.ExtractApexDomain(d); ap != "" {
+					allowedApexes[ap] = true
+				}
+			}
 		} else {
 			disallowedAssetIDs[item.Asset.ID] = true
 		}
@@ -1978,6 +2135,39 @@ func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business
 	for _, hs := range ov.HostSnapshots {
 		if isServerAllowed(tok, hs.ServerID) {
 			cp.HostSnapshots = append(cp.HostSnapshots, sanitizeHostDefenseSnapshotForToken(hs, vantageScope))
+		}
+	}
+	cp.BackupSnapshots = make([]vault.BackupTargetSnapshot, 0, len(ov.BackupSnapshots))
+	for _, bs := range ov.BackupSnapshots {
+		if isServerAllowed(tok, bs.ServerID) && (bs.AssetID == "" || !disallowedAssetIDs[bs.AssetID]) {
+			cp.BackupSnapshots = append(cp.BackupSnapshots, bs)
+		}
+	}
+	cp.CTSnapshots = make([]vault.CTDomainSnapshot, 0, len(ov.CTSnapshots))
+	for _, cs := range ov.CTSnapshots {
+		if allowedApexes[strings.ToLower(cs.ApexDomain)] {
+			cp.CTSnapshots = append(cp.CTSnapshots, cs)
+		}
+	}
+	cp.DualVerifications = make([]vault.DualVerificationReport, 0, len(ov.DualVerifications))
+	for _, dv := range ov.DualVerifications {
+		ok := true
+		for _, sid := range dv.ServerIDs {
+			if !isServerAllowed(tok, sid) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			for _, aid := range dv.AssetIDs {
+				if disallowedAssetIDs[aid] {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			cp.DualVerifications = append(cp.DualVerifications, dv)
 		}
 	}
 	cp.Discoveries = make([]vault.BusinessDiscoveredCandidate, 0, len(ov.Discoveries))

@@ -59,21 +59,27 @@ type KPIStats struct {
 	StarredTotal       int `json:"starred_total"`
 	SourcesOK          int `json:"sources_ok"`
 	SourcesTotal       int `json:"sources_total"`
+	ExploitableNow     int `json:"exploitable_now"`
+	MitigatedInternal  int `json:"mitigated_internal"`
+	ScheduledUpgrade   int `json:"scheduled_upgrade"`
+	NotAffected        int `json:"not_affected"`
+	ScannedHosts       int `json:"scanned_hosts"`
 }
 
 // QueryFilter controls server-side filtering and pagination for GET /api/vulns/overview.
 type QueryFilter struct {
-	AppIDs     []string
-	Categories []string
-	Severities []string
-	State      string // "all", "unread", "starred", "ignored"
-	KEVOnly    bool
-	FixedOnly  bool
-	Days       int // 0 = all, otherwise 1/7/30/90
-	Search     string
-	Since      time.Time // Optional incremental polling marker
-	Limit      int
-	Offset     int
+	AppIDs              []string
+	Categories          []string
+	Severities          []string
+	ExploitabilityTiers []string // "exploitable_now", "mitigated_internal", "scheduled_upgrade", "not_affected", "affected" (exploitable+mitigated+scheduled)
+	State               string   // "all", "unread", "starred", "ignored"
+	KEVOnly             bool
+	FixedOnly           bool
+	Days                int // 0 = all, otherwise 1/7/30/90
+	Search              string
+	Since               time.Time // Optional incremental polling marker
+	Limit               int
+	Offset              int
 }
 
 // OverviewResponse is returned by GET /api/vulns/overview.
@@ -476,9 +482,15 @@ func (s *Service) SyncNow(ctx context.Context, targetAppIDs []string) (*SyncResu
 		settings.MaxRecords,
 	)
 
+	// Re-evaluate real-world fleet exploitability & mirror exploitable_now Critical/High/KEV advisories to AlertCenter!
+	fc := BuildFleetContext(s.cfg.Store)
+	if fc.HasHostFingerprints() {
+		s.SyncExploitableAlertsWithContext(fc)
+	}
+
 	// Optional Webhook / QQ Bot notification for truly new Critical/High/KEV advisories (never spam on cold first sync)
 	if !isFirstSync && len(newlyAdded) > 0 && (settings.NotifyWebhook || s.cfg.EventNotifier != nil) {
-		s.notifyNewAdvisories(ctx, settings, newlyAdded)
+		s.notifyNewAdvisories(ctx, settings, newlyAdded, fc)
 	}
 
 	rt := s.RuntimeStatus()
@@ -727,13 +739,17 @@ func (s *Service) BuildOverview(q QueryFilter) (*OverviewResponse, error) {
 	rt := s.cfg.Store.GetVulnRuntimeSnapshot()
 	catalog := BuildResolvedCatalog(settings)
 	watchedSet := settings.ActiveWatchedAppSet()
+	fc := BuildFleetContext(s.cfg.Store)
+	hasFingerprints := fc.HasHostFingerprints()
 
 	now := time.Now().UTC()
 	sevenDaysAgo := now.AddDate(0, 0, -7)
 
 	// 1. Collect all advisories belonging to currently watched apps (unchecking an app hides it immediately!)
 	watchedAdvisories := make([]vault.VulnAdvisory, 0, len(rt.Advisories))
-	kpi := KPIStats{}
+	kpi := KPIStats{
+		ScannedHosts: fc.ScannedHostCount(),
+	}
 	for _, st := range rt.SourceStatus {
 		kpi.SourcesTotal++
 		if st.OK {
@@ -753,6 +769,9 @@ func (s *Service) BuildOverview(q QueryFilter) (*OverviewResponse, error) {
 		if !matched {
 			continue
 		}
+		if hasFingerprints {
+			adv.Exploitability = EvaluateAdvisoryExploitability(adv, fc, now)
+		}
 		watchedAdvisories = append(watchedAdvisories, adv)
 
 		if !q.Since.IsZero() && !adv.FirstSeenAt.IsZero() && adv.FirstSeenAt.After(q.Since) && !adv.IsIgnored {
@@ -766,6 +785,18 @@ func (s *Service) BuildOverview(q QueryFilter) (*OverviewResponse, error) {
 			continue
 		}
 		kpi.Total++
+		if adv.Exploitability != nil {
+			switch adv.Exploitability.Tier {
+			case vault.VulnTierExploitableNow:
+				kpi.ExploitableNow++
+			case vault.VulnTierMitigatedInternal:
+				kpi.MitigatedInternal++
+			case vault.VulnTierScheduledUpgrade:
+				kpi.ScheduledUpgrade++
+			case vault.VulnTierNotAffected:
+				kpi.NotAffected++
+			}
+		}
 		switch adv.Severity {
 		case vault.VulnSeverityCritical:
 			kpi.Critical++
@@ -844,6 +875,13 @@ func (s *Service) BuildOverview(q QueryFilter) (*OverviewResponse, error) {
 			sevFilter[vault.NormalizeVulnSeverity(t)] = struct{}{}
 		}
 	}
+	tierFilter := make(map[string]struct{}, len(q.ExploitabilityTiers))
+	for _, tr := range q.ExploitabilityTiers {
+		t := strings.ToLower(strings.TrimSpace(tr))
+		if t != "" && t != "all" {
+			tierFilter[t] = struct{}{}
+		}
+	}
 	searchLow := strings.ToLower(strings.TrimSpace(q.Search))
 	var dayCutoff time.Time
 	if q.Days > 0 {
@@ -897,6 +935,20 @@ func (s *Service) BuildOverview(q QueryFilter) (*OverviewResponse, error) {
 		}
 		if len(sevFilter) > 0 {
 			if _, ok := sevFilter[adv.Severity]; !ok {
+				continue
+			}
+		}
+		if len(tierFilter) > 0 {
+			curTier := string(vault.VulnTierUnknown)
+			if adv.Exploitability != nil && adv.Exploitability.Tier != "" {
+				curTier = string(adv.Exploitability.Tier)
+			}
+			_, directMatch := tierFilter[curTier]
+			_, affectedGroup := tierFilter["affected"]
+			isAffected := curTier == string(vault.VulnTierExploitableNow) ||
+				curTier == string(vault.VulnTierMitigatedInternal) ||
+				curTier == string(vault.VulnTierScheduledUpgrade)
+			if !directMatch && !(affectedGroup && isAffected) {
 				continue
 			}
 		}
@@ -1004,8 +1056,19 @@ func (s *Service) ExplainAdvisory(ctx context.Context, advisoryID string, force 
   "verification_cmd": "一条安全的只读 Shell 命令用于检查服务器当前软件版本（如 nginx -v 或 openssl version）"
 }`
 
+	fleetHint := ""
+	if fc := BuildFleetContext(s.cfg.Store); fc.HasHostFingerprints() {
+		if ex := EvaluateAdvisoryExploitability(*adv, fc, time.Now().UTC()); ex != nil && len(ex.Targets) > 0 {
+			var lines []string
+			for _, t := range ex.Targets[:min(6, len(ex.Targets))] {
+				lines = append(lines, fmt.Sprintf("- 主机 %s: %s %s [%s] (%s)", t.ServerName, t.ComponentName, t.InstalledVersion, t.Tier, t.Reason))
+			}
+			fleetHint = "\n本集群受影响主机实态：\n" + strings.Join(lines, "\n")
+		}
+	}
+
 	userPrompt := fmt.Sprintf(
-		"漏洞编号: %s (CVE: %s, GHSA: %s)\n关联应用: %s\n等级与分数: %s (CVSS %.1f)\n是否已知在野利用(CISA KEV): %v\n受影响版本: %s\n官方修复版本: %s\n官方标题: %s\n官方摘要: %s\n官方详情:\n%s",
+		"漏洞编号: %s (CVE: %s, GHSA: %s)\n关联应用: %s\n等级与分数: %s (CVSS %.1f)\n是否已知在野利用(CISA KEV): %v\n受影响版本: %s\n官方修复版本: %s\n官方标题: %s\n官方摘要: %s\n官方详情:\n%s%s",
 		adv.ID,
 		adv.CVEID,
 		adv.GHSAID,
@@ -1018,6 +1081,7 @@ func (s *Service) ExplainAdvisory(ctx context.Context, advisoryID string, force 
 		adv.Title,
 		adv.Summary,
 		truncateRunes(adv.Details, 2400),
+		fleetHint,
 	)
 
 	content, model, err := s.cfg.AICompleter(ctx, sysPrompt, userPrompt)
@@ -1103,24 +1167,100 @@ func (s *Service) TestWebhook(ctx context.Context, customURL string, reusePatrol
 	return nil
 }
 
-func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSettings, newlyAdded []vault.VulnAdvisory) {
+// SyncExploitableAlerts re-evaluates watched advisories against latest host/business fingerprints
+// and mirrors exploitable_now Critical/High/KEV findings into AlertCenter.
+func (s *Service) SyncExploitableAlerts() {
+	if s.cfg.Store == nil || !s.cfg.Store.IsReady() {
+		return
+	}
+	fc := BuildFleetContext(s.cfg.Store)
+	if !fc.HasHostFingerprints() {
+		return
+	}
+	s.SyncExploitableAlertsWithContext(fc)
+}
+
+func (s *Service) SyncExploitableAlertsWithContext(fc FleetContext) {
+	if s.cfg.Store == nil || !s.cfg.Store.IsReady() {
+		return
+	}
+	settings, err := s.cfg.Store.GetVulnSettings()
+	if err != nil {
+		return
+	}
+	watchedSet := settings.ActiveWatchedAppSet()
+	rt := s.cfg.Store.GetVulnRuntimeSnapshot()
+	now := time.Now().UTC()
+	evaluated := make([]vault.VulnAdvisory, 0, len(rt.Advisories))
+	for _, adv := range rt.Advisories {
+		matched := false
+		for _, appID := range adv.AppIDs {
+			if _, ok := watchedSet[appID]; ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		adv.Exploitability = EvaluateAdvisoryExploitability(adv, fc, now)
+		evaluated = append(evaluated, adv)
+	}
+	s.cfg.Store.SyncVulnExploitableAlerts(evaluated, now)
+}
+
+func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSettings, newlyAdded []vault.VulnAdvisory, fc FleetContext) {
 	minRank := vault.VulnSeverityRank(settings.NotifyMinSeverity)
+	hasFingerprints := fc.HasHostFingerprints()
+	now := time.Now().UTC()
 	var hits []vault.VulnAdvisory
 	for _, adv := range newlyAdded {
 		if s.cfg.Store.IsVulnNotified(adv.ID) {
 			continue
 		}
+		if hasFingerprints {
+			adv.Exploitability = EvaluateAdvisoryExploitability(adv, fc, now)
+		}
+		if settings.NotifyOnlyAffected && hasFingerprints {
+			if adv.Exploitability == nil ||
+				(adv.Exploitability.Tier != vault.VulnTierExploitableNow &&
+					adv.Exploitability.Tier != vault.VulnTierMitigatedInternal) {
+				continue
+			}
+		}
 		if settings.NotifyKEVOnly && !adv.IsKEV {
 			continue
 		}
 		if !adv.IsKEV && vault.VulnSeverityRank(adv.Severity) < minRank {
-			continue
+			// Always notify real exploitable_now advisories if severity >= High
+			if !(adv.Exploitability != nil && adv.Exploitability.Tier == vault.VulnTierExploitableNow && vault.VulnSeverityRank(adv.Severity) >= vault.VulnSeverityRank(vault.VulnSeverityHigh)) {
+				continue
+			}
 		}
 		hits = append(hits, adv)
 	}
 	if len(hits) == 0 {
 		return
 	}
+
+	// Sort real exploitable_now advisories to the very top of notifications!
+	sort.SliceStable(hits, func(i, j int) bool {
+		ti := 0
+		if hits[i].Exploitability != nil {
+			ti = ExploitabilityTierRank(hits[i].Exploitability.Tier)
+		}
+		tj := 0
+		if hits[j].Exploitability != nil {
+			tj = ExploitabilityTierRank(hits[j].Exploitability.Tier)
+		}
+		if ti != tj {
+			return ti > tj
+		}
+		if hits[i].IsKEV != hits[j].IsKEV {
+			return hits[i].IsKEV
+		}
+		return vault.VulnSeverityRank(hits[i].Severity) > vault.VulnSeverityRank(hits[j].Severity)
+	})
 
 	var channels []vault.WebhookChannel
 	if settings.NotifyWebhook {
@@ -1133,10 +1273,20 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 	sentAny := false
 	if len(channels) > 0 {
 		hasCritOrKEV := false
+		exploitableCnt := 0
 		var md strings.Builder
-		md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新的主流应用官方高危漏洞动态\n", len(hits)))
+		for _, a := range hits {
+			if a.Exploitability != nil && a.Exploitability.Tier == vault.VulnTierExploitableNow {
+				exploitableCnt++
+			}
+		}
+		if exploitableCnt > 0 {
+			md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新漏洞动态（其中 %d 条真实可打穿受管主机！）\n", len(hits), exploitableCnt))
+		} else {
+			md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新的主流应用官方高危漏洞动态\n", len(hits)))
+		}
 		for i, a := range hits {
-			if a.Severity == vault.VulnSeverityCritical || a.IsKEV {
+			if a.Severity == vault.VulnSeverityCritical || a.IsKEV || (a.Exploitability != nil && a.Exploitability.Tier == vault.VulnTierExploitableNow) {
 				hasCritOrKEV = true
 			}
 			if i >= 8 {
@@ -1147,12 +1297,23 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 			if a.IsKEV {
 				kevBadge = " 🔥[在野利用 KEV]"
 			}
+			tierBadge := ""
+			if a.Exploitability != nil {
+				switch a.Exploitability.Tier {
+				case vault.VulnTierExploitableNow:
+					tierBadge = fmt.Sprintf(" 🚨[真实可打穿 · 命中 %d 主机: %s]", a.Exploitability.AffectedHostCount, summarizeTargetNames(a.Exploitability.Targets, vault.VulnTierExploitableNow))
+				case vault.VulnTierMitigatedInternal:
+					tierBadge = fmt.Sprintf(" 🛡️[内网缓解 · 命中 %d 主机]", a.Exploitability.AffectedHostCount)
+				case vault.VulnTierScheduledUpgrade:
+					tierBadge = " 🗓️[计划升级]"
+				}
+			}
 			fixHint := "暂无明确补丁"
 			if a.FixedVersion != "" {
 				fixHint = "修复版本: `" + a.FixedVersion + "`"
 			}
-			md.WriteString(fmt.Sprintf("- **[%s]%s %s** (%s) — %s（%s）\n",
-				strings.ToUpper(string(a.Severity)), kevBadge, a.ID, strings.Join(a.AppNames, "/"), truncateRunes(a.Title, 90), fixHint))
+			md.WriteString(fmt.Sprintf("- **[%s]%s%s %s** (%s) — %s（%s）\n",
+				strings.ToUpper(string(a.Severity)), tierBadge, kevBadge, a.ID, strings.Join(a.AppNames, "/"), truncateRunes(a.Title, 90), fixHint))
 		}
 
 		color := "orange"
@@ -1160,6 +1321,9 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 			color = "red"
 		}
 		title := fmt.Sprintf("ServerNeedSafe · 发现 %d 条新官方漏洞修复动态", len(hits))
+		if exploitableCnt > 0 {
+			title = fmt.Sprintf("ServerNeedSafe · 发现 %d 条真实可打穿受管主机漏洞", exploitableCnt)
+		}
 		payload := map[string]any{
 			"source":     "ServerNeedSafe",
 			"event":      "vuln.new_advisories",

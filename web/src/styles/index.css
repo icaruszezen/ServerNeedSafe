@@ -8352,424 +8352,12 @@ pre,
 }
 
 /* ==========================================================================
-   NewAPI Security & Attack Monitor Page (.na-*)
+   Shared Business / Attack Monitor Primitives (.na-*)
+   (Legacy NewAPIMonitor-only styles removed in Phase 2 cleanup)
    ========================================================================== */
-
-.na-page {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-}
-
-.na-subtabs-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 24px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-}
-
-.na-subtabs-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.na-pill-count {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  font-family: var(--font-mono);
-}
-
-.na-pill-count.danger {
-  background: var(--danger-soft);
-  color: var(--danger-text);
-  border: 1px solid var(--danger-border);
-}
-
-.na-pill-count.amber {
-  background: var(--amber-soft);
-  color: var(--amber-text);
-  border: 1px solid var(--amber-border);
-}
-
-.group-pill.active .na-pill-count.amber {
-  background: rgba(245, 158, 11, 0.24);
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.45);
-}
-
-.group-pill.active .na-pill-count.danger {
-  background: rgba(239, 68, 68, 0.24);
-  color: #fca5a5;
-  border-color: rgba(248, 113, 113, 0.45);
-}
-
-[data-theme="dark"] .group-pill.active .na-pill-count.amber {
-  background: rgba(217, 119, 6, 0.16);
-  color: #b45309;
-  border-color: rgba(217, 119, 6, 0.35);
-}
-
-[data-theme="dark"] .group-pill.active .na-pill-count.danger {
-  background: rgba(220, 38, 38, 0.14);
-  color: #b91c1c;
-  border-color: rgba(220, 38, 38, 0.32);
-}
-
-.na-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 18px 24px 32px;
-}
-
-.na-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.na-panel-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.na-panel-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.na-meta-muted {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
 
 .na-kpi-grid {
   grid-template-columns: repeat(5, minmax(0, 1fr));
-}
-
-/* Auto-Discovery Prompt Banner */
-.na-discovery-banner {
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--accent-teal-border);
-  background: linear-gradient(135deg, var(--accent-teal-soft), var(--bg-surface));
-  padding: 14px 16px;
-  box-shadow: var(--shadow-xs);
-}
-
-.na-discovery-head {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-bottom: 12px;
-}
-
-.na-discovery-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 14px;
-  color: var(--text-primary);
-}
-
-.na-discovery-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.na-discovery-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-}
-
-.na-discovery-info {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.na-discovery-row-top {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.na-discovery-meta {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.na-discovery-reasons {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.na-reason-pill {
-  font-size: 11px;
-  color: var(--accent-teal);
-  background: var(--accent-teal-soft);
-  border: 1px solid var(--accent-teal-border);
-  padding: 1px 7px;
-  border-radius: 999px;
-}
-
-.na-discovery-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-/* Instance Cards */
-.na-instance-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.na-instance-card {
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--bg-subtle);
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease;
-}
-
-.na-instance-card:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-xs);
-}
-
-.na-instance-card.is-critical {
-  border-left: 3px solid var(--danger-text);
-}
-
-.na-instance-card.is-warning {
-  border-left: 3px solid var(--amber-text);
-}
-
-.na-inst-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.na-inst-title-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.na-inst-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.na-inst-name {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.na-inst-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.na-inst-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.na-inst-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.na-metric-box {
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.na-metric-box-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.na-metric-box-main {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
-.na-metric-box-sub {
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.na-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
-}
-
-.na-dot.ok {
-  background: var(--status-online);
-  box-shadow: 0 0 0 3px var(--accent-teal-soft);
-}
-
-.na-dot.danger {
-  background: var(--danger-text);
-  box-shadow: 0 0 0 3px var(--danger-soft);
-}
-
-.na-inst-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border-subtle);
-}
-
-.na-inst-fault-text {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.na-inst-foot-tags {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/* Tables & Mini Events */
-.na-table-scroll {
-  width: 100%;
-  overflow-x: auto;
-}
-
-.na-compact-table th,
-.na-compact-table td {
-  padding: 8px 10px;
-  font-size: 12.5px;
-}
-
-.na-mini-events {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.na-mini-event-row {
-  padding: 10px 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.na-mini-event-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.na-mini-event-title {
-  font-size: 13px;
-  color: var(--text-primary);
-}
-
-.na-mini-event-desc {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.na-mini-event-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* Detail View */
-.na-detail-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
 }
 
 .na-fault-banner {
@@ -8784,7 +8372,8 @@ pre,
   background: var(--bg-surface);
 }
 
-.na-fault-banner.tone-teal {
+.na-fault-banner.tone-teal,
+.na-fault-banner.tone-green {
   border-color: var(--accent-teal-border);
   background: var(--accent-teal-soft);
 }
@@ -8814,12 +8403,6 @@ pre,
   flex-wrap: wrap;
   font-size: 12px;
   color: var(--text-secondary);
-}
-
-.na-three-col {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
 }
 
 .na-chart-card {
@@ -8854,33 +8437,6 @@ pre,
   width: 100%;
   height: auto;
   display: block;
-}
-
-.na-target-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.na-target-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.na-target-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.na-target-name {
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Events Timeline */
@@ -9124,24 +8680,14 @@ pre,
   .na-kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-  .na-three-col {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (max-width: 860px) {
   .na-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .na-inst-metrics {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .na-form-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .na-discovery-item {
-    flex-direction: column;
-    align-items: flex-start;
   }
 }
 
@@ -9597,7 +9143,7 @@ pre,
 
 .biz-host-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px;
 }
 
@@ -9694,5 +9240,201 @@ pre,
   .biz-discovery-item {
     flex-direction: column;
     align-items: flex-start;
+  }
+}
+
+/* ==========================================================================
+   Phase 2: Vuln Exploitability & Dual Verification Styles
+   ========================================================================== */
+
+.vuln-kpi-grid-6 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.vuln-kpi-card.kpi-exploitable {
+  border-color: var(--danger-border);
+  background: linear-gradient(135deg, var(--danger-soft), var(--bg-surface));
+}
+
+.vuln-kpi-card.kpi-exploitable .vuln-kpi-top,
+.vuln-kpi-card.kpi-exploitable .vuln-kpi-val {
+  color: var(--danger-text);
+}
+
+.vuln-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.vuln-tier-badge.tier-exploitable {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+}
+
+.vuln-tier-badge.tier-mitigated {
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  border-color: var(--amber-border);
+}
+
+.vuln-tier-badge.tier-scheduled {
+  background: var(--accent-teal-soft);
+  color: var(--accent-teal);
+  border-color: var(--accent-teal-border);
+}
+
+.vuln-tier-badge.tier-safe,
+.vuln-tier-badge.tier-unknown {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+}
+
+.vuln-affected-targets-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.vuln-affected-targets-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.vuln-target-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.vuln-target-chip.is-critical {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.vuln-target-chip.is-warn {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber-text);
+}
+
+.vuln-exploit-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  margin-bottom: 12px;
+}
+
+.vuln-exploit-box.tier-exploitable_now {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.vuln-exploit-box.tier-mitigated_internal {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+}
+
+.vuln-exploit-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vuln-exploit-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vuln-exploit-target-row {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+}
+
+.dual-verify-inline-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.dual-verify-inline-box.status-passed {
+  border-color: var(--accent-teal-border);
+  background: var(--accent-teal-soft);
+}
+
+.dual-verify-inline-box.status-failed {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.dual-verify-inline-box.status-partial {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+}
+
+.dual-verify-check-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.dual-verify-col-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.dual-verify-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  margin-bottom: 6px;
+}
+
+@media (max-width: 1280px) {
+  .vuln-kpi-grid-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .vuln-kpi-grid-6 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dual-verify-check-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

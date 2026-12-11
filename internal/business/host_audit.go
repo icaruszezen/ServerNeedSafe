@@ -45,6 +45,7 @@ var (
 	ufwNamedRe       = regexp.MustCompile(`(?i)^(OpenSSH|SSH|HTTP|HTTPS|Nginx\s+Full|Nginx\s+HTTP|Nginx\s+HTTPS|Apache\s+Full|Apache\s+Secure|Apache)(?:\s+\(v6\))?\s+(?:ALLOW|LIMIT)(?:\s+IN)?\s+(Anywhere|0\.0\.0\.0/0|::/0)`)
 	nftDportSingleRe = regexp.MustCompile(`\bdport\s+(\d+)(?:-(\d+))?\b`)
 	nftDportSetRe    = regexp.MustCompile(`\bdport\s*\{\s*([^}]+)\}`)
+	semverTokenRe    = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?(?:p\d+|[a-z])?(?:-[a-zA-Z0-9.+~]+)?)`)
 )
 
 // BuildHostDefenseScript constructs a single-pass, strictly read-only, low-priority POSIX shell script
@@ -204,6 +205,99 @@ if command -v tailscale >/dev/null 2>&1; then
     printf "TS_SELF_JSON=%s\n" "$(printf "%s" "$TS_ST" | tr -d '\r\n' | head -c 8192)"
   fi
 fi
+if command -v wg >/dev/null 2>&1; then
+  sns_low 2 wg show all dump | awk 'NF>=5 {print "WG_PEER=" $1 "|" substr($2,1,8) "|" $5}' | head -n 30
+fi
+for wgcfg in /etc/wireguard/*.conf; do
+  [ -r "$wgcfg" ] || continue
+  wgbase=$(basename "$wgcfg" .conf)
+  sns_low 2 awk -v ifn="$wgbase" 'BEGIN{IGNORECASE=1} /^[[:space:]]*AllowedIPs[[:space:]]*=/ {sub(/^[[:space:]]*AllowedIPs[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, ""); print "WG_CONF=" ifn "|" $0}' "$wgcfg" | head -n 20
+done
+if command -v ip >/dev/null 2>&1; then
+  sns_low 2 ip rule show | head -n 40 | sed 's/^/IP_RULE=/'
+  sns_low 2 ip route show table all | awk '/table[[:space:]]+/ && $0 !~ /table[[:space:]]+(local|main|default)([[:space:]]|$)/ {print "IP_RT=" $0}' | head -n 60
+  sns_low 2 ip -4 -o addr show | awk '$2 ~ /^(docker|br-)/ {print "DOCKER_BR=" $2 "|" $4}' | head -n 16
+fi
+
+echo "===BIZ_HOST:EGRESS_IMDS==="
+if command -v curl >/dev/null 2>&1; then
+  IMDS_CODE=$(sns_low 2 curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 1 http://169.254.169.254/latest/meta-data/ || echo "000")
+  printf "IMDS_V1_CODE=%s\n" "${IMDS_CODE:-000}"
+fi
+if command -v iptables >/dev/null 2>&1; then
+  sns_low 2 iptables -S OUTPUT | awk '/(DROP|REJECT)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_IPT=" $0}' | head -n 30
+  sns_low 2 iptables -S DOCKER-USER | awk '/(DROP|REJECT)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_DOCKER=" $0}' | head -n 30
+fi
+if command -v nft >/dev/null 2>&1; then
+  sns_low 2 nft list ruleset | awk '/(drop|reject)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_NFT=" $0}' | head -n 30
+fi
+
+echo "===BIZ_HOST:COMPONENTS==="
+if [ -r /etc/os-release ]; then
+  awk -F= '/^(ID|VERSION_ID)=/ {gsub(/"/, "", $2); print "OS_" $1 "=" $2}' /etc/os-release 2>/dev/null
+fi
+printf "COMP=linux-kernel|Linux Kernel|%s\n" "$(uname -r 2>/dev/null || true)"
+if command -v ssh >/dev/null 2>&1; then
+  SSH_V=$(ssh -V 2>&1 | head -n 1 | tr '\r\n' ' ')
+  [ -n "$SSH_V" ] && printf "COMP=openssh|OpenSSH|%s\n" "$SSH_V"
+fi
+if command -v openssl >/dev/null 2>&1; then
+  OSSL_V=$(openssl version 2>&1 | head -n 1 | tr '\r\n' ' ')
+  [ -n "$OSSL_V" ] && printf "COMP=openssl|OpenSSL|%s\n" "$OSSL_V"
+fi
+if command -v nginx >/dev/null 2>&1; then
+  NGX_OUT=$(nginx -V 2>&1 || true)
+  NGX_V=$(printf "%s\n" "$NGX_OUT" | grep -i 'nginx version:' | head -n 1)
+  [ -n "$NGX_V" ] && printf "COMP=nginx|Nginx|%s\n" "$NGX_V"
+  NGX_ARGS=$(printf "%s\n" "$NGX_OUT" | grep -i 'configure arguments:' | head -n 1)
+  [ -n "$NGX_ARGS" ] && printf "NGINX_ARGS=%s\n" "$NGX_ARGS"
+fi
+if command -v caddy >/dev/null 2>&1; then
+  CADDY_V=$(sns_low 2 caddy version | head -n 1 || true)
+  [ -n "$CADDY_V" ] && printf "COMP=caddy|Caddy|%s\n" "$CADDY_V"
+fi
+if command -v traefik >/dev/null 2>&1; then
+  TRK_V=$(sns_low 2 traefik version | grep -i 'Version:' | head -n 1 || true)
+  [ -n "$TRK_V" ] && printf "COMP=traefik|Traefik|%s\n" "$TRK_V"
+fi
+if command -v docker >/dev/null 2>&1; then
+  DK_V=$(sns_low 2 docker version --format '{{.Server.Version}}' | head -n 1 || true)
+  [ -n "$DK_V" ] && printf "COMP=docker|Docker|%s\n" "$DK_V"
+fi
+if command -v mysqld >/dev/null 2>&1; then
+  MY_V=$(mysqld --version 2>&1 | head -n 1)
+  [ -n "$MY_V" ] && printf "COMP=mysql|MySQL / MariaDB|%s\n" "$MY_V"
+elif command -v mysql >/dev/null 2>&1; then
+  MY_V=$(mysql --version 2>&1 | head -n 1)
+  [ -n "$MY_V" ] && printf "COMP=mysql|MySQL / MariaDB|%s\n" "$MY_V"
+fi
+if command -v postgres >/dev/null 2>&1; then
+  PG_V=$(postgres --version 2>&1 | head -n 1)
+  [ -n "$PG_V" ] && printf "COMP=postgresql|PostgreSQL|%s\n" "$PG_V"
+elif command -v psql >/dev/null 2>&1; then
+  PG_V=$(psql --version 2>&1 | head -n 1)
+  [ -n "$PG_V" ] && printf "COMP=postgresql|PostgreSQL|%s\n" "$PG_V"
+fi
+if command -v redis-server >/dev/null 2>&1; then
+  RD_V=$(redis-server --version 2>&1 | head -n 1)
+  [ -n "$RD_V" ] && printf "COMP=redis|Redis|%s\n" "$RD_V"
+fi
+if command -v frps >/dev/null 2>&1; then
+  FRP_V=$(sns_low 2 frps -v | head -n 1 || true)
+  [ -n "$FRP_V" ] && printf "COMP=frp|FRP|%s\n" "$FRP_V"
+elif command -v frpc >/dev/null 2>&1; then
+  FRP_V=$(sns_low 2 frpc -v | head -n 1 || true)
+  [ -n "$FRP_V" ] && printf "COMP=frp|FRP|%s\n" "$FRP_V"
+fi
+if command -v tailscale >/dev/null 2>&1; then
+  TS_V=$(sns_low 2 tailscale version | head -n 1 || true)
+  [ -n "$TS_V" ] && printf "COMP=tailscale|Tailscale|%s\n" "$TS_V"
+fi
+if command -v dpkg-query >/dev/null 2>&1; then
+  sns_low 3 dpkg-query -W -f='DPKG=${Package}|${Version}\n' openssh-server openssl nginx nginx-core nginx-full docker-ce docker.io mariadb-server mysql-server postgresql redis-server "linux-image-$(uname -r 2>/dev/null || echo none)" 2>/dev/null | head -n 20
+elif command -v rpm >/dev/null 2>&1; then
+  sns_low 3 rpm -q --qf 'RPM=%{NAME}|%{VERSION}-%{RELEASE}\n' openssh-server openssl nginx docker-ce mariadb-server mysql-server postgresql-server redis kernel 2>/dev/null | grep -v 'is not installed' | head -n 20
+fi
 `)
 
 	if !skipHeavy {
@@ -242,6 +336,10 @@ type HostAuditRawData struct {
 	ContainerRisks      []vault.ContainerSecurityFinding
 	SystemdSandboxRisks []vault.SystemdSandboxFinding
 	TunnelMesh          vault.HostTunnelMeshSummary
+	EgressAudit         vault.HostEgressAudit
+	OSDistroID          string
+	OSDistroVersion     string
+	Components          []vault.HostComponentFingerprint
 	WebrootFindings     []vault.WebrootIOCFinding
 }
 
@@ -255,6 +353,12 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 	section := ""
 	dockerPortOwner := make(map[int]string)
 	nftSkipChain := false
+	compByID := make(map[string]*vault.HostComponentFingerprint)
+	var nginxArgsRaw string
+	distroPkgs := make(map[string]string) // pkgName -> version
+	distroPkgSrc := ""
+	var ipRules []string
+	var ipRoutes []string
 
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -529,6 +633,113 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 				if strings.Contains(jline, `"PrimaryRoutes"`) && !strings.Contains(jline, "null") && !strings.Contains(jline, "[]") {
 					res.TunnelMesh.AdvertisedSubnets = append(res.TunnelMesh.AdvertisedSubnets, jline)
 				}
+			case strings.HasPrefix(line, "WG_PEER="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "WG_PEER="), "|", 3)
+				if len(parts) == 3 {
+					iface := strings.TrimSpace(parts[0])
+					peerPrefix := strings.TrimSpace(parts[1])
+					allowedIPs := strings.TrimSpace(parts[2])
+					if iface != "" && !slices.Contains(res.TunnelMesh.WireGuardInterfaces, iface) {
+						res.TunnelMesh.WireGuardInterfaces = append(res.TunnelMesh.WireGuardInterfaces, iface)
+					}
+					for _, broad := range findBroadWireGuardAllowedIPs(iface, peerPrefix, allowedIPs) {
+						if !slices.Contains(res.TunnelMesh.WireGuardBroadPeers, broad) {
+							res.TunnelMesh.WireGuardBroadPeers = append(res.TunnelMesh.WireGuardBroadPeers, broad)
+						}
+					}
+				}
+			case strings.HasPrefix(line, "WG_CONF="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "WG_CONF="), "|", 2)
+				if len(parts) == 2 {
+					iface := strings.TrimSpace(parts[0])
+					allowedIPs := strings.TrimSpace(parts[1])
+					if iface != "" && !slices.Contains(res.TunnelMesh.WireGuardInterfaces, iface) {
+						res.TunnelMesh.WireGuardInterfaces = append(res.TunnelMesh.WireGuardInterfaces, iface)
+					}
+					for _, broad := range findBroadWireGuardAllowedIPs(iface, "conf", allowedIPs) {
+						if !slices.Contains(res.TunnelMesh.WireGuardBroadPeers, broad) {
+							res.TunnelMesh.WireGuardBroadPeers = append(res.TunnelMesh.WireGuardBroadPeers, broad)
+						}
+					}
+				}
+			case strings.HasPrefix(line, "IP_RULE="):
+				ipRules = append(ipRules, strings.TrimSpace(strings.TrimPrefix(line, "IP_RULE=")))
+			case strings.HasPrefix(line, "IP_RT="):
+				ipRoutes = append(ipRoutes, strings.TrimSpace(strings.TrimPrefix(line, "IP_RT=")))
+			case strings.HasPrefix(line, "DOCKER_BR="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "DOCKER_BR="), "|", 2)
+				if len(parts) == 2 {
+					if pfx, err := netip.ParsePrefix(strings.TrimSpace(parts[1])); err == nil {
+						cidr := pfx.Masked().String()
+						if !slices.Contains(res.TunnelMesh.DockerBridgeSubnets, cidr) {
+							res.TunnelMesh.DockerBridgeSubnets = append(res.TunnelMesh.DockerBridgeSubnets, cidr)
+						}
+					}
+				}
+			}
+
+		case "EGRESS_IMDS":
+			res.EgressAudit.Checked = true
+			switch {
+			case strings.HasPrefix(line, "IMDS_V1_CODE="):
+				res.EgressAudit.IMDSv1Checked = true
+				code, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "IMDS_V1_CODE=")))
+				res.EgressAudit.IMDSStatusCode = code
+				if code == 200 {
+					res.EgressAudit.IMDSv1Exposed = true
+				}
+			case strings.HasPrefix(line, "EG_IPT=") || strings.HasPrefix(line, "EG_DOCKER=") || strings.HasPrefix(line, "EG_NFT="):
+				rule := line[strings.IndexByte(line, '=')+1:]
+				if len(res.EgressAudit.EgressRulesFound) < 20 {
+					res.EgressAudit.EgressRulesFound = append(res.EgressAudit.EgressRulesFound, rule)
+				}
+				if strings.Contains(rule, "127.0.0.") {
+					res.EgressAudit.BlocksLoopback = true
+				}
+				if strings.Contains(rule, "10.0.0.") || strings.Contains(rule, "172.16.") || strings.Contains(rule, "192.168.") {
+					res.EgressAudit.BlocksPrivateNet = true
+				}
+				if strings.Contains(rule, "169.254.169.254") {
+					res.EgressAudit.BlocksMetadata = true
+				}
+			}
+
+		case "COMPONENTS":
+			switch {
+			case strings.HasPrefix(line, "OS_ID="):
+				res.OSDistroID = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "OS_ID=")))
+			case strings.HasPrefix(line, "OS_VERSION_ID="):
+				res.OSDistroVersion = strings.TrimSpace(strings.TrimPrefix(line, "OS_VERSION_ID="))
+			case strings.HasPrefix(line, "COMP="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "COMP="), "|", 3)
+				if len(parts) == 3 {
+					cid := strings.ToLower(strings.TrimSpace(parts[0]))
+					cname := strings.TrimSpace(parts[1])
+					rawVer := strings.TrimSpace(parts[2])
+					upVer := extractComponentVersion(cid, rawVer)
+					if cid != "" && upVer != "" {
+						compByID[cid] = &vault.HostComponentFingerprint{
+							ComponentID:     cid,
+							Name:            cname,
+							UpstreamVersion: upVer,
+							Source:          "binary",
+						}
+					}
+				}
+			case strings.HasPrefix(line, "NGINX_ARGS="):
+				nginxArgsRaw = strings.TrimPrefix(line, "NGINX_ARGS=")
+			case strings.HasPrefix(line, "DPKG="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "DPKG="), "|", 2)
+				if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+					distroPkgs[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+					distroPkgSrc = "dpkg"
+				}
+			case strings.HasPrefix(line, "RPM="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "RPM="), "|", 2)
+				if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+					distroPkgs[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+					distroPkgSrc = "rpm"
+				}
 			}
 
 		case "WEBROOT":
@@ -559,6 +770,52 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 	// Merge container names into DockerNATPorts
 	for p, cname := range dockerPortOwner {
 		res.DockerNATPorts[p] = cname
+	}
+
+	// Evaluate Linux policy routing anomalies
+	res.TunnelMesh.PolicyRouteAnomalies = detectPolicyRouteAnomalies(ipRules, ipRoutes, res.TunnelMesh.TailscaleRunning)
+
+	// Finalize collected component fingerprints with distro packages & Nginx loaded modules
+	if len(compByID) > 0 {
+		if ngx, ok := compByID["nginx"]; ok && nginxArgsRaw != "" {
+			ngx.LoadedModules = extractNginxLoadedModules(nginxArgsRaw)
+		}
+		distroPkgMap := map[string][]string{
+			"linux-kernel": {"linux-image", "kernel"},
+			"openssh":      {"openssh-server"},
+			"openssl":      {"openssl"},
+			"nginx":        {"nginx", "nginx-full", "nginx-core"},
+			"docker":       {"docker-ce", "docker.io"},
+			"mysql":        {"mariadb-server", "mysql-server"},
+			"postgresql":   {"postgresql", "postgresql-server"},
+			"redis":        {"redis-server", "redis"},
+		}
+		ids := make([]string, 0, len(compByID))
+		for id := range compByID {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			c := compByID[id]
+			c.DistroID = res.OSDistroID
+			c.DistroVersion = res.OSDistroVersion
+			for _, candidatePkg := range distroPkgMap[id] {
+				for pkgName, pkgVer := range distroPkgs {
+					if pkgName == candidatePkg || (candidatePkg == "linux-image" && strings.HasPrefix(pkgName, "linux-image-")) {
+						c.DistroPackage = pkgName
+						c.DistroPkgVersion = pkgVer
+						if distroPkgSrc != "" {
+							c.Source = distroPkgSrc
+						}
+						break
+					}
+				}
+				if c.DistroPkgVersion != "" {
+					break
+				}
+			}
+			res.Components = append(res.Components, *c)
+		}
 	}
 
 	// Evaluate sshd -T effective weaknesses
@@ -1113,9 +1370,10 @@ func BuildHostDefenseSnapshot(
 		PublicWebIndicators:    publicWebIndicators,
 		LocalHighRiskListeners: localHighRisk,
 		HasTunnelServer:        hasTunnelServer,
+		MetadataV1Suspected:    raw.EgressAudit.IMDSv1Exposed,
 		RiskLevel:              "safe",
 	}
-	if hasPublicWeb && len(localHighRisk) > 0 {
+	if hasPublicWeb && (len(localHighRisk) > 0 || raw.EgressAudit.IMDSv1Exposed) {
 		hasTunnelOrDockerAPI := false
 		for _, item := range localHighRisk {
 			if item.Category == "tunnel" || item.Category == "docker_api" {
@@ -1123,12 +1381,30 @@ func BuildHostDefenseSnapshot(
 				break
 			}
 		}
-		if hasTunnelOrDockerAPI || hasTunnelServer {
+		if hasTunnelOrDockerAPI || hasTunnelServer || raw.EgressAudit.IMDSv1Exposed {
 			ssrfMatrix.RiskLevel = "critical"
-			ssrfMatrix.Summary = fmt.Sprintf("同机共驻高危跳板：公网 Web/业务与 %d 个本机高敏/穿透监听口共处同一网络命名空间，一旦发生 SSRF 可直接穿透内网或接管容器", len(localHighRisk))
+			if raw.EgressAudit.IMDSv1Exposed {
+				ssrfMatrix.Summary = fmt.Sprintf("高危 SSRF 跳板面：云元数据 IMDSv1 可无 Token 访问且同机存在公网 Web 暴露（另有 %d 个本机高敏端口），SSRF 可直窃云 IAM 凭据", len(localHighRisk))
+			} else {
+				ssrfMatrix.Summary = fmt.Sprintf("同机共驻高危跳板：公网 Web/业务与 %d 个本机高敏/穿透监听口共处同一网络命名空间，一旦发生 SSRF 可直接穿透内网或接管容器", len(localHighRisk))
+			}
 		} else {
 			ssrfMatrix.RiskLevel = "warning"
 			ssrfMatrix.Summary = fmt.Sprintf("同机存在公网 Web 业务与 %d 个本机数据库/管理监听口，需确保应用出网限制已封禁回环与私有网段", len(localHighRisk))
+		}
+	}
+
+	// Evaluate EgressAudit summary issues (neutral display for all hosts; alert gated below on co-located SSRF surface)
+	egressAudit := raw.EgressAudit
+	if egressAudit.IMDSv1Exposed {
+		egressAudit.Issues = append(egressAudit.Issues, "云主机元数据接口 http://169.254.169.254/latest/meta-data/ 无 Token 返回 HTTP 200（IMDSv1 未禁用）")
+	}
+	if egressAudit.Checked {
+		if !egressAudit.BlocksMetadata {
+			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式封禁云元数据地址 169.254.169.254")
+		}
+		if !egressAudit.BlocksPrivateNet {
+			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式限制私有内网段 (RFC1918) 外联")
 		}
 	}
 
@@ -1150,6 +1426,10 @@ func BuildHostDefenseSnapshot(
 		ContainerRisks:      raw.ContainerRisks,
 		SystemdSandboxRisks: raw.SystemdSandboxRisks,
 		TunnelMesh:          raw.TunnelMesh,
+		EgressAudit:         egressAudit,
+		OSDistroID:          raw.OSDistroID,
+		OSDistroVersion:     raw.OSDistroVersion,
+		Components:          raw.Components,
 		WebrootFindings:     raw.WebrootFindings,
 	}
 
@@ -1381,30 +1661,95 @@ func BuildHostDefenseSnapshot(
 		)
 	}
 
-	// Event: Pillar 6 - Tailscale / Mesh route drift on host
+	// Event: Pillar 5 - Cloud IMDSv1 exposed (always Critical)
+	if egressAudit.IMDSv1Exposed {
+		addHostEvent(
+			"biz_imdsv1_exposed", "ssrf_colocation",
+			"云主机元数据 IMDSv1 未禁用", vault.SeverityCritical,
+			"云元数据接口 169.254.169.254 允许无 Token 访问 (IMDSv1)",
+			"无 IMDSv2 Session Token 请求 http://169.254.169.254/latest/meta-data/ 返回 HTTP 200，任意 SSRF 漏洞可直接窃取云主机临时 IAM 凭据",
+			"HTTP 200 (IMDSv1)",
+			"host_imds_audit",
+			"在云控制台/CLI 将实例元数据强制切换为 HttpTokens=required (IMDSv2)，并在宿主机/容器出网封禁 169.254.169.254",
+			"AWS: aws ec2 modify-instance-metadata-options --http-tokens required；或在 iptables OUTPUT/DOCKER-USER 对非特权用户与容器封禁 169.254.169.254。",
+			nil, []string{"GET http://169.254.169.254/latest/meta-data/ -> HTTP 200 (no token)"},
+		)
+	}
+
+	// Event: Pillar 5 - Application Egress Unrestricted (noise-controlled: only when public Web/CMS co-locates with local SSRF jump targets)
+	if egressAudit.Checked && hasPublicWeb && (len(localHighRisk) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) &&
+		!(egressAudit.BlocksLoopback && egressAudit.BlocksPrivateNet && egressAudit.BlocksMetadata) {
+		var missingEg []string
+		if !egressAudit.BlocksMetadata {
+			missingEg = append(missingEg, "未封禁云元数据 169.254.169.254")
+		}
+		if !egressAudit.BlocksPrivateNet {
+			missingEg = append(missingEg, "未封禁 RFC1918 私有网段")
+		}
+		if !egressAudit.BlocksLoopback {
+			missingEg = append(missingEg, "未限制回环 127.0.0.0/8 跨容器出网")
+		}
+		addHostEvent(
+			"biz_egress_unrestricted", "ssrf_colocation",
+			"公网 Web/CMS 共驻跳板面缺少应用出网 Egress 隔离", vault.SeverityWarning,
+			"同机存在公网 Web/CMS 与内网跳板面但未检出出网隔离规则",
+			strings.Join(missingEg, "；"),
+			fmt.Sprintf("缺失 %d 项出网阻断", len(missingEg)),
+			"host_egress_audit",
+			"在 DOCKER-USER / nftables 为高风险 Web/CMS 容器配置出网封禁规则（拒绝 169.254.169.254 与非必要私有内网段）",
+			"对可拉取外部 URL 的 Web/CMS 应用所在容器或运行账号实施出网防火墙限制，阻断 SSRF 探测内网与元数据服务。",
+			nil, missingEg,
+		)
+	}
+
+	// Event: Pillar 6 - Tailscale / WireGuard / Policy Routing drift on host
+	var meshAnomalies []string
 	if raw.TunnelMesh.TailscaleRunning && (raw.TunnelMesh.ExitNodeAdvertised || len(raw.TunnelMesh.AdvertisedSubnets) > 0) {
-		var reasons []string
 		if raw.TunnelMesh.ExitNodeAdvertised {
-			reasons = append(reasons, "已发布 Exit Node 出口节点")
+			meshAnomalies = append(meshAnomalies, "Tailscale 已发布 Exit Node 出口节点")
 		}
 		if len(raw.TunnelMesh.AdvertisedSubnets) > 0 {
-			reasons = append(reasons, fmt.Sprintf("发布子网路由 (%d 项)", len(raw.TunnelMesh.AdvertisedSubnets)))
+			meshAnomalies = append(meshAnomalies, fmt.Sprintf("Tailscale 发布子网路由 (%s)", strings.Join(raw.TunnelMesh.AdvertisedSubnets, ", ")))
 		}
 		if raw.TunnelMesh.IPForwardEnabled {
-			reasons = append(reasons, "内核 ip_forward=1")
+			meshAnomalies = append(meshAnomalies, "内核 ip_forward=1")
 		}
-		raw.TunnelMesh.RouteAnomalies = reasons
+	}
+	expectedMeshSubnets := make(map[string]bool)
+	for _, a := range hostedAssets {
+		for _, sn := range a.MeshExpectedSubnets {
+			expectedMeshSubnets[strings.ToLower(strings.TrimSpace(sn))] = true
+		}
+	}
+	for _, wgBroad := range raw.TunnelMesh.WireGuardBroadPeers {
+		// Check whether the broad CIDR inside this finding is explicitly allowlisted
+		allowlisted := false
+		for exp := range expectedMeshSubnets {
+			if exp != "" && strings.Contains(strings.ToLower(wgBroad), exp) {
+				allowlisted = true
+				break
+			}
+		}
+		if !allowlisted {
+			meshAnomalies = append(meshAnomalies, wgBroad)
+		}
+	}
+	for _, pr := range raw.TunnelMesh.PolicyRouteAnomalies {
+		meshAnomalies = append(meshAnomalies, pr)
+	}
+	if len(meshAnomalies) > 0 {
+		raw.TunnelMesh.RouteAnomalies = meshAnomalies
 		snap.TunnelMesh = raw.TunnelMesh
 		addHostEvent(
 			"biz_mesh_route_drift", "tunnel_mesh",
-			"虚拟组网路由 / Exit Node 暴露检测", vault.SeverityWarning,
-			"检测到 Tailscale 节点对外发布子网路由或 Exit Node",
-			strings.Join(reasons, "；"),
-			fmt.Sprintf("%d 项路由信号", len(reasons)),
+			"虚拟组网（Tailscale / WireGuard / 策略路由）异常漂移", vault.SeverityWarning,
+			fmt.Sprintf("检测到 %d 项虚拟组网或 Linux 策略路由异常漂移", len(meshAnomalies)),
+			strings.Join(meshAnomalies[:min(3, len(meshAnomalies))], "；"),
+			fmt.Sprintf("%d 项路由信号", len(meshAnomalies)),
 			"host_mesh_audit",
-			"核对是否确需发布 Subnet Route / Exit Node，非必要请关闭并收敛 ACL 标签权限",
-			"执行 tailscale set --advertise-exit-node=false --advertise-routes= 并核查虚拟内网路由表。",
-			nil, reasons,
+			"收敛 WireGuard AllowedIPs 至精确主机 /32 网段，核查 ip rule/策略路由表并关闭非预期 Exit Node / Subnet Route",
+			"检查 wg show、/etc/wireguard/*.conf 与 ip rule / ip route show table all，防止全网流量劫持或横向内网渗透。",
+			nil, meshAnomalies[:min(6, len(meshAnomalies))],
 		)
 	}
 
@@ -1475,4 +1820,148 @@ func isNFTRuleSourceOrPrivateRestricted(nftLine string) bool {
 		}
 	}
 	return false
+}
+
+// findBroadWireGuardAllowedIPs inspects a WireGuard peer's comma-separated AllowedIPs for overly broad
+// default routes (0.0.0.0/0, ::/0) or wide RFC1918 blocks (/8, /12, /16) that increase lateral-movement blast radius.
+func findBroadWireGuardAllowedIPs(iface, peerHint, allowedCSV string) []string {
+	var out []string
+	for _, rawTok := range strings.Split(allowedCSV, ",") {
+		tok := strings.TrimSpace(rawTok)
+		if tok == "" || tok == "(none)" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(tok)
+		if err != nil {
+			continue
+		}
+		bits := pfx.Bits()
+		addr := pfx.Addr().Unmap()
+		if bits == 0 {
+			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 包含全流量默认路由 %s", iface, peerHint, pfx.String()))
+		} else if addr.Is4() && bits <= 16 && addr.IsPrivate() {
+			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 授权过宽私网段 %s（建议收敛至精确 /24 或 /32）", iface, peerHint, pfx.String()))
+		}
+	}
+	return out
+}
+
+// detectPolicyRouteAnomalies inspects Linux ip rule & non-standard ip route tables for unexpected default routes
+// or private production-subnet redirections injected into custom tables.
+func detectPolicyRouteAnomalies(rules, routes []string, tailscaleRunning bool) []string {
+	var anomalies []string
+	for _, rt := range routes {
+		low := strings.ToLower(strings.TrimSpace(rt))
+		if low == "" {
+			continue
+		}
+		// Standard Tailscale policy routing table 52 is expected when Tailscale is active,
+		// EXCEPT if a custom default route is injected unexpectedly.
+		isTailscaleTable := strings.Contains(low, " table 52 ") || strings.HasSuffix(low, " table 52")
+		if isTailscaleTable && tailscaleRunning && !strings.HasPrefix(low, "default ") {
+			continue
+		}
+		if strings.HasPrefix(low, "default ") {
+			anomalies = append(anomalies, fmt.Sprintf("策略路由表存在非默认表缺省出口路由: %s", rt))
+		} else if !isTailscaleTable && (strings.HasPrefix(low, "10.") || strings.HasPrefix(low, "172.16.") || strings.HasPrefix(low, "192.168.")) &&
+			(strings.Contains(low, " dev wg") || strings.Contains(low, " dev tun") || strings.Contains(low, " dev tailscale")) {
+			anomalies = append(anomalies, fmt.Sprintf("虚拟组网策略路由表指向私有网段: %s", rt))
+		}
+	}
+	for _, r := range rules {
+		low := strings.ToLower(strings.TrimSpace(r))
+		if low == "" || strings.Contains(low, "lookup local") || strings.Contains(low, "lookup main") || strings.Contains(low, "lookup default") {
+			continue
+		}
+		if tailscaleRunning && (strings.Contains(low, "lookup 52") || strings.Contains(low, "fwmark 0x80000")) {
+			continue
+		}
+		if strings.Contains(low, "from all") && strings.Contains(low, "lookup ") {
+			anomalies = append(anomalies, fmt.Sprintf("检测到自定义全流量 Linux 策略路由规则: %s", r))
+		}
+	}
+	if len(anomalies) > 10 {
+		anomalies = anomalies[:10]
+	}
+	return anomalies
+}
+
+// extractComponentVersion normalizes raw version command output (ssh -V, openssl version, nginx -V, etc.)
+// into a clean comparable upstream version string.
+func extractComponentVersion(componentID, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch componentID {
+	case "linux-kernel":
+		// e.g. "6.1.0-21-amd64" -> "6.1.0"
+		if idx := strings.IndexAny(s, "-+ "); idx > 0 {
+			return s[:idx]
+		}
+		return s
+	case "openssh":
+		// e.g. "OpenSSH_8.9p1 Ubuntu-3ubuntu0.10, OpenSSL 3.0.2 ..."
+		if idx := strings.Index(strings.ToLower(s), "openssh_"); idx >= 0 {
+			rest := s[idx+len("openssh_"):]
+			if sp := strings.IndexAny(rest, " ,;\t"); sp > 0 {
+				rest = rest[:sp]
+			}
+			return strings.TrimSpace(rest)
+		}
+	case "openssl":
+		// e.g. "OpenSSL 3.0.13 30 Jan 2024" -> "3.0.13"
+		fields := strings.Fields(s)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "openssl") {
+			return strings.TrimSpace(fields[1])
+		}
+	case "nginx":
+		// e.g. "nginx version: nginx/1.24.0 (Ubuntu)" or "openresty/1.25.3.1"
+		if idx := strings.IndexByte(s, '/'); idx >= 0 {
+			rest := s[idx+1:]
+			if sp := strings.IndexAny(rest, " (\t"); sp > 0 {
+				rest = rest[:sp]
+			}
+			return strings.TrimSpace(rest)
+		}
+	case "caddy":
+		// e.g. "v2.8.4 h1:..."
+		fields := strings.Fields(s)
+		if len(fields) > 0 {
+			return strings.TrimPrefix(strings.TrimSpace(fields[0]), "v")
+		}
+	case "redis":
+		// e.g. "Redis server v=7.2.4 sha=..."
+		if idx := strings.Index(s, "v="); idx >= 0 {
+			rest := s[idx+2:]
+			if sp := strings.IndexAny(rest, " \t"); sp > 0 {
+				rest = rest[:sp]
+			}
+			return strings.TrimSpace(rest)
+		}
+	}
+	if m := semverTokenRe.FindStringSubmatch(s); len(m) >= 2 {
+		return strings.TrimPrefix(m[1], "v")
+	}
+	return s
+}
+
+// extractNginxLoadedModules parses `nginx -V` configure arguments to collect compiled/enabled optional modules.
+func extractNginxLoadedModules(configureArgs string) []string {
+	var mods []string
+	for _, tok := range strings.Fields(configureArgs) {
+		if strings.HasPrefix(tok, "--with-") {
+			mod := strings.TrimPrefix(tok, "--with-")
+			if idx := strings.IndexByte(mod, '='); idx > 0 {
+				mod = mod[:idx]
+			}
+			if mod != "" && !slices.Contains(mods, mod) {
+				mods = append(mods, mod)
+			}
+		} else if strings.Contains(tok, "lua") && !slices.Contains(mods, "ngx_http_lua_module") {
+			mods = append(mods, "ngx_http_lua_module")
+		}
+	}
+	sort.Strings(mods)
+	return mods
 }

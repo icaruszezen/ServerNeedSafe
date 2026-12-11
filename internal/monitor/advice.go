@@ -93,6 +93,9 @@ func RuleCategoryForKind(kind string) string {
 	if strings.HasPrefix(kind, "biz_") {
 		return "business"
 	}
+	if strings.HasPrefix(kind, "vuln_") {
+		return "security"
+	}
 	if strings.HasPrefix(kind, "newapi_") {
 		return "newapi"
 	}
@@ -2007,7 +2010,7 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 			},
 		}
 
-	case "biz_443_blackhole_missing", "biz_cert_san_cross_group", "biz_cdn_origin_bypass", "biz_retired_resurrected":
+	case "biz_443_blackhole_missing", "biz_cert_san_cross_group", "biz_cdn_origin_bypass", "biz_retired_resurrected", "biz_ct_shadow_subdomain":
 		adv.Summary = "反 OSINT / 资产隔离防线检出异常，可能导致源站 IP 或跨敏感度业务拓扑被串联暴露"
 		adv.RootCause = fallbackStr(al.Detail, "公网 IP:443 缺默认黑洞、证书 SAN 跨组混签、CDN 源站可直连或已退役资产异常存活。")
 		adv.Steps = []string{
@@ -2058,24 +2061,58 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 			},
 		}
 
-	case "biz_ssrf_colocation_jump", "biz_tunnel_crypto_missing", "biz_tunnel_policy_or_zombie", "biz_mesh_route_drift":
-		adv.Summary = "检测到跨界跳板风险（同机 SSRF 共驻、内网穿透明文/僵尸代理或虚拟组网路由漂移）"
-		adv.RootCause = fallbackStr(al.Detail, "公网 Web 与本机高敏/穿透监听共驻，或 FRP/Tailscale 存在加密/白名单/僵尸映射/路由风险。")
+	case "biz_ssrf_colocation_jump", "biz_imdsv1_exposed", "biz_egress_unrestricted", "biz_tunnel_crypto_missing", "biz_tunnel_policy_or_zombie", "biz_mesh_route_drift":
+		adv.Summary = "检测到跨界跳板风险（同机 SSRF 共驻、IMDSv1 暴露、出网 Egress 缺失、内网穿透或 WireGuard/策略路由漂移）"
+		adv.RootCause = fallbackStr(al.Detail, "公网 Web 与本机高敏/穿透/云元数据共驻，或 FRP/Tailscale/WireGuard 存在加密/白名单/僵尸映射/路由风险。")
 		adv.Steps = []string{
-			"清理本地已停服却仍挂载的僵尸穿透映射，并停用多余面板监听",
+			"若触发 IMDSv1 告警，立即在云平台强制切换 HttpTokens=required (IMDSv2) 并在容器出网封禁 169.254.169.254",
+			"清理本地已停服却仍挂载的僵尸穿透映射，收敛 WireGuard AllowedIPs 并核查 ip rule/策略路由表",
 			"FRP 服务端强制 transport.tls.force=true、配置 allowPorts，客户端逐代理开启 useEncryption=true",
-			"检查 Tailscale Subnet Route / Exit Node 与内核 ip_forward 是否存在非预期漂移",
 		}
 		adv.Commands = []AlertCommandSuggestion{
 			{
-				Label:       "检查本机高敏/隧道监听与 Tailscale 状态",
-				Description: "只读盘点本机回环/穿透监听口与虚拟组网状态",
-				Command:     "ss -tulnp | grep -E '(frp|3306|5432|6379|27017|2375|7000|7500|8888|9999)' || true; tailscale status 2>/dev/null | head -n 25 || true",
+				Label:       "检查本机高敏/隧道监听、WireGuard 与策略路由",
+				Description: "只读盘点本机回环/穿透监听口、WireGuard 状态与非默认路由表",
+				Command:     "ss -tulnp | grep -E '(frp|3306|5432|6379|27017|2375|7000|7500|8888|9999)' || true; wg show 2>/dev/null | head -n 20 || true; ip rule show 2>/dev/null | head -n 20 || true",
 				Risk:        "readonly",
 			},
 		}
 
-	case "biz_tls_weak_or_0rtt", "biz_http_cleartext_open", "biz_gateway_bypass_risk", "biz_gateway_xff_spoof",
+	case "biz_backup_stale_or_missing", "biz_backup_size_anomaly", "biz_backup_in_webroot", "biz_backup_drill_overdue", "biz_backup_db_priv_excess":
+		adv.Summary = "数据备份韧性专项监控检出异常（超期静默失败、体积骤降/损坏、误落盘 Web 目录、演练逾期或备份账号越权）"
+		adv.RootCause = fallbackStr(al.Detail, "备份任务长时间未产出有效文件、体积异常骤降/归档损坏，或备份目录/数据库权限不符合安全隔离基线。")
+		adv.Steps = []string{
+			"前往左侧「业务监控 → 备份韧性」查看最新备份文件时间、体积趋势、SHA-256 与完整性校验结果",
+			"立即核查定时备份脚本 cron / systemd-timer 日志与目标分区磁盘可用空间",
+			"确保备份目录独立于 Web 根目录之外，且数据库备份账号仅持有严格只读权限并定期演练恢复",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "检查磁盘水位与近期 cron 备份执行日志",
+				Description: "只读排查磁盘空间不足与定时备份任务报错",
+				Command:     "df -h && journalctl -u cron -u crond --since '24 hours ago' --no-pager -n 40 2>/dev/null || true",
+				Risk:        "readonly",
+			},
+		}
+
+	case "vuln_exploitable_now":
+		adv.Summary = "漏洞监测与主机实态联动命中「真实可远程利用」高危漏洞，受管主机已安装受影响版本且存在公网暴露面"
+		adv.RootCause = fallbackStr(al.Detail, "受管主机实际运行的组件版本落在官方漏洞受影响范围内且暴露在公网，请立即排期升级或施加前置 WAF/边界缓解。")
+		adv.Steps = []string{
+			"前往左侧「漏洞监测」筛选「真实可打穿」视图，核对命中的受管主机、当前版本与官方修复版本",
+			"优先对公网暴露的核心主机升级受影响软件包，升级后可在「业务监控」执行一次主机纵深巡检自动核销告警",
+			"若暂无法停机升级，先通过防火墙白名单、CDN/WAF 规则或禁用受影响特性模块降低暴露面",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "核对本机核心安全组件当前版本",
+				Description: "只读确认内核、OpenSSH、OpenSSL、Nginx 与 Docker 当前版本",
+				Command:     "uname -r; ssh -V 2>&1; openssl version 2>&1; nginx -v 2>&1 || true; docker --version 2>&1 || true",
+				Risk:        "readonly",
+			},
+		}
+
+	case "biz_tls_weak_or_0rtt", "biz_http_cleartext_open", "biz_gateway_bypass_risk", "biz_gateway_xff_spoof", "biz_trusted_proxies_mismatch",
 		"biz_private_admin_exposed", "biz_cms_hardening_risk", "biz_error_stacktrace_leak", "biz_webroot_ioc_or_backup",
 		"biz_site_down", "biz_site_slow", "biz_tls_expiring", "biz_runtime_down",
 		"biz_log_bruteforce_or_scan", "biz_log_cc_or_5xx", "biz_attack_chain_detected":

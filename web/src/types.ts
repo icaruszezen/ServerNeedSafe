@@ -1201,6 +1201,12 @@ export interface ExternalApproval {
   execution_error?: string;
   duration_ms?: number;
   webhook_notified?: boolean;
+  business_asset_ids?: string[];
+  business_event_ids?: string[];
+  attack_chain_ids?: string[];
+  auto_verify_after_exec?: boolean;
+  auto_resolve_on_pass?: boolean;
+  dual_verification?: DualVerificationReport;
   created_at: string;
   started_at?: string;
   resolved_at?: string;
@@ -1732,6 +1738,7 @@ export interface VulnSettingsView {
   notify_webhook: boolean;
   notify_min_severity: VulnSeverity;
   notify_kev_only: boolean;
+  notify_only_affected?: boolean;
   reuse_ai_patrol_webhook: boolean;
   has_custom_webhook: boolean;
   custom_webhook_display?: string;
@@ -1751,6 +1758,7 @@ export interface VulnSettingsUpdatePayload {
   notify_webhook?: boolean;
   notify_min_severity?: VulnSeverity;
   notify_kev_only?: boolean;
+  notify_only_affected?: boolean;
   reuse_ai_patrol_webhook?: boolean;
   custom_webhook_url?: string;
   clear_custom_webhook?: boolean;
@@ -1770,6 +1778,41 @@ export interface VulnReference {
   type?: string;
   url: string;
   label?: string;
+}
+
+export type VulnExploitabilityTier =
+  | 'exploitable_now'
+  | 'mitigated_internal'
+  | 'scheduled_upgrade'
+  | 'not_affected'
+  | 'unknown';
+
+export interface VulnAffectedTarget {
+  server_id: string;
+  server_name: string;
+  asset_id?: string;
+  asset_name?: string;
+  component_id: string;
+  component_name?: string;
+  installed_version: string;
+  distro_package?: string;
+  fixed_version?: string;
+  tier: VulnExploitabilityTier;
+  public_exposed: boolean;
+  mitigations?: string[];
+  reason?: string;
+  blast_radius?: string;
+}
+
+export interface VulnExploitabilityAssessment {
+  tier: VulnExploitabilityTier;
+  affected_host_count: number;
+  affected_asset_count: number;
+  targets?: VulnAffectedTarget[];
+  summary?: string;
+  blast_radius?: string;
+  mitigations?: string[];
+  evaluated_at: string;
 }
 
 export interface VulnAIAnalysis {
@@ -1822,6 +1865,7 @@ export interface VulnAdvisory {
   is_ignored: boolean;
   is_new: boolean;
   ai_analysis?: VulnAIAnalysis;
+  exploitability?: VulnExploitabilityAssessment;
 }
 
 export interface VulnSourceStatus {
@@ -1880,6 +1924,11 @@ export interface VulnKPIStats {
   starred_total: number;
   sources_ok: number;
   sources_total: number;
+  exploitable_now?: number;
+  mitigated_internal?: number;
+  scheduled_upgrade?: number;
+  not_affected?: number;
+  scanned_hosts?: number;
 }
 
 export interface VulnRuntimeStatus {
@@ -2398,6 +2447,161 @@ export interface NewAPIRuntimeStatus {
   next_sweep_at?: string;
   last_discovery_at?: string;
   last_discovery_error?: string;
+  last_ct_scan_at?: string;
+}
+
+export interface BusinessBackupTarget {
+  id: string;
+  name: string;
+  enabled: boolean;
+  server_id: string;
+  asset_id?: string;
+  backup_dir: string;
+  file_pattern?: string;
+  max_age_hours?: number;
+  min_size_bytes?: number;
+  max_size_drop_percent?: number;
+  verify_integrity: boolean;
+  drill_interval_days?: number;
+  last_drill_at?: string;
+  last_drill_note?: string;
+  db_engine?: '' | 'mysql' | 'postgres' | string;
+  db_backup_user?: string;
+  db_container_name?: string;
+  notes?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessBackupTargetMutationPayload {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  server_id: string;
+  asset_id?: string;
+  backup_dir: string;
+  file_pattern?: string;
+  max_age_hours?: number;
+  min_size_bytes?: number;
+  max_size_drop_percent?: number;
+  verify_integrity?: boolean;
+  drill_interval_days?: number;
+  db_engine?: string;
+  db_backup_user?: string;
+  db_container_name?: string;
+  notes?: string;
+  inspect_now?: boolean;
+}
+
+export interface BackupTargetSnapshot {
+  target_id: string;
+  target_name: string;
+  server_id: string;
+  server_name?: string;
+  asset_id?: string;
+  asset_name?: string;
+  collected_at: string;
+  duration_ms: number;
+  status: 'healthy' | 'warning' | 'critical' | 'error' | string;
+  latest_file_path?: string;
+  latest_file_size: number;
+  latest_file_mtime?: string;
+  age_hours: number;
+  sha256_prefix?: string;
+  integrity_checked?: boolean;
+  integrity_ok?: boolean;
+  integrity_detail?: string;
+  avg_historical_size?: number;
+  size_drop_percent?: number;
+  historical_sizes?: number[];
+  inside_webroot?: boolean;
+  drill_overdue?: boolean;
+  days_since_drill?: number;
+  db_readonly_checked?: boolean;
+  db_readonly_ok?: boolean;
+  db_privilege_issues?: string[];
+  issues?: string[];
+  error?: string;
+}
+
+export interface CTCertRecord {
+  common_name: string;
+  dns_names?: string[];
+  issuer?: string;
+  not_before: string;
+  not_after: string;
+  recently_issued?: boolean;
+}
+
+export interface CTDomainSnapshot {
+  apex_domain: string;
+  checked_at: string;
+  total_certs_seen: number;
+  shadow_subdomains?: string[];
+  recent_certs?: CTCertRecord[];
+  error?: string;
+}
+
+export interface DualVerificationCheckItem {
+  direction: 'positive' | 'negative' | string;
+  kind: string;
+  target: string;
+  title: string;
+  passed: boolean;
+  skipped?: boolean;
+  before_state?: string;
+  after_state?: string;
+  detail?: string;
+  duration_ms?: number;
+}
+
+export interface DualVerificationReport {
+  id: string;
+  trigger_source: string;
+  approval_id?: string;
+  asset_ids?: string[];
+  server_ids?: string[];
+  event_ids?: string[];
+  chain_ids?: string[];
+  status: 'passed' | 'failed' | 'partial' | string;
+  positive_passed: boolean;
+  negative_passed: boolean;
+  positive_checks: DualVerificationCheckItem[];
+  negative_checks: DualVerificationCheckItem[];
+  before_summary?: string;
+  after_summary?: string;
+  auto_resolve_requested?: boolean;
+  auto_resolved_events?: string[];
+  started_at: string;
+  completed_at: string;
+  duration_ms: number;
+  error?: string;
+}
+
+export interface PreFlightCheckItem {
+  category: string;
+  rule_kind: string;
+  target: string;
+  title: string;
+  status: 'pass' | 'warn' | 'fail' | string;
+  severity?: string;
+  detail?: string;
+  remediation?: string;
+}
+
+export interface PreFlightGateReport {
+  verdict: 'pass' | 'warn' | 'fail' | string;
+  strict: boolean;
+  refreshed: boolean;
+  asset_ids?: string[];
+  server_ids?: string[];
+  passed_count: number;
+  warn_count: number;
+  fail_count: number;
+  checks: PreFlightCheckItem[];
+  blocking_reasons?: string[];
+  checked_at: string;
+  duration_ms: number;
 }
 
 export interface NewAPIOverviewKPI {
@@ -2617,6 +2821,10 @@ export interface BusinessSettingsView {
   probe_max_qps: number;
   trusted_ips: string[];
   trusted_cdn_cidrs: string[];
+  ct_monitor_enabled?: boolean;
+  ct_interval_hours?: number;
+  ct_allowed_subdomains?: string[];
+  backup_targets?: BusinessBackupTarget[];
   sync_to_alert_center: boolean;
   notify_webhook: boolean;
   reuse_monitor_webhook: boolean;
@@ -2759,6 +2967,30 @@ export interface SystemdSandboxFinding {
   detail: string;
 }
 
+export interface HostComponentFingerprint {
+  component_id: string;
+  name: string;
+  upstream_version?: string;
+  distro_id?: string;
+  distro_version?: string;
+  distro_package?: string;
+  distro_pkg_version?: string;
+  loaded_modules?: string[];
+  source?: string;
+}
+
+export interface HostEgressAudit {
+  checked: boolean;
+  imds_v1_checked?: boolean;
+  imds_v1_exposed?: boolean;
+  imds_status_code?: number;
+  blocks_loopback?: boolean;
+  blocks_private_net?: boolean;
+  blocks_metadata?: boolean;
+  egress_rules_found?: string[];
+  issues?: string[];
+}
+
 export interface HostTunnelMeshSummary {
   frp_processes?: string[];
   frp_issues?: string[];
@@ -2767,6 +2999,10 @@ export interface HostTunnelMeshSummary {
   advertised_subnets?: string[];
   exit_node_advertised?: boolean;
   ip_forward_enabled?: boolean;
+  wireguard_interfaces?: string[];
+  wireguard_broad_peers?: string[];
+  policy_route_anomalies?: string[];
+  docker_bridge_subnets?: string[];
   route_anomalies?: string[];
 }
 
@@ -2795,6 +3031,10 @@ export interface HostDefenseSnapshot {
   container_risks?: ContainerSecurityFinding[];
   systemd_sandbox_risks?: SystemdSandboxFinding[];
   tunnel_mesh: HostTunnelMeshSummary;
+  egress_audit?: HostEgressAudit;
+  os_distro_id?: string;
+  os_distro_version?: string;
+  components?: HostComponentFingerprint[];
   webroot_findings?: WebrootIOCFinding[];
   active_issue_count: number;
   critical_count: number;
@@ -2850,10 +3090,23 @@ export interface ActiveMutationProbeResult {
   detail: string;
 }
 
+export interface TrustedProxyAudit {
+  checked: boolean;
+  env_var_name?: string;
+  configured_values?: string[];
+  docker_bridge_subnets?: string[];
+  wildcard_risk?: boolean;
+  missing_when_proxied?: boolean;
+  subnet_mismatch?: boolean;
+  issues?: string[];
+}
+
 export interface GatewayAuditResult {
   checked: boolean;
   proxy_type?: string;
   config_parsed: boolean;
+  sliced_by_domain?: boolean;
+  matched_server_names?: string[];
   missing_443_blackhole?: boolean;
   weak_tls_config?: string[];
   early_data_enabled?: boolean;
@@ -2863,6 +3116,7 @@ export interface GatewayAuditResult {
   case_insensitive_bypass_risk?: string[];
   baota_overwrite_risk?: string[];
   rate_limit_detected?: boolean;
+  trusted_proxy_audit?: TrustedProxyAudit;
   active_mutation_results?: ActiveMutationProbeResult[];
   issues?: string[];
   summary?: string;
@@ -2888,16 +3142,26 @@ export interface TunnelAuditResult {
   mesh_subnet_routes?: string[];
   mesh_exit_node?: boolean;
   mesh_ip_forward?: boolean;
+  wireguard_interfaces?: string[];
+  wireguard_broad_peers?: string[];
+  policy_route_anomalies?: string[];
   peer_nodes_checked?: string[];
   issues?: string[];
+}
+
+export interface CMSPluginInfo {
+  name: string;
+  version?: string;
 }
 
 export interface CMSAuditResult {
   checked: boolean;
   cms_type?: string;
+  core_version?: string;
   web_root?: string;
   plugin_count: number;
   plugins?: string[];
+  plugin_versions?: CMSPluginInfo[];
   xmlrpc_exposed?: boolean;
   rest_users_exposed?: boolean;
   backup_residues?: string[];
@@ -3071,6 +3335,161 @@ export interface BusinessRuntimeStatus {
   last_posture_sweep_at?: string;
   last_discovery_at?: string;
   last_discovery_error?: string;
+  last_ct_scan_at?: string;
+}
+
+export interface BusinessBackupTarget {
+  id: string;
+  name: string;
+  enabled: boolean;
+  server_id: string;
+  asset_id?: string;
+  backup_dir: string;
+  file_pattern?: string;
+  max_age_hours?: number;
+  min_size_bytes?: number;
+  max_size_drop_percent?: number;
+  verify_integrity: boolean;
+  drill_interval_days?: number;
+  last_drill_at?: string;
+  last_drill_note?: string;
+  db_engine?: '' | 'mysql' | 'postgres' | string;
+  db_backup_user?: string;
+  db_container_name?: string;
+  notes?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BusinessBackupTargetMutationPayload {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  server_id: string;
+  asset_id?: string;
+  backup_dir: string;
+  file_pattern?: string;
+  max_age_hours?: number;
+  min_size_bytes?: number;
+  max_size_drop_percent?: number;
+  verify_integrity?: boolean;
+  drill_interval_days?: number;
+  db_engine?: string;
+  db_backup_user?: string;
+  db_container_name?: string;
+  notes?: string;
+  inspect_now?: boolean;
+}
+
+export interface BackupTargetSnapshot {
+  target_id: string;
+  target_name: string;
+  server_id: string;
+  server_name?: string;
+  asset_id?: string;
+  asset_name?: string;
+  collected_at: string;
+  duration_ms: number;
+  status: 'healthy' | 'warning' | 'critical' | 'error' | string;
+  latest_file_path?: string;
+  latest_file_size: number;
+  latest_file_mtime?: string;
+  age_hours: number;
+  sha256_prefix?: string;
+  integrity_checked?: boolean;
+  integrity_ok?: boolean;
+  integrity_detail?: string;
+  avg_historical_size?: number;
+  size_drop_percent?: number;
+  historical_sizes?: number[];
+  inside_webroot?: boolean;
+  drill_overdue?: boolean;
+  days_since_drill?: number;
+  db_readonly_checked?: boolean;
+  db_readonly_ok?: boolean;
+  db_privilege_issues?: string[];
+  issues?: string[];
+  error?: string;
+}
+
+export interface CTCertRecord {
+  common_name: string;
+  dns_names?: string[];
+  issuer?: string;
+  not_before: string;
+  not_after: string;
+  recently_issued?: boolean;
+}
+
+export interface CTDomainSnapshot {
+  apex_domain: string;
+  checked_at: string;
+  total_certs_seen: number;
+  shadow_subdomains?: string[];
+  recent_certs?: CTCertRecord[];
+  error?: string;
+}
+
+export interface DualVerificationCheckItem {
+  direction: 'positive' | 'negative' | string;
+  kind: string;
+  target: string;
+  title: string;
+  passed: boolean;
+  skipped?: boolean;
+  before_state?: string;
+  after_state?: string;
+  detail?: string;
+  duration_ms?: number;
+}
+
+export interface DualVerificationReport {
+  id: string;
+  trigger_source: string;
+  approval_id?: string;
+  asset_ids?: string[];
+  server_ids?: string[];
+  event_ids?: string[];
+  chain_ids?: string[];
+  status: 'passed' | 'failed' | 'partial' | string;
+  positive_passed: boolean;
+  negative_passed: boolean;
+  positive_checks: DualVerificationCheckItem[];
+  negative_checks: DualVerificationCheckItem[];
+  before_summary?: string;
+  after_summary?: string;
+  auto_resolve_requested?: boolean;
+  auto_resolved_events?: string[];
+  started_at: string;
+  completed_at: string;
+  duration_ms: number;
+  error?: string;
+}
+
+export interface PreFlightCheckItem {
+  category: string;
+  rule_kind: string;
+  target: string;
+  title: string;
+  status: 'pass' | 'warn' | 'fail' | string;
+  severity?: string;
+  detail?: string;
+  remediation?: string;
+}
+
+export interface PreFlightGateReport {
+  verdict: 'pass' | 'warn' | 'fail' | string;
+  strict: boolean;
+  refreshed: boolean;
+  asset_ids?: string[];
+  server_ids?: string[];
+  passed_count: number;
+  warn_count: number;
+  fail_count: number;
+  checks: PreFlightCheckItem[];
+  blocking_reasons?: string[];
+  checked_at: string;
+  duration_ms: number;
 }
 
 export interface BusinessOverviewKPI {
@@ -3091,6 +3510,9 @@ export interface BusinessOverviewKPI {
   window_attack_hits: number;
   window_requests: number;
   host_redline_findings: number;
+  backup_targets_total?: number;
+  backup_unhealthy?: number;
+  ct_shadow_count?: number;
 }
 
 export interface BusinessAssetCardItem {
@@ -3109,6 +3531,9 @@ export interface BusinessOverviewResponse {
   attack_chains: AttackChainFinding[];
   assets: BusinessAssetCardItem[];
   host_snapshots: HostDefenseSnapshot[];
+  backup_snapshots?: BackupTargetSnapshot[];
+  ct_snapshots?: CTDomainSnapshot[];
+  dual_verifications?: DualVerificationReport[];
   events: BusinessSecurityEvent[];
   top_attackers: NewAPIAttackerStat[];
 }
@@ -3202,6 +3627,9 @@ export interface BusinessPolicyUpdatePayload {
   probe_max_qps?: number;
   trusted_ips?: string[];
   trusted_cdn_cidrs?: string[];
+  ct_monitor_enabled?: boolean;
+  ct_interval_hours?: number;
+  ct_allowed_subdomains?: string[];
   sync_to_alert_center?: boolean;
   notify_webhook?: boolean;
   reuse_monitor_webhook?: boolean;

@@ -18,12 +18,14 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Star,
+  Target,
   Trash2,
   X,
 } from 'lucide-react';
@@ -37,6 +39,7 @@ import type {
   VulnAppDefinition,
   VulnAppPreset,
   VulnCustomApp,
+  VulnExploitabilityTier,
   VulnKPIStats,
   VulnOverviewResponse,
   VulnRuntimeStatus,
@@ -64,6 +67,50 @@ const SEVERITY_META: Record<
 };
 
 const ALL_SEVERITIES: VulnSeverity[] = ['critical', 'high', 'medium', 'low', 'unknown'];
+
+const EXPLOITABILITY_META: Record<
+  VulnExploitabilityTier,
+  { label: string; short: string; badgeClass: string; desc: string }
+> = {
+  exploitable_now: {
+    label: '真实可打穿',
+    short: '可打穿',
+    badgeClass: 'vuln-tier-badge tier-exploitable',
+    desc: '受管主机/业务运行受影响版本且存在公网暴露面，需优先处置',
+  },
+  mitigated_internal: {
+    label: '内网缓解',
+    short: '内网缓解',
+    badgeClass: 'vuln-tier-badge tier-mitigated',
+    desc: '受管主机命中受影响版本，但仅内网监听或受零信任/WAF 缓解',
+  },
+  scheduled_upgrade: {
+    label: '计划升级',
+    short: '计划升级',
+    badgeClass: 'vuln-tier-badge tier-scheduled',
+    desc: '版本落入受影响区间，但当前未启用受影响特性或模块',
+  },
+  not_affected: {
+    label: '不受影响',
+    short: '不受影响',
+    badgeClass: 'vuln-tier-badge tier-safe',
+    desc: '主机已打补丁、运行安全版本或未安装该组件',
+  },
+  unknown: {
+    label: '待实态评估',
+    short: '待评估',
+    badgeClass: 'vuln-tier-badge tier-unknown',
+    desc: '尚未采集到该组件的主机指纹信息',
+  },
+};
+
+type ExploitabilityFilterKey =
+  | ''
+  | 'exploitable_now'
+  | 'affected'
+  | 'mitigated_internal'
+  | 'scheduled_upgrade'
+  | 'not_affected';
 
 const OSV_ECOSYSTEM_OPTIONS = [
   'Go',
@@ -152,6 +199,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
   const [triageState, setTriageState] = useState<'all' | 'unread' | 'starred' | 'ignored'>('all');
   const [selectedApps, setSelectedApps] = useState<string[]>([]);
   const [selectedSeverities, setSelectedSeverities] = useState<VulnSeverity[]>([]);
+  const [selectedExploitability, setSelectedExploitability] = useState<ExploitabilityFilterKey>('');
   const [kevOnly, setKevOnly] = useState(false);
   const [fixedOnly, setFixedOnly] = useState(false);
   const [daysFilter, setDaysFilter] = useState<number>(0);
@@ -192,6 +240,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
   const [cfgNotifyWebhook, setCfgNotifyWebhook] = useState(false);
   const [cfgNotifyMinSev, setCfgNotifyMinSev] = useState<VulnSeverity>('critical');
   const [cfgNotifyKEVOnly, setCfgNotifyKEVOnly] = useState(false);
+  const [cfgNotifyOnlyAffected, setCfgNotifyOnlyAffected] = useState(false);
   const [cfgReusePatrolWH, setCfgReusePatrolWH] = useState(true);
   const [cfgCustomWH, setCfgCustomWH] = useState('');
   const [cfgClearWH, setCfgClearWH] = useState(false);
@@ -277,6 +326,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
         const res = await api.getVulnOverview({
           apps: selectedApps,
           severities: selectedSeverities,
+          exploitability: selectedExploitability ? [selectedExploitability] : undefined,
           state: triageState,
           kev_only: kevOnly,
           fixed_only: fixedOnly,
@@ -298,6 +348,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
     [
       selectedApps,
       selectedSeverities,
+      selectedExploitability,
       triageState,
       kevOnly,
       fixedOnly,
@@ -388,6 +439,10 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
   const handleOpenDetail = async (adv: VulnAdvisory) => {
     setActiveAdvisory(adv);
     setAiError('');
+    const firstAffectedServerId = adv.exploitability?.targets?.[0]?.server_id;
+    if (firstAffectedServerId && servers.some((s) => s.id === firstAffectedServerId)) {
+      setAiTargetServerId(firstAffectedServerId);
+    }
     if (!adv.is_read) {
       try {
         const res = await api.updateVulnState({ id: adv.id, read: true });
@@ -637,6 +692,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
       setCfgNotifyWebhook(settings.notify_webhook);
       setCfgNotifyMinSev(settings.notify_min_severity || 'critical');
       setCfgNotifyKEVOnly(settings.notify_kev_only);
+      setCfgNotifyOnlyAffected(Boolean(settings.notify_only_affected));
       setCfgReusePatrolWH(settings.reuse_ai_patrol_webhook);
     }
     setCfgProxy('');
@@ -664,6 +720,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
         notify_webhook: cfgNotifyWebhook,
         notify_min_severity: cfgNotifyMinSev,
         notify_kev_only: cfgNotifyKEVOnly,
+        notify_only_affected: cfgNotifyOnlyAffected,
         reuse_ai_patrol_webhook: cfgReusePatrolWH,
         ...(cfgCustomWH.trim() ? { custom_webhook_url: cfgCustomWH.trim() } : {}),
         ...(cfgClearWH ? { clear_custom_webhook: true } : {}),
@@ -710,6 +767,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
   const hasActiveFilters =
     selectedApps.length > 0 ||
     selectedSeverities.length > 0 ||
+    selectedExploitability !== '' ||
     kevOnly ||
     fixedOnly ||
     daysFilter > 0 ||
@@ -720,6 +778,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
     setTriageState('all');
     setSelectedApps([]);
     setSelectedSeverities([]);
+    setSelectedExploitability('');
     setKevOnly(false);
     setFixedOnly(false);
     setDaysFilter(0);
@@ -848,6 +907,11 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                     <span className={`vuln-sev-chip sev-${item.severity}`}>
                       {SEVERITY_META[item.severity]?.short || '未知'}
                     </span>
+                    {item.exploitability?.tier === 'exploitable_now' && (
+                      <span className="vuln-kev-mini" title="命中本机公网暴露业务">
+                        可打穿
+                      </span>
+                    )}
                     {item.is_kev && <span className="vuln-kev-mini">KEV</span>}
                     <span className="vuln-ticker-app">{item.app_names?.[0] || '应用'}</span>
                     <span className="mono vuln-ticker-id">{item.id}</span>
@@ -881,7 +945,26 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
         </section>
 
         {/* KPI Posture Row */}
-        <section className="vuln-kpi-grid" aria-label="漏洞态势总览">
+        <section className="vuln-kpi-grid vuln-kpi-grid-6" aria-label="漏洞态势总览">
+          <button
+            type="button"
+            className={`vuln-kpi-card kpi-exploitable ${selectedExploitability === 'exploitable_now' ? 'active' : ''}`}
+            onClick={() =>
+              setSelectedExploitability((prev) =>
+                prev === 'exploitable_now' ? '' : 'exploitable_now'
+              )
+            }
+          >
+            <div className="vuln-kpi-top">
+              <span>真实可打穿</span>
+              <Target size={15} />
+            </div>
+            <div className="vuln-kpi-val mono">{kpi?.exploitable_now ?? 0}</div>
+            <div className="vuln-kpi-sub">
+              已采集 {kpi?.scanned_hosts ?? 0} 台主机指纹 · 内网缓解 {kpi?.mitigated_internal ?? 0}
+            </div>
+          </button>
+
           <button
             type="button"
             className={`vuln-kpi-card kpi-critical ${selectedSeverities.length === 1 && selectedSeverities[0] === 'critical' ? 'active' : ''}`}
@@ -1094,6 +1177,56 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
             </div>
           </div>
 
+          {/* Row 2.5: Real-World Fleet Exploitability Filter Pills */}
+          <div className="vuln-chip-row">
+            <span className="vuln-chip-label">实态可利用</span>
+            <div className="vuln-chip-group">
+              {(
+                [
+                  ['', '全部实态', undefined],
+                  ['exploitable_now', '真实可打穿', kpi?.exploitable_now],
+                  [
+                    'affected',
+                    '命中受管主机/业务',
+                    (kpi?.exploitable_now ?? 0) +
+                      (kpi?.mitigated_internal ?? 0) +
+                      (kpi?.scheduled_upgrade ?? 0),
+                  ],
+                  ['mitigated_internal', '内网缓解', kpi?.mitigated_internal],
+                  ['scheduled_upgrade', '计划升级', kpi?.scheduled_upgrade],
+                  ['not_affected', '不受影响（已过滤噪音）', kpi?.not_affected],
+                ] as const
+              ).map(([tierKey, label, cnt]) => {
+                const active = selectedExploitability === tierKey;
+                const extraClass =
+                  tierKey === 'exploitable_now'
+                    ? 'sev-chip-filter sev-critical'
+                    : tierKey === 'mitigated_internal'
+                    ? 'sev-chip-filter sev-medium'
+                    : '';
+                return (
+                  <button
+                    key={tierKey || 'all'}
+                    type="button"
+                    className={`vuln-filter-chip ${extraClass} ${active ? 'active' : ''}`}
+                    onClick={() => setSelectedExploitability(tierKey)}
+                  >
+                    {label}
+                    {typeof cnt === 'number' && <span className="mono vuln-chip-count">{cnt}</span>}
+                  </button>
+                );
+              })}
+              <span
+                className="mono"
+                style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 4 }}
+                title="组件版本指纹来源于业务安全纵深监控的主机底座巡检"
+              >
+                <Server size={11.5} style={{ verticalAlign: '-1px', marginRight: 3 }} />
+                已关联 {kpi?.scanned_hosts ?? 0} 台主机指纹
+              </span>
+            </div>
+          </div>
+
           {/* Row 3: Watched Apps Multi-Select Pills + Self-Select Shortcut */}
           <div className="vuln-chip-row">
             <span className="vuln-chip-label">监看应用</span>
@@ -1243,6 +1376,22 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                               <Flame size={11.5} /> 在野利用 KEV
                             </span>
                           )}
+                          {adv.exploitability && adv.exploitability.tier !== 'unknown' && (
+                            <span
+                              className={
+                                EXPLOITABILITY_META[adv.exploitability.tier]?.badgeClass ||
+                                'vuln-tier-badge'
+                              }
+                              title={adv.exploitability.summary || EXPLOITABILITY_META[adv.exploitability.tier]?.desc}
+                            >
+                              <Target size={11} />
+                              {EXPLOITABILITY_META[adv.exploitability.tier]?.label ||
+                                adv.exploitability.tier}
+                              {adv.exploitability.affected_host_count > 0
+                                ? ` · ${adv.exploitability.affected_host_count} 台主机`
+                                : ''}
+                            </span>
+                          )}
                           {adv.is_new && <span className="vuln-new-badge">NEW</span>}
 
                           <button
@@ -1310,6 +1459,41 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                       ) : adv.summary && adv.summary !== adv.title ? (
                         <p className="vuln-card-summary">{adv.summary}</p>
                       ) : null}
+
+                      {adv.exploitability?.targets && adv.exploitability.targets.length > 0 && (
+                        <div className="vuln-affected-targets-strip">
+                          <span className="vuln-affected-targets-label">
+                            <Server size={11.5} /> 命中受管资产：
+                          </span>
+                          {adv.exploitability.targets.slice(0, 3).map((t, idx) => (
+                            <span
+                              key={`${adv.id}-t-${idx}`}
+                              className={`vuln-target-chip ${
+                                t.tier === 'exploitable_now'
+                                  ? 'is-critical'
+                                  : t.tier === 'mitigated_internal'
+                                  ? 'is-warn'
+                                  : ''
+                              }`}
+                              title={`${t.component_name || t.component_id} ${t.installed_version}${
+                                t.reason ? ` · ${t.reason}` : ''
+                              }`}
+                            >
+                              {t.server_name}
+                              {t.asset_name ? ` / ${t.asset_name}` : ''}
+                              <span className="mono" style={{ opacity: 0.85 }}>
+                                {' '}
+                                ({t.installed_version})
+                              </span>
+                            </span>
+                          ))}
+                          {adv.exploitability.targets.length > 3 && (
+                            <span className="vuln-target-chip">
+                              +{adv.exploitability.targets.length - 3} 项
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       <div className="vuln-card-foot">
                         <div className="vuln-patch-strip">
@@ -1480,6 +1664,94 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                     )}
                   </div>
                   {activeAdvisory.kev_action && <p>{activeAdvisory.kev_action}</p>}
+                </div>
+              )}
+
+              {/* Real-World Fleet Exploitability Assessment */}
+              {activeAdvisory.exploitability && activeAdvisory.exploitability.tier !== 'unknown' && (
+                <div
+                  className={`vuln-exploit-box tier-${activeAdvisory.exploitability.tier}`}
+                >
+                  <div className="vuln-exploit-box-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span
+                        className={
+                          EXPLOITABILITY_META[activeAdvisory.exploitability.tier]?.badgeClass ||
+                          'vuln-tier-badge'
+                        }
+                      >
+                        <Target size={11.5} />
+                        {EXPLOITABILITY_META[activeAdvisory.exploitability.tier]?.label ||
+                          activeAdvisory.exploitability.tier}
+                      </span>
+                      <strong style={{ fontSize: 13 }}>受管主机 / 业务实态可利用性评估</strong>
+                    </div>
+                    {activeAdvisory.exploitability.blast_radius && (
+                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        爆炸半径：{activeAdvisory.exploitability.blast_radius}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeAdvisory.exploitability.summary && (
+                    <p style={{ fontSize: 12.5, margin: '6px 0 8px', color: 'var(--text-secondary)' }}>
+                      {activeAdvisory.exploitability.summary}
+                    </p>
+                  )}
+
+                  {activeAdvisory.exploitability.targets &&
+                  activeAdvisory.exploitability.targets.length > 0 ? (
+                    <div className="vuln-exploit-target-list">
+                      {activeAdvisory.exploitability.targets.map((t, idx) => (
+                        <div key={idx} className="vuln-exploit-target-row">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span
+                              className={
+                                EXPLOITABILITY_META[t.tier]?.badgeClass || 'vuln-tier-badge'
+                              }
+                            >
+                              {EXPLOITABILITY_META[t.tier]?.short || t.tier}
+                            </span>
+                            <strong style={{ fontSize: 12.5 }}>{t.server_name}</strong>
+                            {t.asset_name && (
+                              <span className="pill pill-teal" style={{ fontSize: 11 }}>
+                                业务：{t.asset_name}
+                              </span>
+                            )}
+                            <span
+                              className={`pill ${t.public_exposed ? 'pill-danger' : 'pill-muted'}`}
+                              style={{ fontSize: 11 }}
+                            >
+                              {t.public_exposed ? '公网暴露' : '内网/受限'}
+                            </span>
+                          </div>
+                          <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+                            组件：{t.component_name || t.component_id} · 实测版本 {t.installed_version}
+                            {t.distro_package ? ` (${t.distro_package})` : ''}
+                            {t.fixed_version ? ` → 建议升级 ≥ ${t.fixed_version}` : ''}
+                          </div>
+                          {t.mitigations && t.mitigations.length > 0 && (
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 4 }}>
+                              {t.mitigations.map((m, mi) => (
+                                <span key={mi} className="pill pill-teal" style={{ fontSize: 10.5 }}>
+                                  缓解：{m}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {t.reason && (
+                            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                              {t.reason}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      当前已采集的受管主机均未命中受影响版本区间，已自动降噪归类。
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2219,6 +2491,15 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                             仅推送 CISA KEV 在野利用漏洞
                           </label>
                         </div>
+
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                          <input
+                            type="checkbox"
+                            checked={cfgNotifyOnlyAffected}
+                            onChange={(e) => setCfgNotifyOnlyAffected(e.target.checked)}
+                          />
+                          仅推送命中受管主机/业务实态的漏洞（过滤未安装或已打补丁的版本噪音，优先置顶「真实可打穿」）
+                        </label>
 
                         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
                           <input

@@ -22,6 +22,7 @@ type ServiceConfig struct {
 	Monitor         *monitor.Engine
 	HTTPClient      *http.Client
 	ScriptRunner    ScriptRunner // Optional override for tests (defaults to Monitor.RunPooledScript)
+	CTBaseURL       string       // Optional override for CT log queries in tests (defaults to https://crt.sh)
 	DisableAutoLoop bool
 }
 
@@ -41,6 +42,7 @@ type RuntimeStatus struct {
 	LastPostureSweepAt     *time.Time `json:"last_posture_sweep_at,omitempty"`
 	LastDiscoveryAt        *time.Time `json:"last_discovery_at,omitempty"`
 	LastDiscoveryError     string     `json:"last_discovery_error,omitempty"`
+	LastCTScanAt           *time.Time `json:"last_ct_scan_at,omitempty"`
 }
 
 // OverviewKPI aggregates fleet-wide business health, host defense-in-depth, and attack-chain counters.
@@ -62,6 +64,9 @@ type OverviewKPI struct {
 	WindowAttackHits    int `json:"window_attack_hits"`
 	WindowRequests      int `json:"window_requests"`
 	HostRedlineFindings int `json:"host_redline_findings"`
+	BackupTargetsTotal  int `json:"backup_targets_total"`
+	BackupUnhealthy     int `json:"backup_unhealthy"`
+	CTShadowCount       int `json:"ct_shadow_count"`
 }
 
 // AssetCardItem pairs a redacted business asset config with its host info, latest snapshot, and sparkline.
@@ -75,15 +80,18 @@ type AssetCardItem struct {
 
 // OverviewResponse is the primary payload for the unified Business Security Monitor page.
 type OverviewResponse struct {
-	Runtime       RuntimeStatus                       `json:"runtime"`
-	Settings      vault.BusinessSettingsView          `json:"settings"`
-	KPI           OverviewKPI                         `json:"kpi"`
-	Discoveries   []vault.BusinessDiscoveredCandidate `json:"discoveries"`
-	AttackChains  []vault.AttackChainFinding          `json:"attack_chains"`
-	Assets        []AssetCardItem                     `json:"assets"`
-	HostSnapshots []vault.HostDefenseSnapshot         `json:"host_snapshots"`
-	Events        []vault.BusinessSecurityEvent       `json:"events"`
-	TopAttackers  []vault.NewAPIAttackerStat          `json:"top_attackers"`
+	Runtime           RuntimeStatus                       `json:"runtime"`
+	Settings          vault.BusinessSettingsView          `json:"settings"`
+	KPI               OverviewKPI                         `json:"kpi"`
+	Discoveries       []vault.BusinessDiscoveredCandidate `json:"discoveries"`
+	AttackChains      []vault.AttackChainFinding          `json:"attack_chains"`
+	Assets            []AssetCardItem                     `json:"assets"`
+	HostSnapshots     []vault.HostDefenseSnapshot         `json:"host_snapshots"`
+	BackupSnapshots   []vault.BackupTargetSnapshot        `json:"backup_snapshots"`
+	CTSnapshots       []vault.CTDomainSnapshot            `json:"ct_snapshots"`
+	DualVerifications []vault.DualVerificationReport      `json:"dual_verifications"`
+	Events            []vault.BusinessSecurityEvent       `json:"events"`
+	TopAttackers      []vault.NewAPIAttackerStat          `json:"top_attackers"`
 }
 
 // AssetDetailResponse returns full telemetry, history, host defense context, and events for one business asset.
@@ -121,14 +129,17 @@ type Service struct {
 	store           *vault.Store
 	monitor         *monitor.Engine
 	httpClient      *http.Client
-	scriptRunner    ScriptRunner
-	disableAutoLoop bool
-	limiter         *targetRateLimiter
+	scriptRunner      ScriptRunner
+	ctBaseURL         string
+	disableAutoLoop   bool
+	limiter           *targetRateLimiter
+	postHostSweepHook func()
 
 	mu                 sync.Mutex
 	started            bool
 	closed             bool
 	discovering        bool
+	ctScanning         bool
 	sweepRunning       bool
 	stopCh             chan struct{}
 	wakeCh             chan struct{}
@@ -139,9 +150,11 @@ type Service struct {
 	lastPostureAsset   map[string]time.Time
 	lastActiveAsset    map[string]time.Time
 	lastPostureHost    map[string]time.Time
+	lastBackupSweep    map[string]time.Time
 	lastSweepAt        *time.Time
 	nextSweepAt        *time.Time
 	lastDiscovery      time.Time
+	lastCTScan         time.Time
 	lastPassiveRefresh time.Time
 	tickInterval       time.Duration
 }
@@ -158,6 +171,7 @@ func NewService(cfg ServiceConfig) *Service {
 		monitor:          cfg.Monitor,
 		httpClient:       cfg.HTTPClient,
 		scriptRunner:     runner,
+		ctBaseURL:        strings.TrimSpace(cfg.CTBaseURL),
 		disableAutoLoop:  cfg.DisableAutoLoop,
 		limiter:          newTargetRateLimiter(),
 		stopCh:           make(chan struct{}),
@@ -169,6 +183,7 @@ func NewService(cfg ServiceConfig) *Service {
 		lastPostureAsset: make(map[string]time.Time),
 		lastActiveAsset:  make(map[string]time.Time),
 		lastPostureHost:  make(map[string]time.Time),
+		lastBackupSweep:  make(map[string]time.Time),
 		tickInterval:     2 * time.Second,
 	}
 }
@@ -214,6 +229,14 @@ func (s *Service) Wake() {
 	}
 }
 
+// SetPostHostSweepHook registers a callback invoked after a host defense posture sweep persists
+// fresh component fingerprints (used to refresh VulnCenter exploitable_now AlertCenter sync).
+func (s *Service) SetPostHostSweepHook(fn func()) {
+	s.mu.Lock()
+	s.postHostSweepHook = fn
+	s.mu.Unlock()
+}
+
 // RuntimeStatus returns live scheduler, discovery, and posture telemetry.
 func (s *Service) RuntimeStatus() RuntimeStatus {
 	var cfg vault.BusinessSettings
@@ -239,6 +262,7 @@ func (s *Service) RuntimeStatus() RuntimeStatus {
 		LastPostureSweepAt:     rt.LastPostureSweepAt,
 		LastDiscoveryAt:        rt.LastDiscoveryAt,
 		LastDiscoveryError:     rt.LastDiscoveryError,
+		LastCTScanAt:           rt.LastCTScanAt,
 	}
 	if s.lastSweepAt != nil {
 		t := *s.lastSweepAt
@@ -314,6 +338,30 @@ func (s *Service) tickOnce() {
 		}()
 	}
 
+	// 2b. Optional low-frequency Certificate Transparency (CT) Log scan (off by default)
+	if cfg.CTMonitorEnabled {
+		ctInterval := time.Duration(max(6, cfg.CTIntervalHours)) * time.Hour
+		s.mu.Lock()
+		shouldCT := !s.ctScanning && (s.lastCTScan.IsZero() || now.Sub(s.lastCTScan) >= ctInterval)
+		if shouldCT {
+			s.ctScanning = true
+			s.lastCTScan = now
+		}
+		s.mu.Unlock()
+		if shouldCT {
+			go func() {
+				defer func() {
+					s.mu.Lock()
+					s.ctScanning = false
+					s.mu.Unlock()
+				}()
+				ctx, cancel := context.WithTimeout(s.svcCtx, 45*time.Second)
+				defer cancel()
+				_, _ = s.RunCTScanNow(ctx, nil)
+			}()
+		}
+	}
+
 	// 3. Identify due business assets (fast tier + optional slow posture / opt-in active mutation)
 	type dueAssetTask struct {
 		asset         vault.BusinessAsset
@@ -322,6 +370,7 @@ func (s *Service) tickOnce() {
 	}
 	var dueAssets []dueAssetTask
 	var dueHosts []vault.ServerView
+	var dueBackups []vault.BusinessBackupTarget
 	servers, _ := s.store.ListServers()
 
 	s.mu.Lock()
@@ -364,7 +413,16 @@ func (s *Service) tickOnce() {
 			dueHosts = append(dueHosts, srv)
 		}
 	}
-	if len(dueAssets) == 0 && len(dueHosts) == 0 {
+	for _, bt := range cfg.BackupTargets {
+		if !bt.Enabled || bt.ServerID == "" {
+			continue
+		}
+		lastB := s.lastBackupSweep[bt.ID]
+		if lastB.IsZero() || now.Sub(lastB) >= postureInterval {
+			dueBackups = append(dueBackups, bt)
+		}
+	}
+	if len(dueAssets) == 0 && len(dueHosts) == 0 && len(dueBackups) == 0 {
 		s.mu.Unlock()
 		return
 	}
@@ -422,6 +480,23 @@ func (s *Service) tickOnce() {
 					postureRan = true
 					postureMu.Unlock()
 				}
+			}()
+		}
+
+		for _, bt := range dueBackups {
+			btCopy := bt
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-s.stopCh:
+					return
+				}
+				ctx, cancel := context.WithTimeout(s.svcCtx, 25*time.Second)
+				defer cancel()
+				_, _ = s.InspectBackupsNow(ctx, btCopy.ID)
 			}()
 		}
 
@@ -886,6 +961,8 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView,
 		"biz_internal_port_public":        true,
 		"biz_fourway_boundary_drift":      true,
 		"biz_ssrf_colocation_jump":        true,
+		"biz_imdsv1_exposed":              true,
+		"biz_egress_unrestricted":         true,
 		"biz_privilege_inversion":         true,
 		"biz_sshd_effective_weak":         true,
 		"biz_container_security_baseline": true,
@@ -903,7 +980,11 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView,
 
 	s.mu.Lock()
 	s.lastPostureHost[srv.ID] = now
+	hook := s.postHostSweepHook
 	s.mu.Unlock()
+	if hook != nil && len(snap.Components) > 0 {
+		go hook()
+	}
 	return snap, nil
 }
 
@@ -1105,6 +1186,7 @@ func (s *Service) inspectAssetInternal(
 		if !sshRan || sshErr == nil {
 			statefulAssetRules["biz_cms_hardening_risk"] = true
 			statefulAssetRules["biz_webroot_ioc_or_backup"] = true
+			statefulAssetRules["biz_trusted_proxies_mismatch"] = true
 			hasCarriedNonXFFBypass := !activeMutationClean && snap.GatewayAudit != nil && hasNonXFFMutationBypass(snap.GatewayAudit.ActiveMutationResults)
 			if !hasCarriedNonXFFBypass {
 				statefulAssetRules["biz_gateway_bypass_risk"] = true
@@ -1697,6 +1779,15 @@ func carrySlowTierSnapshot(
 				snap.GatewayAudit.CaseInsensitiveBypassRisk = slices.Clone(prev.GatewayAudit.CaseInsensitiveBypassRisk)
 				snap.GatewayAudit.BaotaOverwriteRisk = slices.Clone(prev.GatewayAudit.BaotaOverwriteRisk)
 				snap.GatewayAudit.RateLimitDetected = prev.GatewayAudit.RateLimitDetected
+				snap.GatewayAudit.SlicedByDomain = prev.GatewayAudit.SlicedByDomain
+				snap.GatewayAudit.MatchedServerNames = slices.Clone(prev.GatewayAudit.MatchedServerNames)
+				if prev.GatewayAudit.TrustedProxyAudit != nil {
+					tp := *prev.GatewayAudit.TrustedProxyAudit
+					tp.ConfiguredValues = slices.Clone(prev.GatewayAudit.TrustedProxyAudit.ConfiguredValues)
+					tp.DockerBridgeSubnets = slices.Clone(prev.GatewayAudit.TrustedProxyAudit.DockerBridgeSubnets)
+					tp.Issues = slices.Clone(prev.GatewayAudit.TrustedProxyAudit.Issues)
+					snap.GatewayAudit.TrustedProxyAudit = &tp
+				}
 				if len(snap.GatewayAudit.Issues) == 0 {
 					snap.GatewayAudit.Issues = slices.Clone(prev.GatewayAudit.Issues)
 					snap.GatewayAudit.Summary = prev.GatewayAudit.Summary
@@ -1727,6 +1818,7 @@ func carrySlowTierSnapshot(
 	if (!includePosture || sshFailed) && snap.CMSAudit == nil && prev.CMSAudit != nil && asset.Kind == vault.BusinessKindCMSEdge {
 		ca := *prev.CMSAudit
 		ca.Plugins = slices.Clone(prev.CMSAudit.Plugins)
+		ca.PluginVersions = slices.Clone(prev.CMSAudit.PluginVersions)
 		ca.BackupResidues = slices.Clone(prev.CMSAudit.BackupResidues)
 		ca.RecentModifiedScripts = slices.Clone(prev.CMSAudit.RecentModifiedScripts)
 		ca.Issues = slices.Clone(prev.CMSAudit.Issues)
@@ -1750,6 +1842,9 @@ func carrySlowTierSnapshot(
 		ta.ActualControlPorts = slices.Clone(prev.TunnelAudit.ActualControlPorts)
 		ta.DeadTargets = slices.Clone(prev.TunnelAudit.DeadTargets)
 		ta.MeshSubnetRoutes = slices.Clone(prev.TunnelAudit.MeshSubnetRoutes)
+		ta.WireGuardInterfaces = slices.Clone(prev.TunnelAudit.WireGuardInterfaces)
+		ta.WireGuardBroadPeers = slices.Clone(prev.TunnelAudit.WireGuardBroadPeers)
+		ta.PolicyRouteAnomalies = slices.Clone(prev.TunnelAudit.PolicyRouteAnomalies)
 		ta.PeerNodesChecked = slices.Clone(prev.TunnelAudit.PeerNodesChecked)
 		ta.Issues = slices.Clone(prev.TunnelAudit.Issues)
 		snap.TunnelAudit = &ta
@@ -1979,16 +2074,51 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 		topAttackers = topAttackers[:20]
 	}
 
+	backupSnaps := make([]vault.BackupTargetSnapshot, 0, len(rt.BackupSnapshots))
+	kpi.BackupTargetsTotal = len(cfgView.BackupTargets)
+	for _, bs := range rt.BackupSnapshots {
+		if bs == nil {
+			continue
+		}
+		backupSnaps = append(backupSnaps, *bs)
+		if bs.Status != "healthy" {
+			kpi.BackupUnhealthy++
+		}
+	}
+	sort.Slice(backupSnaps, func(i, j int) bool {
+		return backupSnaps[i].TargetName < backupSnaps[j].TargetName
+	})
+
+	ctSnaps := make([]vault.CTDomainSnapshot, 0, len(rt.CTSnapshots))
+	for _, cs := range rt.CTSnapshots {
+		if cs == nil {
+			continue
+		}
+		ctSnaps = append(ctSnaps, *cs)
+		kpi.CTShadowCount += len(cs.ShadowSubdomains)
+	}
+	sort.Slice(ctSnaps, func(i, j int) bool {
+		return ctSnaps[i].ApexDomain < ctSnaps[j].ApexDomain
+	})
+
+	dualVers := rt.DualVerifications
+	if len(dualVers) > 30 {
+		dualVers = slices.Clone(dualVers[:30])
+	}
+
 	return &OverviewResponse{
-		Runtime:       s.RuntimeStatus(),
-		Settings:      cfgView,
-		KPI:           kpi,
-		Discoveries:   rt.Discoveries,
-		AttackChains:  rt.AttackChains,
-		Assets:        cards,
-		HostSnapshots: hostSnaps,
-		Events:        rt.Events,
-		TopAttackers:  topAttackers,
+		Runtime:           s.RuntimeStatus(),
+		Settings:          cfgView,
+		KPI:               kpi,
+		Discoveries:       rt.Discoveries,
+		AttackChains:      rt.AttackChains,
+		Assets:            cards,
+		HostSnapshots:     hostSnaps,
+		BackupSnapshots:   backupSnaps,
+		CTSnapshots:       ctSnaps,
+		DualVerifications: dualVers,
+		Events:            rt.Events,
+		TopAttackers:      topAttackers,
 	}, nil
 }
 
