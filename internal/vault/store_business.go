@@ -278,6 +278,7 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 			s.rtMu.Lock()
 			if s.businessRT != nil {
 				touchedAssets := make(map[string]bool)
+				touchedHosts := make(map[string]bool)
 				bizChanged := false
 				for i := range s.businessRT.Events {
 					ev := &s.businessRT.Events[i]
@@ -288,20 +289,18 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 						if ev.AssetID != "" {
 							touchedAssets[ev.AssetID] = true
 						}
+						if ev.Scope == "host" && ev.ServerID != "" {
+							touchedHosts[ev.ServerID] = true
+						}
 						bizChanged = true
 					}
 				}
 				if bizChanged {
 					for aid := range touchedAssets {
-						if snap := s.businessRT.AssetSnapshots[aid]; snap != nil {
-							cnt := 0
-							for _, ev := range s.businessRT.Events {
-								if ev.AssetID == aid && ev.Status != AlertStatusResolved {
-									cnt++
-								}
-							}
-							snap.ActiveEventCount = cnt
-						}
+						s.recomputeAssetActiveEventCountLocked(aid)
+					}
+					for sid := range touchedHosts {
+						s.recomputeHostActiveIssueCountLocked(sid)
 					}
 					s.dirtyBusiness = true
 				}
@@ -521,7 +520,8 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 		return BusinessAssetView{}, BusinessSettingsView{}, err
 	}
 
-	// Remove adopted candidate from runtime discovery list immediately
+	// Remove adopted candidate from runtime discovery list immediately, and when an asset is disabled
+	// resolve its active events, referencing attack chains, and mirrored AlertCenter alerts so they do not stay stuck.
 	discKey := strings.TrimSpace(in.DiscoveryKey)
 	shouldFlush := false
 	s.rtMu.Lock()
@@ -544,6 +544,66 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 		if len(s.businessRT.Discoveries) != before {
 			s.dirtyBusiness = true
 			shouldFlush = true
+		}
+	}
+	if !saved.Enabled {
+		removedChainKeys := make(map[string]bool)
+		prefixBiz := "biz|" + saved.ID + "|"
+		prefixNA := "newapi|" + saved.ID + "|"
+		if s.businessRT != nil {
+			beforeChains := len(s.businessRT.AttackChains)
+			s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
+				if slices.Contains(c.AssetIDs, saved.ID) {
+					removedChainKeys["bizchain|"+c.ID] = true
+					return true
+				}
+				return false
+			})
+			bizChanged := len(s.businessRT.AttackChains) != beforeChains
+			touchedAssets := make(map[string]bool)
+			for i := range s.businessRT.Events {
+				ev := &s.businessRT.Events[i]
+				if (ev.AssetID == saved.ID || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey]) &&
+					ev.Status != AlertStatusResolved {
+					t := now
+					ev.Status = AlertStatusResolved
+					ev.ResolvedAt = &t
+					ev.LastSeenAt = now
+					if ev.AssetID != "" && ev.AssetID != saved.ID {
+						touchedAssets[ev.AssetID] = true
+					}
+					bizChanged = true
+				}
+			}
+			for aid := range touchedAssets {
+				s.recomputeAssetActiveEventCountLocked(aid)
+			}
+			if snap := s.businessRT.AssetSnapshots[saved.ID]; snap != nil && snap.ActiveEventCount != 0 {
+				snap.ActiveEventCount = 0
+				bizChanged = true
+			}
+			if bizChanged {
+				s.dirtyBusiness = true
+				shouldFlush = true
+			}
+		}
+		if s.monitorRT != nil {
+			monChanged := false
+			for i := range s.monitorRT.Alerts {
+				al := &s.monitorRT.Alerts[i]
+				if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey]) &&
+					al.Status != AlertStatusResolved {
+					t := now
+					al.Status = AlertStatusResolved
+					al.ResolvedAt = &t
+					al.LastSeenAt = now
+					monChanged = true
+				}
+			}
+			if monChanged {
+				s.dirtyMonitor = true
+				shouldFlush = true
+			}
 		}
 	}
 	s.rtMu.Unlock()
@@ -606,13 +666,20 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 			}
 			return false
 		})
+		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
 			if (ev.AssetID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
+				if ev.AssetID != "" && ev.AssetID != id {
+					touchedAssets[ev.AssetID] = true
+				}
 			}
+		}
+		for aid := range touchedAssets {
+			s.recomputeAssetActiveEventCountLocked(aid)
 		}
 		s.dirtyBusiness = true
 	}
@@ -969,6 +1036,15 @@ func (s *Store) RecordHostDefenseSweep(
 		now,
 	)
 
+	if snap.Reachable {
+		activeCnt := 0
+		for _, ev := range s.businessRT.Events {
+			if ev.Scope == "host" && ev.ServerID == snap.ServerID && ev.Status != AlertStatusResolved {
+				activeCnt++
+			}
+		}
+		snap.ActiveIssueCount = activeCnt
+	}
 	s.businessRT.HostSnapshots[snap.ServerID] = cloneHostDefenseSnapshot(snap)
 	s.businessRT.LastPostureSweepAt = &now
 	s.dirtyBusiness = true
@@ -1053,6 +1129,12 @@ func (s *Store) reconcileBusinessEventsLocked(
 		ev := cloneBusinessSecurityEvent(incomingEvents[i])
 		if ev.Scope == "" {
 			ev.Scope = scope
+		}
+		if scope == "business" && ev.AssetID == "" && assetID != "" {
+			ev.AssetID = assetID
+		}
+		if scope == "host" && ev.ServerID == "" && hostServerID != "" {
+			ev.ServerID = hostServerID
 		}
 		if ev.DedupKey == "" {
 			ev.DedupKey = dedupPrefix + ev.RuleKind
@@ -1270,7 +1352,7 @@ func (s *Store) UpdateBusinessEventStatus(eventID string, status AlertStatus, cl
 		return ErrInvalidInput
 	}
 	now := time.Now().UTC()
-	var dedupKey, assetID, title string
+	var dedupKey, assetID, scope, serverID, title string
 	found := false
 
 	s.rtMu.Lock()
@@ -1281,6 +1363,8 @@ func (s *Store) UpdateBusinessEventStatus(eventID string, status AlertStatus, cl
 				found = true
 				dedupKey = ev.DedupKey
 				assetID = ev.AssetID
+				scope = ev.Scope
+				serverID = ev.ServerID
 				title = ev.Title
 				ev.Status = status
 				if status == AlertStatusAcknowledged {
@@ -1293,15 +1377,10 @@ func (s *Store) UpdateBusinessEventStatus(eventID string, status AlertStatus, cl
 			}
 		}
 		if found && assetID != "" {
-			if snap := s.businessRT.AssetSnapshots[assetID]; snap != nil {
-				cnt := 0
-				for _, ev := range s.businessRT.Events {
-					if ev.AssetID == assetID && ev.Status != AlertStatusResolved {
-						cnt++
-					}
-				}
-				snap.ActiveEventCount = cnt
-			}
+			s.recomputeAssetActiveEventCountLocked(assetID)
+		}
+		if found && scope == "host" && serverID != "" {
+			s.recomputeHostActiveIssueCountLocked(serverID)
 		}
 	}
 	if found && dedupKey != "" && s.monitorRT != nil {
@@ -1385,6 +1464,7 @@ func (s *Store) mirrorAlertStatusToBusinessLocked(dedupKey string, status AlertS
 		return
 	}
 	touchedAssets := make(map[string]bool)
+	touchedHosts := make(map[string]bool)
 	changed := false
 	for i := range s.businessRT.Events {
 		ev := &s.businessRT.Events[i]
@@ -1400,23 +1480,59 @@ func (s *Store) mirrorAlertStatusToBusinessLocked(dedupKey string, status AlertS
 			if ev.AssetID != "" {
 				touchedAssets[ev.AssetID] = true
 			}
+			if ev.Scope == "host" && ev.ServerID != "" {
+				touchedHosts[ev.ServerID] = true
+			}
 			changed = true
 		}
 	}
 	if changed {
 		for aid := range touchedAssets {
-			if snap := s.businessRT.AssetSnapshots[aid]; snap != nil {
-				cnt := 0
-				for _, ev := range s.businessRT.Events {
-					if ev.AssetID == aid && ev.Status != AlertStatusResolved {
-						cnt++
-					}
-				}
-				snap.ActiveEventCount = cnt
-			}
+			s.recomputeAssetActiveEventCountLocked(aid)
+		}
+		for sid := range touchedHosts {
+			s.recomputeHostActiveIssueCountLocked(sid)
 		}
 		s.dirtyBusiness = true
 	}
+}
+
+// recomputeAssetActiveEventCountLocked refreshes AssetSnapshots[assetID].ActiveEventCount from unresolved events.
+// Caller must hold s.rtMu.Lock().
+func (s *Store) recomputeAssetActiveEventCountLocked(assetID string) {
+	if s.businessRT == nil || assetID == "" {
+		return
+	}
+	snap := s.businessRT.AssetSnapshots[assetID]
+	if snap == nil {
+		return
+	}
+	cnt := 0
+	for _, ev := range s.businessRT.Events {
+		if ev.AssetID == assetID && ev.Status != AlertStatusResolved {
+			cnt++
+		}
+	}
+	snap.ActiveEventCount = cnt
+}
+
+// recomputeHostActiveIssueCountLocked refreshes HostSnapshots[serverID].ActiveIssueCount from unresolved host events.
+// Caller must hold s.rtMu.Lock().
+func (s *Store) recomputeHostActiveIssueCountLocked(serverID string) {
+	if s.businessRT == nil || serverID == "" {
+		return
+	}
+	snap := s.businessRT.HostSnapshots[serverID]
+	if snap == nil {
+		return
+	}
+	cnt := 0
+	for _, ev := range s.businessRT.Events {
+		if ev.Scope == "host" && ev.ServerID == serverID && ev.Status != AlertStatusResolved {
+			cnt++
+		}
+	}
+	snap.ActiveIssueCount = cnt
 }
 
 func businessSecurityEventToMonitorAlert(ev BusinessSecurityEvent, host string) MonitorAlert {

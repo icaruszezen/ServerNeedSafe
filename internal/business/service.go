@@ -88,14 +88,14 @@ type OverviewResponse struct {
 
 // AssetDetailResponse returns full telemetry, history, host defense context, and events for one business asset.
 type AssetDetailResponse struct {
-	Asset        vault.BusinessAssetView      `json:"asset"`
-	ServerName   string                       `json:"server_name,omitempty"`
-	ServerHost   string                       `json:"server_host,omitempty"`
-	Snapshot     *vault.BusinessAssetSnapshot `json:"snapshot,omitempty"`
-	HostSnapshot *vault.HostDefenseSnapshot   `json:"host_snapshot,omitempty"`
-	Series       []vault.BusinessSamplePoint  `json:"series"`
+	Asset        vault.BusinessAssetView       `json:"asset"`
+	ServerName   string                        `json:"server_name,omitempty"`
+	ServerHost   string                        `json:"server_host,omitempty"`
+	Snapshot     *vault.BusinessAssetSnapshot  `json:"snapshot,omitempty"`
+	HostSnapshot *vault.HostDefenseSnapshot    `json:"host_snapshot,omitempty"`
+	Series       []vault.BusinessSamplePoint   `json:"series"`
 	Events       []vault.BusinessSecurityEvent `json:"events"`
-	AttackChains []vault.AttackChainFinding   `json:"attack_chains"`
+	AttackChains []vault.AttackChainFinding    `json:"attack_chains"`
 }
 
 // InspectOptions configures on-demand business and host defense-in-depth sweeps.
@@ -125,20 +125,20 @@ type Service struct {
 	disableAutoLoop bool
 	limiter         *targetRateLimiter
 
-	mu               sync.Mutex
-	started          bool
-	closed           bool
-	discovering      bool
-	sweepRunning     bool
-	stopCh           chan struct{}
-	wakeCh           chan struct{}
-	svcCtx           context.Context
-	svcCancel        context.CancelFunc
-	inFlight         map[string]chan struct{}
-	lastPolledAsset  map[string]time.Time
-	lastPostureAsset map[string]time.Time
-	lastActiveAsset  map[string]time.Time
-	lastPostureHost  map[string]time.Time
+	mu                 sync.Mutex
+	started            bool
+	closed             bool
+	discovering        bool
+	sweepRunning       bool
+	stopCh             chan struct{}
+	wakeCh             chan struct{}
+	svcCtx             context.Context
+	svcCancel          context.CancelFunc
+	inFlight           map[string]chan struct{}
+	lastPolledAsset    map[string]time.Time
+	lastPostureAsset   map[string]time.Time
+	lastActiveAsset    map[string]time.Time
+	lastPostureHost    map[string]time.Time
 	lastSweepAt        *time.Time
 	nextSweepAt        *time.Time
 	lastDiscovery      time.Time
@@ -396,7 +396,7 @@ func (s *Service) tickOnce() {
 				}
 				ctx, cancel := context.WithTimeout(s.svcCtx, 30*time.Second)
 				defer cancel()
-				_, _ = s.inspectHostInternal(ctx, srvCopy)
+				_, _ = s.inspectHostInternal(ctx, srvCopy, nil)
 				postureMu.Lock()
 				postureRan = true
 				postureMu.Unlock()
@@ -571,6 +571,9 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 
 	// 1. Specific host audit (also inspects enabled business assets hosted on this server)
 	if sid := strings.TrimSpace(opts.ServerID); sid != "" {
+		if len(opts.AllowedServerIDs) > 0 && !slices.Contains(opts.AllowedServerIDs, sid) {
+			return nil, fmt.Errorf("服务器 %s 超出当前授权巡检范围", sid)
+		}
 		var target *vault.ServerView
 		for i := range servers {
 			if servers[i].ID == sid {
@@ -582,7 +585,7 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 			return nil, vault.ErrNotFound
 		}
 		if opts.IncludeHostPosture {
-			hsnap, hErr := s.inspectHostInternal(ctx, *target)
+			hsnap, hErr := s.inspectHostInternal(ctx, *target, opts.AllowedServerIDs)
 			if hErr != nil {
 				return nil, hErr
 			}
@@ -619,10 +622,13 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 		if target == nil {
 			return nil, vault.ErrNotFound
 		}
+		if len(opts.AllowedServerIDs) > 0 && !assetWithinServerScope(*target, opts.AllowedServerIDs) {
+			return nil, fmt.Errorf("业务资产 %s 超出当前授权巡检范围", aid)
+		}
 		if opts.IncludeHostPosture && target.ServerID != "" {
 			for _, srv := range servers {
 				if srv.ID == target.ServerID {
-					if hsnap, _ := s.inspectHostInternal(ctx, srv); hsnap != nil {
+					if hsnap, _ := s.inspectHostInternal(ctx, srv, opts.AllowedServerIDs); hsnap != nil {
 						res.HostSnapshots = append(res.HostSnapshots, hsnap)
 					}
 					break
@@ -663,7 +669,7 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 				case <-ctx.Done():
 					return
 				}
-				if hsnap, _ := s.inspectHostInternal(ctx, srvCopy); hsnap != nil {
+				if hsnap, _ := s.inspectHostInternal(ctx, srvCopy, opts.AllowedServerIDs); hsnap != nil {
 					mu.Lock()
 					res.HostSnapshots = append(res.HostSnapshots, hsnap)
 					mu.Unlock()
@@ -724,7 +730,7 @@ func (s *Service) acquireInFlight(key string) (func(), bool) {
 	}, true
 }
 
-func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView) (*vault.HostDefenseSnapshot, error) {
+func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView, allowedServerIDs []string) (*vault.HostDefenseSnapshot, error) {
 	release, ok := s.acquireInFlight("host:" + srv.ID)
 	if !ok {
 		rt := s.store.GetBusinessRuntimeState()
@@ -740,11 +746,18 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 	}
 	servers, _ := s.store.ListServers()
 	allowedHosts := buildAllowedProbeTargetSet(servers, cfg.Assets)
+	probeCfg := cfg
 	probeSrvName := ""
-	for _, ps := range servers {
-		if ps.ID == cfg.ProbeServerID {
-			probeSrvName = ps.Name
-			break
+	if probeCfg.ProbeServerID != "" {
+		if len(allowedServerIDs) > 0 && !slices.Contains(allowedServerIDs, probeCfg.ProbeServerID) {
+			probeCfg.ProbeServerID = ""
+		} else {
+			for _, ps := range servers {
+				if ps.ID == probeCfg.ProbeServerID {
+					probeSrvName = ps.Name
+					break
+				}
+			}
 		}
 	}
 
@@ -829,7 +842,7 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 		}
 		sort.Ints(portsToCheck)
 		if has443 {
-			blackhole = ProbeBlackhole443(ctx, srv.Host, allowedHosts, cfg, s.scriptRunner, probeSrvName, s.limiter, now)
+			blackhole = ProbeBlackhole443(ctx, srv.Host, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter, now)
 		} else {
 			blackhole = vault.HostBlackhole443Result{
 				Checked:   true,
@@ -840,7 +853,7 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 			}
 		}
 		if len(portsToCheck) > 0 {
-			pubReach, pubVantage = ProbePublicTCPPorts(ctx, srv.Host, portsToCheck, allowedHosts, cfg, s.scriptRunner, probeSrvName, s.limiter)
+			pubReach, pubVantage = ProbePublicTCPPorts(ctx, srv.Host, portsToCheck, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter)
 		}
 	}
 
@@ -942,7 +955,8 @@ func (s *Service) inspectAssetInternal(
 	if asset.Kind == vault.BusinessKindNewAPI {
 		snap, sshOK, err := s.inspectNewAPIAsset(ctx, asset, primarySrv, cfg, allowedHosts, prevCursor, prevSnap, includePosture, includeActiveMutation, forceAdminAPI, skipHeavy, hostCPU, start, now)
 		if err == nil {
-			s.markAssetPolled(asset.ID, now, includePosture && sshOK, includeActiveMutation)
+			activePolled := includeActiveMutation && (snap == nil || !snap.Site.Configured || snap.Site.Reachable)
+			s.markAssetPolled(asset.ID, now, includePosture && sshOK, activePolled)
 		}
 		return snap, err
 	}
@@ -957,7 +971,7 @@ func (s *Service) inspectAssetInternal(
 	}
 
 	var activeMutations []vault.ActiveMutationProbeResult
-	if includeActiveMutation && asset.SiteURL != "" && asset.Kind != vault.BusinessKindRetired {
+	if includeActiveMutation && site.Configured && site.Reachable && asset.Kind != vault.BusinessKindRetired {
 		activeMutations = RunActiveMutationProbes(ctx, s.httpClient, asset, allowedHosts, cfg, s.limiter)
 	}
 
@@ -1128,7 +1142,8 @@ func (s *Service) inspectAssetInternal(
 
 	triggered, resolved, _ := s.store.RecordBusinessAssetSweep(snap, pt, nextCursor, events, statefulAssetRules)
 	s.dispatchAlerts(cfg, triggered, resolved)
-	s.markAssetPolled(asset.ID, now, includePosture && sshErr == nil, includeActiveMutation)
+	activePolled := includeActiveMutation && (!site.Configured || site.Reachable)
+	s.markAssetPolled(asset.ID, now, includePosture && sshErr == nil, activePolled)
 	return snap, nil
 }
 
@@ -1486,7 +1501,7 @@ func (s *Service) inspectNewAPIAsset(
 		})
 		snap.DefenseScore = max(0, snap.DefenseScore-12)
 	}
-	if includeActiveMutation && asset.SiteURL != "" {
+	if includeActiveMutation && bizSite.Configured && bizSite.Reachable {
 		muts := RunActiveMutationProbes(ctx, s.httpClient, asset, allowedHosts, cfg, s.limiter)
 		t := now
 		snap.ActiveProbeAt = &t
@@ -1837,9 +1852,9 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 	rt := s.store.GetBusinessRuntimeState()
 
 	kpi := OverviewKPI{
-		TotalAssets:        len(cfgView.Assets),
-		UndiscoveredCount:  len(rt.Discoveries),
-		AttackChainCount:   len(rt.AttackChains),
+		TotalAssets:       len(cfgView.Assets),
+		UndiscoveredCount: len(rt.Discoveries),
+		AttackChainCount:  len(rt.AttackChains),
 	}
 	for _, ch := range rt.AttackChains {
 		if ch.Severity == vault.SeverityCritical {

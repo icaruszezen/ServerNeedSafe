@@ -2,12 +2,16 @@ package business
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1049,10 +1053,10 @@ func TestRegression_CarryOverSSHFail_StoreSync_ProbePaths_DiscoveryWildcard(t *t
 	prevSnap := &vault.BusinessAssetSnapshot{
 		DefenseScore: 70,
 		GatewayAudit: &vault.GatewayAuditResult{
-			Checked:        true,
-			ConfigParsed:   true,
-			XFFAppendRisk:  true,
-			Issues:         []string{"XFF risk"},
+			Checked:       true,
+			ConfigParsed:  true,
+			XFFAppendRisk: true,
+			Issues:        []string{"XFF risk"},
 			ActiveMutationResults: []vault.ActiveMutationProbeResult{
 				{Kind: "case_bypass", Bypassed: true, Detail: "bypass"},
 			},
@@ -1120,16 +1124,16 @@ func TestRegression_CarryOverSSHFail_StoreSync_ProbePaths_DiscoveryWildcard(t *t
 			Title:      "Weak TLS",
 		},
 		{
-			DedupKey:   "biz|" + av.ID + "|biz_site_down",
-			Scope:      "business",
-			AssetID:    av.ID,
-			AssetName:  av.Name,
-			ServerID:   "", // pure external event to test BuildAlertSummary
-			RuleKind:   "biz_site_down",
-			RuleName:   "Site Down",
-			Severity:   vault.SeverityCritical,
-			Status:     vault.AlertStatusFiring,
-			Title:      "Site Down",
+			DedupKey:  "biz|" + av.ID + "|biz_site_down",
+			Scope:     "business",
+			AssetID:   av.ID,
+			AssetName: av.Name,
+			ServerID:  "", // pure external event to test BuildAlertSummary
+			RuleKind:  "biz_site_down",
+			RuleName:  "Site Down",
+			Severity:  vault.SeverityCritical,
+			Status:    vault.AlertStatusFiring,
+			Title:     "Site Down",
 		},
 	}, nil)
 	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
@@ -1312,4 +1316,655 @@ CADDY_DOM=*.wildcard.example.com
 	if len(cands) != 1 || cands[0].Name != "api.example.com" || cands[0].DetectedPort != 3000 {
 		t.Fatalf("expected wildcard skipped and proxy_pass :3000/api port extracted, got %+v", cands)
 	}
+}
+
+func TestInspectNow_ScopedProbeServerAndScopeValidation(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	pw := "secret"
+	// Use RFC 2606 .invalid hostname so isPublicOrRoutableHost returns true while local fallback fails DNS immediately.
+	allowedSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Allowed-Host", Host: "allowed-host.invalid", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer allowed: %v", err)
+	}
+	unauthProbeSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Secret-Probe", Host: "secret-probe.invalid", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer probe: %v", err)
+	}
+	unauthAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:     "Secret Asset",
+		Kind:     vault.BusinessKindWebAPI,
+		ServerID: unauthProbeSrv.ID,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset unauth: %v", err)
+	}
+	peerAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:          "Cross-Node Tunnel",
+		Kind:          vault.BusinessKindTunnelMesh,
+		ServerID:      allowedSrv.ID,
+		PeerServerIDs: []string{unauthProbeSrv.ID},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset peer: %v", err)
+	}
+	if _, err := store.UpdateBusinessSettings(vault.BusinessSettingsUpdateInput{
+		ProbeServerID: &unauthProbeSrv.ID,
+	}, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateBusinessSettings: %v", err)
+	}
+
+	var mu sync.Mutex
+	var calledServers []string
+	svc := NewService(ServiceConfig{
+		Store:           store,
+		DisableAutoLoop: true,
+		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			mu.Lock()
+			calledServers = append(calledServers, serverID)
+			mu.Unlock()
+			if strings.Contains(script, "SNS_BH443") {
+				return "===SNS_BH443===\nTCP443=1\nCURL_RC=35\n===SNS_BH443_END===", "", true, nil
+			}
+			if strings.Contains(script, "SNS_PORT_PROBE") {
+				return "===SNS_PORT_PROBE===\nP=3306|closed\n===SNS_PORT_PROBE_END===", "", true, nil
+			}
+			return `===BIZ_HOST:LISTEN===
+LP=tcp|0.0.0.0:443|users:(("nginx",pid=101,fd=6))
+LP=tcp|0.0.0.0:3306|users:(("mysqld",pid=202,fd=4))
+===BIZ_HOST:FIREWALL===
+FW_BACKEND=ufw
+FW_RULE=443/tcp ALLOW IN Anywhere
+===BIZ_HOST:DOCKER===
+DOCKER_BIN=0
+===BIZ_HOST:SSHD===
+SSHD=passwordauthentication=no
+SSHD=kbdinteractiveauthentication=no
+SSHD=permitrootlogin=prohibit-password
+SSHD=permitemptypasswords=no
+===BIZ_HOST:PRIV_INV===
+===BIZ_HOST:SYSTEMD_SANDBOX===
+===BIZ_HOST:TUNNEL_MESH===
+===BIZ_HOST:WEBROOT===
+===SNS_BIZ_HOST_END===`, "", true, nil
+		},
+	})
+
+	// 1. Defensive scope checks in InspectNow must reject unauthorized ServerID / AssetID / PeerServerIDs with 0 SSH calls.
+	if _, err := svc.InspectNow(context.Background(), InspectOptions{
+		ServerID:           unauthProbeSrv.ID,
+		IncludeHostPosture: true,
+		AllowedServerIDs:   []string{allowedSrv.ID},
+	}); err == nil {
+		t.Fatalf("expected InspectNow to reject unauthorized ServerID")
+	}
+	if _, err := svc.InspectNow(context.Background(), InspectOptions{
+		AssetID:            unauthAsset.ID,
+		IncludeHostPosture: true,
+		AllowedServerIDs:   []string{allowedSrv.ID},
+	}); err == nil {
+		t.Fatalf("expected InspectNow to reject unauthorized AssetID")
+	}
+	if _, err := svc.InspectNow(context.Background(), InspectOptions{
+		AssetID:            peerAsset.ID,
+		IncludeHostPosture: true,
+		AllowedServerIDs:   []string{allowedSrv.ID},
+	}); err == nil {
+		t.Fatalf("expected InspectNow to reject AssetID with unauthorized PeerServerID")
+	}
+	if len(calledServers) != 0 {
+		t.Fatalf("expected 0 SSH calls for out-of-scope requests, got %v", calledServers)
+	}
+
+	// 2. Scoped host inspection on allowedSrv must NOT SSH into unauthorized ProbeServerID; it must fall back locally.
+	res, err := svc.InspectNow(context.Background(), InspectOptions{
+		ServerID:           allowedSrv.ID,
+		IncludeHostPosture: true,
+		AllowedServerIDs:   []string{allowedSrv.ID},
+	})
+	if err != nil {
+		t.Fatalf("InspectNow scoped allowedSrv: %v", err)
+	}
+	if len(res.HostSnapshots) != 1 {
+		t.Fatalf("expected 1 host snapshot, got %d", len(res.HostSnapshots))
+	}
+	mu.Lock()
+	scopedCalls := slices.Clone(calledServers)
+	calledServers = nil
+	mu.Unlock()
+	if slices.Contains(scopedCalls, unauthProbeSrv.ID) {
+		t.Fatalf("scoped InspectNow executed SSH on unauthorized ProbeServerID %s! calls=%v", unauthProbeSrv.ID, scopedCalls)
+	}
+	if !slices.Contains(scopedCalls, allowedSrv.ID) {
+		t.Fatalf("expected SSH on allowedSrv %s, calls=%v", allowedSrv.ID, scopedCalls)
+	}
+	hs := res.HostSnapshots[0]
+	if hs.Blackhole443.Vantage != "local" {
+		t.Fatalf("expected local fallback vantage for unauthorized probe server, got %q (detail=%q)", hs.Blackhole443.Vantage, hs.Blackhole443.Detail)
+	}
+	for _, nb := range hs.NetworkBoundary {
+		if strings.HasPrefix(nb.PublicProbeVantage, "remote:") {
+			t.Fatalf("expected local fallback PublicProbeVantage, got %q", nb.PublicProbeVantage)
+		}
+	}
+
+	// 3. When ProbeServerID IS within AllowedServerIDs, remote SSH probing still works normally.
+	resAuth, err := svc.InspectNow(context.Background(), InspectOptions{
+		ServerID:           allowedSrv.ID,
+		IncludeHostPosture: true,
+		AllowedServerIDs:   []string{allowedSrv.ID, unauthProbeSrv.ID},
+	})
+	if err != nil {
+		t.Fatalf("InspectNow with authorized probe server: %v", err)
+	}
+	mu.Lock()
+	authCalls := slices.Clone(calledServers)
+	mu.Unlock()
+	if !slices.Contains(authCalls, unauthProbeSrv.ID) {
+		t.Fatalf("expected SSH on authorized ProbeServerID %s, calls=%v", unauthProbeSrv.ID, authCalls)
+	}
+	if resAuth.HostSnapshots[0].Blackhole443.Vantage != "remote:Secret-Probe" {
+		t.Fatalf("expected remote:Secret-Probe when probe server is authorized, got %q", resAuth.HostSnapshots[0].Blackhole443.Vantage)
+	}
+}
+
+type toggleRoundTripper struct {
+	reachable atomic.Bool
+	base      http.RoundTripper
+	mu        sync.Mutex
+	paths     []string
+}
+
+func (rt *toggleRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.paths = append(rt.paths, req.URL.Path)
+	rt.mu.Unlock()
+	if !rt.reachable.Load() {
+		return nil, errors.New("connection refused (simulated outage)")
+	}
+	return rt.base.RoundTrip(req)
+}
+
+func (rt *toggleRoundTripper) resetPaths() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := slices.Clone(rt.paths)
+	rt.paths = nil
+	return out
+}
+
+func TestUnreachableSiteSkipsActiveMutationAndPreservesCarry(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	pw := "secret"
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "App-VPS", Host: "127.0.0.1", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+
+	mockSite := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"success":true,"data":{"version":"v0.9.0","system_name":"Demo"}}`))
+		case "/admin":
+			w.WriteHeader(http.StatusForbidden)
+		case "/ADMIN":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("bypassed admin panel"))
+		case "/.git/HEAD":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ref: refs/heads/main\n"))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ok"))
+		}
+	}))
+	defer mockSite.Close()
+
+	rt := &toggleRoundTripper{base: mockSite.Client().Transport}
+	rt.reachable.Store(true)
+	httpClient := &http.Client{Transport: rt, Timeout: 5 * time.Second}
+
+	adminAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:                "Admin Portal",
+		Kind:                vault.BusinessKindPrivateAdmin,
+		ServerID:            srv.ID,
+		SiteURL:             mockSite.URL,
+		HealthPath:          "/",
+		ProtectedPaths:      []string{"/admin"},
+		ActiveMutationProbe: true,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset admin: %v", err)
+	}
+	newapiAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:                "Prod NewAPI",
+		Kind:                vault.BusinessKindNewAPI,
+		ServerID:            srv.ID,
+		ContainerName:       "new-api",
+		SiteURL:             mockSite.URL,
+		ActiveMutationProbe: true,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset newapi: %v", err)
+	}
+
+	svc := NewService(ServiceConfig{
+		Store:           store,
+		HTTPClient:      httpClient,
+		DisableAutoLoop: true,
+		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			if strings.Contains(script, "SNS_NEWAPI_END") {
+				return `NOW_UTC=2026-12-11T05:00:00Z
+===SEC:DOCKER===
+DOCKER_BIN=1
+INSPECT=running|0|2026-12-10T00:00:00Z|0|healthy|false|1234|calciumion/new-api:latest|aa11bb22
+PORTS=127.0.0.1:3000->3000/tcp
+===SEC:LOOPBACK===
+LOOP_CODE=200
+LOOP_MS=10
+LOOP_BODY={"success":true,"data":{"version":"v0.9.0","system_name":"Demo"}}
+===SEC:LOGS===
+===SEC:PORTS===
+===SNS_NEWAPI_END===`, "", true, nil
+			}
+			return `NOW_UTC=2026-12-11T05:00:00Z
+===BIZ_SEC:RUNTIME===
+===BIZ_SEC:GATEWAY===
+GW_PROXY=nginx
+GW_PARSED=1
+GW_LINE=proxy_set_header X-Forwarded-For $remote_addr;
+===BIZ_SEC:ACCESS_LOG===
+===SNS_BIZ_ASSET_END===`, "", true, nil
+		},
+	})
+
+	for _, tc := range []struct {
+		name           string
+		assetID        string
+		expectedProbe  string
+		includePosture bool
+	}{
+		{"generic_private_admin", adminAsset.ID, "/", true},
+		{"newapi_asset", newapiAsset.ID, "/api/status", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Step 1: Reachable sweep with active mutation produces findings and sets ActiveProbeAt & lastActiveAsset.
+			rt.reachable.Store(true)
+			rt.resetPaths()
+			res1, err := svc.InspectNow(context.Background(), InspectOptions{
+				AssetID:               tc.assetID,
+				IncludeHostPosture:    tc.includePosture,
+				IncludeActiveMutation: true,
+			})
+			if err != nil || len(res1.AssetSnapshots) != 1 {
+				t.Fatalf("reachable InspectNow failed: err=%v snaps=%d", err, len(res1.AssetSnapshots))
+			}
+			snap1 := res1.AssetSnapshots[0]
+			if snap1.GatewayAudit == nil || len(snap1.GatewayAudit.ActiveMutationResults) == 0 {
+				t.Fatalf("expected active mutation results on reachable sweep, got %+v", snap1.GatewayAudit)
+			}
+			if snap1.ActiveProbeAt == nil {
+				t.Fatalf("expected ActiveProbeAt to be set on reachable sweep")
+			}
+			prevProbeAt := *snap1.ActiveProbeAt
+			prevMutCount := len(snap1.GatewayAudit.ActiveMutationResults)
+
+			svc.mu.Lock()
+			if svc.lastActiveAsset[tc.assetID].IsZero() {
+				svc.mu.Unlock()
+				t.Fatalf("expected lastActiveAsset to be recorded on reachable sweep")
+			}
+			// Clear lastActiveAsset to verify unreachable sweep does NOT re-mark it as polled.
+			delete(svc.lastActiveAsset, tc.assetID)
+			svc.mu.Unlock()
+
+			// Step 2: Site becomes unreachable, sweep runs with IncludeActiveMutation=true.
+			time.Sleep(10 * time.Millisecond)
+			rt.reachable.Store(false)
+			rt.resetPaths()
+			res2, err := svc.InspectNow(context.Background(), InspectOptions{
+				AssetID:               tc.assetID,
+				IncludeHostPosture:    tc.includePosture,
+				IncludeActiveMutation: true,
+			})
+			if err != nil || len(res2.AssetSnapshots) != 1 {
+				t.Fatalf("unreachable InspectNow failed: err=%v snaps=%d", err, len(res2.AssetSnapshots))
+			}
+			paths := rt.resetPaths()
+			if len(paths) != 1 {
+				t.Fatalf("unreachable sweep must only perform the single site probe and skip RunActiveMutationProbes, got %d requests: %q", len(paths), paths)
+			}
+			gotPath := paths[0]
+			if gotPath == "" {
+				gotPath = "/"
+			}
+			if gotPath != tc.expectedProbe {
+				t.Fatalf("unreachable sweep hit unexpected path %q (want %q, all=%q)", gotPath, tc.expectedProbe, paths)
+			}
+			snap2 := res2.AssetSnapshots[0]
+			if snap2.GatewayAudit == nil || len(snap2.GatewayAudit.ActiveMutationResults) != prevMutCount {
+				t.Fatalf("expected carried ActiveMutationResults (%d), got %+v", prevMutCount, snap2.GatewayAudit)
+			}
+			if snap2.ActiveProbeAt == nil || !snap2.ActiveProbeAt.Equal(prevProbeAt) {
+				t.Fatalf("expected ActiveProbeAt preserved (%v), got %v", prevProbeAt, snap2.ActiveProbeAt)
+			}
+			svc.mu.Lock()
+			lastAct := svc.lastActiveAsset[tc.assetID]
+			svc.mu.Unlock()
+			if !lastAct.IsZero() {
+				t.Fatalf("expected lastActiveAsset NOT marked polled when site is unreachable, got %v", lastAct)
+			}
+			// Verify biz_gateway_bypass_risk stayed firing (not falsely auto-resolved).
+			foundFiringBypass := false
+			for _, ev := range store.GetBusinessRuntimeState().Events {
+				if ev.AssetID == tc.assetID && ev.RuleKind == "biz_gateway_bypass_risk" && ev.Status == vault.AlertStatusFiring {
+					foundFiringBypass = true
+					break
+				}
+			}
+			if !foundFiringBypass {
+				t.Fatalf("expected biz_gateway_bypass_risk to remain firing while site is unreachable")
+			}
+		})
+	}
+}
+
+func TestDisableBusinessAssetResolvesEventsChainsAndAlerts(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	pw := "secret"
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Biz-VPS", Host: "10.0.0.10", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+
+	// Verify NormalizeBusinessAsset also prevents BehindCDN=true with CDNProvider="none"
+	normCDN := vault.NormalizeBusinessAsset(vault.BusinessAsset{BehindCDN: true, CDNProvider: "none"})
+	if normCDN.CDNProvider != "cloudflare" {
+		t.Fatalf("expected BehindCDN=true + CDNProvider=none to normalize to cloudflare, got %q", normCDN.CDNProvider)
+	}
+
+	assetA, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:     "Asset-A",
+		Kind:     vault.BusinessKindWebAPI,
+		ServerID: srv.ID,
+		SiteURL:  "https://a.example.com",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset A: %v", err)
+	}
+	assetB, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:     "Asset-B",
+		Kind:     vault.BusinessKindWebAPI,
+		ServerID: srv.ID,
+		SiteURL:  "https://b.example.com",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset B: %v", err)
+	}
+
+	now := time.Now().UTC()
+	_, _, _ = store.RecordBusinessAssetSweep(
+		&vault.BusinessAssetSnapshot{AssetID: assetA.ID, AssetName: assetA.Name, ServerID: srv.ID, CollectedAt: now},
+		nil, vault.NewAPILogCursor{},
+		[]vault.BusinessSecurityEvent{
+			{
+				DedupKey: "biz|" + assetA.ID + "|biz_site_down",
+				Scope:    "business", AssetID: assetA.ID, AssetName: assetA.Name, ServerID: srv.ID,
+				RuleKind: "biz_site_down", RuleName: "Site Down", Severity: vault.SeverityCritical,
+				Status: vault.AlertStatusFiring, Title: "Asset A Down",
+			},
+		}, nil,
+	)
+	// Also seed a legacy newapi|<assetA>| alert in AlertCenter to verify it gets resolved too.
+	_, _, _ = store.RecordNewAPIInspection(
+		&vault.NewAPIInstanceSnapshot{InstanceID: assetA.ID, InstanceName: assetA.Name, ServerID: srv.ID, CollectedAt: now},
+		vault.NewAPISamplePoint{Timestamp: now}, vault.NewAPILogCursor{},
+		[]vault.NewAPISecurityEvent{
+			{
+				DedupKey:   "newapi|" + assetA.ID + "|newapi_site_down",
+				InstanceID: assetA.ID, InstanceName: assetA.Name, ServerID: srv.ID,
+				RuleKind: "newapi_site_down", RuleName: "Legacy Down", Severity: vault.SeverityCritical,
+				Status: vault.AlertStatusFiring, Title: "Legacy Asset A Down",
+			},
+		}, nil,
+	)
+	_, _, _ = store.RecordBusinessAssetSweep(
+		&vault.BusinessAssetSnapshot{AssetID: assetB.ID, AssetName: assetB.Name, ServerID: srv.ID, CollectedAt: now},
+		nil, vault.NewAPILogCursor{},
+		[]vault.BusinessSecurityEvent{
+			{
+				DedupKey: "biz|" + assetB.ID + "|biz_site_down",
+				Scope:    "business", AssetID: assetB.ID, AssetName: assetB.Name, ServerID: srv.ID,
+				RuleKind: "biz_site_down", RuleName: "Site Down", Severity: vault.SeverityCritical,
+				Status: vault.AlertStatusFiring, Title: "Asset B Down",
+			},
+		}, nil,
+	)
+	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
+		{
+			ID: "chain-shared-ab", ChainType: "gateway_bypass_admin", Title: "Shared Chain A+B",
+			Severity: vault.SeverityCritical, ServerIDs: []string{srv.ID}, AssetIDs: []string{assetB.ID, assetA.ID},
+		},
+		{
+			ID: "chain-only-b", ChainType: "gateway_bypass_admin", Title: "Only Chain B",
+			Severity: vault.SeverityWarning, ServerIDs: []string{srv.ID}, AssetIDs: []string{assetB.ID},
+		},
+	}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey: "bizchain|chain-shared-ab", Scope: "attack_chain", AssetID: assetB.ID, ServerID: srv.ID,
+			RuleKind: "biz_attack_chain_detected", RuleName: "Attack Chain", Severity: vault.SeverityCritical,
+			Status: vault.AlertStatusFiring, Title: "Shared Chain A+B",
+		},
+		{
+			DedupKey: "bizchain|chain-only-b", Scope: "attack_chain", AssetID: assetB.ID, ServerID: srv.ID,
+			RuleKind: "biz_attack_chain_detected", RuleName: "Attack Chain", Severity: vault.SeverityWarning,
+			Status: vault.AlertStatusFiring, Title: "Only Chain B",
+		},
+	}, now)
+
+	// Disable assetA via UpsertBusinessAsset
+	disabled := false
+	savedA, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		ID:       assetA.ID,
+		Name:     assetA.Name,
+		Kind:     assetA.Kind,
+		Enabled:  &disabled,
+		ServerID: srv.ID,
+		SiteURL:  assetA.SiteURL,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset disable: %v", err)
+	}
+	if savedA.Enabled {
+		t.Fatalf("expected assetA to be disabled")
+	}
+
+	rt := store.GetBusinessRuntimeState()
+	if rt.AssetSnapshots[assetA.ID] == nil || rt.AssetSnapshots[assetA.ID].ActiveEventCount != 0 {
+		t.Fatalf("expected disabled assetA ActiveEventCount=0, got %+v", rt.AssetSnapshots[assetA.ID])
+	}
+	// AssetB had biz_site_down + chain-only-b remaining (chain-shared-ab resolved) => 2 active events.
+	if rt.AssetSnapshots[assetB.ID] == nil || rt.AssetSnapshots[assetB.ID].ActiveEventCount != 2 {
+		t.Fatalf("expected assetB ActiveEventCount recomputed to 2, got %+v", rt.AssetSnapshots[assetB.ID])
+	}
+	if len(rt.AttackChains) != 1 || rt.AttackChains[0].ID != "chain-only-b" {
+		t.Fatalf("expected only chain-only-b to remain, got %+v", rt.AttackChains)
+	}
+	for _, ev := range rt.Events {
+		if (ev.AssetID == assetA.ID || ev.DedupKey == "bizchain|chain-shared-ab") && ev.Status != vault.AlertStatusResolved {
+			t.Fatalf("expected disabled asset / pruned chain event resolved, got %+v", ev)
+		}
+		if (ev.DedupKey == "biz|"+assetB.ID+"|biz_site_down" || ev.DedupKey == "bizchain|chain-only-b") && ev.Status != vault.AlertStatusFiring {
+			t.Fatalf("expected unrelated assetB event/chain to remain firing, got %+v", ev)
+		}
+	}
+
+	firingAlerts, err := store.ListMonitorAlerts("firing", "", 100)
+	if err != nil {
+		t.Fatalf("ListMonitorAlerts: %v", err)
+	}
+	for _, al := range firingAlerts {
+		if strings.HasPrefix(al.DedupKey, "biz|"+assetA.ID+"|") ||
+			strings.HasPrefix(al.DedupKey, "newapi|"+assetA.ID+"|") ||
+			al.DedupKey == "bizchain|chain-shared-ab" {
+			t.Fatalf("expected AlertCenter alert for disabled asset/chain to be resolved, still firing: %+v", al)
+		}
+	}
+	hasBAlert := false
+	for _, al := range firingAlerts {
+		if al.DedupKey == "biz|"+assetB.ID+"|biz_site_down" {
+			hasBAlert = true
+		}
+	}
+	if !hasBAlert {
+		t.Fatalf("expected unrelated assetB AlertCenter alert to remain firing")
+	}
+}
+
+func TestHostActiveIssueCountRecomputedOnResolve(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+
+	pw := "secret"
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Host-Redline", Host: "10.0.0.20", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	svc := NewService(ServiceConfig{Store: store, DisableAutoLoop: true})
+
+	now := time.Now().UTC()
+	hostSnap := &vault.HostDefenseSnapshot{
+		ServerID:         srv.ID,
+		ServerName:       srv.Name,
+		ServerHost:       srv.Host,
+		CollectedAt:      now,
+		Reachable:        true,
+		DefenseScore:     40,
+		ActiveIssueCount: 99, // intentionally wrong to verify RecordHostDefenseSweep reconciles it to 3
+	}
+	hostEvents := []vault.BusinessSecurityEvent{
+		{
+			DedupKey: "bizhost|" + srv.ID + "|biz_sshd_effective_weak",
+			Scope:    "host", ServerID: srv.ID, ServerName: srv.Name,
+			RuleKind: "biz_sshd_effective_weak", RuleName: "Weak SSHD",
+			Severity: vault.SeverityWarning, Status: vault.AlertStatusFiring, Title: "Weak SSHD",
+		},
+		{
+			DedupKey: "bizhost|" + srv.ID + "|biz_privilege_inversion",
+			Scope:    "host", ServerID: srv.ID, ServerName: srv.Name,
+			RuleKind: "biz_privilege_inversion", RuleName: "Privilege Inversion",
+			Severity: vault.SeverityCritical, Status: vault.AlertStatusFiring, Title: "Privilege Inversion",
+		},
+		{
+			DedupKey: "bizhost|" + srv.ID + "|biz_443_blackhole_missing",
+			Scope:    "host", ServerID: srv.ID, ServerName: srv.Name,
+			RuleKind: "biz_443_blackhole_missing", RuleName: "443 Blackhole",
+			Severity: vault.SeverityWarning, Status: vault.AlertStatusFiring, Title: "443 Blackhole",
+		},
+	}
+	if _, _, err := store.RecordHostDefenseSweep(hostSnap, hostEvents, nil); err != nil {
+		t.Fatalf("RecordHostDefenseSweep: %v", err)
+	}
+
+	assertHostCount := func(want int, step string) {
+		t.Helper()
+		rt := store.GetBusinessRuntimeState()
+		hs := rt.HostSnapshots[srv.ID]
+		if hs == nil || hs.ActiveIssueCount != want {
+			t.Fatalf("%s: expected HostSnapshots[%s].ActiveIssueCount=%d, got %+v", step, srv.ID, want, hs)
+		}
+		ov, err := svc.BuildOverview()
+		if err != nil {
+			t.Fatalf("%s: BuildOverview: %v", step, err)
+		}
+		if ov.KPI.HostRedlineFindings != want {
+			t.Fatalf("%s: expected KPI.HostRedlineFindings=%d, got %d", step, want, ov.KPI.HostRedlineFindings)
+		}
+	}
+	assertHostCount(3, "initial")
+
+	// Path 1: Disabling a host rule via UpdateBusinessSettings
+	cfg, _ := store.GetBusinessSettings()
+	for i := range cfg.Rules {
+		if cfg.Rules[i].Kind == "biz_sshd_effective_weak" {
+			cfg.Rules[i].Enabled = false
+		}
+	}
+	if _, err := store.UpdateBusinessSettings(vault.BusinessSettingsUpdateInput{Rules: &cfg.Rules}, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateBusinessSettings: %v", err)
+	}
+	assertHostCount(2, "after disabling biz_sshd_effective_weak")
+
+	// Path 2: Resolving a host event via UpdateBusinessEventStatus
+	var privEvID string
+	for _, ev := range store.GetBusinessRuntimeState().Events {
+		if ev.RuleKind == "biz_privilege_inversion" && ev.Status == vault.AlertStatusFiring {
+			privEvID = ev.ID
+			break
+		}
+	}
+	if privEvID == "" {
+		t.Fatalf("missing biz_privilege_inversion event")
+	}
+	if err := store.UpdateBusinessEventStatus(privEvID, vault.AlertStatusResolved, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateBusinessEventStatus: %v", err)
+	}
+	assertHostCount(1, "after UpdateBusinessEventStatus")
+
+	// Path 3: Resolving the mirrored host alert in AlertCenter (mirrorAlertStatusToBusinessLocked)
+	var bhAlertID string
+	alerts, _ := store.ListMonitorAlerts("firing", "", 100)
+	for _, al := range alerts {
+		if al.DedupKey == "bizhost|"+srv.ID+"|biz_443_blackhole_missing" {
+			bhAlertID = al.ID
+			break
+		}
+	}
+	if bhAlertID == "" {
+		t.Fatalf("missing mirrored AlertCenter alert for biz_443_blackhole_missing")
+	}
+	if _, err := store.ResolveMonitorAlert(bhAlertID, "127.0.0.1"); err != nil {
+		t.Fatalf("ResolveMonitorAlert: %v", err)
+	}
+	assertHostCount(0, "after ResolveMonitorAlert mirror")
 }

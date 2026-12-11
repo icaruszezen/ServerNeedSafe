@@ -485,7 +485,7 @@ function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormSt
   f.loopback_url = a.loopback_url || '';
   f.origin_ip = a.origin_ip || '';
   f.behind_cdn = a.behind_cdn;
-  f.cdn_provider = a.cdn_provider || 'cloudflare';
+  f.cdn_provider = a.cdn_provider && a.cdn_provider !== 'none' ? a.cdn_provider : 'cloudflare';
   f.check_homepage = a.check_homepage;
   f.skip_tls_verify = a.skip_tls_verify;
   f.active_mutation_probe = a.active_mutation_probe;
@@ -761,7 +761,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         loopback_url: form.loopback_url.trim() || undefined,
         origin_ip: form.origin_ip.trim() || undefined,
         behind_cdn: form.behind_cdn,
-        cdn_provider: form.behind_cdn ? form.cdn_provider : 'none',
+        cdn_provider: form.behind_cdn ? (form.cdn_provider === 'none' ? 'cloudflare' : form.cdn_provider) : 'none',
         check_homepage: form.check_homepage,
         skip_tls_verify: form.skip_tls_verify,
         active_mutation_probe: form.active_mutation_probe,
@@ -2988,7 +2988,16 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <input
                         type="checkbox"
                         checked={form.behind_cdn}
-                        onChange={(e) => setForm({ ...form, behind_cdn: e.target.checked })}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            behind_cdn: e.target.checked,
+                            cdn_provider:
+                              e.target.checked && (!form.cdn_provider || form.cdn_provider === 'none')
+                                ? 'cloudflare'
+                                : form.cdn_provider,
+                          })
+                        }
                       />
                       <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
                     </label>
