@@ -31,6 +31,7 @@ const (
 var (
 	ErrNotFound     = errors.New("目标记录不存在")
 	ErrInvalidInput = errors.New("输入参数不合法")
+	ErrForbidden    = errors.New("无权访问目标资源")
 )
 
 // Store manages split-storage persistence for ServerNeedSafe:
@@ -2154,6 +2155,7 @@ func (s *Store) UpdateServer(id string, in ServerMutationInput, clientIP string)
 
 func (s *Store) DeleteServer(id, clientIP string) error {
 	var deletedTarget string
+	var removedBackupIDs []string
 	err := s.mutateSecrets(func(sec *SecretsState) error {
 		for i, srv := range sec.Servers {
 			if srv.ID == id {
@@ -2180,6 +2182,18 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 					if a.ServerID == id {
 						a.ServerID = ""
 					}
+				}
+				// Remove orphaned BackupTargets bound to the deleted server so they don't keep failing/skewing KPIs.
+				if len(sec.BusinessSettings.BackupTargets) > 0 {
+					kept := make([]BusinessBackupTarget, 0, len(sec.BusinessSettings.BackupTargets))
+					for _, bt := range sec.BusinessSettings.BackupTargets {
+						if bt.ServerID == id {
+							removedBackupIDs = append(removedBackupIDs, bt.ID)
+							continue
+						}
+						kept = append(kept, bt)
+					}
+					sec.BusinessSettings.BackupTargets = kept
 				}
 				return nil
 			}
@@ -2235,6 +2249,29 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 			delete(s.businessRT.HostSnapshots, id)
 			bizDirty = true
 		}
+		removedBackupPrefixes := make([]string, 0, len(removedBackupIDs))
+		for _, bid := range removedBackupIDs {
+			removedBackupPrefixes = append(removedBackupPrefixes, "bizbak|"+bid+"|")
+			if _, hadBak := s.businessRT.BackupSnapshots[bid]; hadBak {
+				delete(s.businessRT.BackupSnapshots, bid)
+				bizDirty = true
+			}
+		}
+		for bid, snap := range s.businessRT.BackupSnapshots {
+			if snap != nil && snap.ServerID == id {
+				removedBackupPrefixes = append(removedBackupPrefixes, "bizbak|"+bid+"|")
+				delete(s.businessRT.BackupSnapshots, bid)
+				bizDirty = true
+			}
+		}
+		hasRemovedBackupPrefix := func(dk string) bool {
+			for _, pfx := range removedBackupPrefixes {
+				if strings.HasPrefix(dk, pfx) {
+					return true
+				}
+			}
+			return false
+		}
 		prevDiscLen := len(s.businessRT.Discoveries)
 		s.businessRT.Discoveries = slices.DeleteFunc(s.businessRT.Discoveries, func(d BusinessDiscoveredCandidate) bool {
 			return d.ServerID == id
@@ -2256,7 +2293,7 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
-			if (ev.ServerID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+			if (ev.ServerID == id || removedChainKeys[ev.DedupKey] || hasRemovedBackupPrefix(ev.DedupKey)) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
@@ -2277,10 +2314,10 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 				snap.ActiveEventCount = cnt
 			}
 		}
-		if len(removedChainKeys) > 0 && s.monitorRT != nil {
+		if (len(removedChainKeys) > 0 || len(removedBackupPrefixes) > 0) && s.monitorRT != nil {
 			for i := range s.monitorRT.Alerts {
 				al := &s.monitorRT.Alerts[i]
-				if removedChainKeys[al.DedupKey] && al.Status != AlertStatusResolved {
+				if (removedChainKeys[al.DedupKey] || hasRemovedBackupPrefix(al.DedupKey)) && al.Status != AlertStatusResolved {
 					t := now
 					al.Status = AlertStatusResolved
 					al.ResolvedAt = &t

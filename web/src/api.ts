@@ -86,16 +86,22 @@ import type {
   NewAPIRuntimeStatus,
   NewAPISettingsView,
   AttackChainFinding,
+  BackupTargetSnapshot,
   BusinessAssetDetailResponse,
   BusinessAssetMutationPayload,
   BusinessAssetSnapshot,
   BusinessAssetView,
+  BusinessBackupTarget,
+  BusinessBackupTargetMutationPayload,
   BusinessDiscoveredCandidate,
   BusinessOverviewResponse,
   BusinessPolicyUpdatePayload,
   BusinessRuntimeStatus,
   BusinessSettingsView,
+  CTDomainSnapshot,
+  DualVerificationReport,
   HostDefenseSnapshot,
+  PreFlightGateReport,
   WorkspaceBootstrapResponse,
 } from './types';
 
@@ -1425,6 +1431,22 @@ export const api = {
       running_count?: number;
     }>('POST', `/api/ai/external-approvals/${encodeURIComponent(id)}/cancel`, {}),
 
+  verifyExternalApproval: (
+    id: string,
+    payload: {
+      asset_ids?: string[];
+      event_ids?: string[];
+      chain_ids?: string[];
+      include_active_mutation?: boolean;
+      auto_resolve?: boolean;
+    } = {}
+  ) =>
+    requestJSON<{
+      ok: boolean;
+      report: DualVerificationReport;
+      approval?: ExternalApproval;
+    }>('POST', `/api/ai/external-approvals/${encodeURIComponent(id)}/verify`, payload),
+
   // GitHub Release Auto-Detection, China Mirror Probing & Self-Update
   getHealth: () =>
     requestJSON<{ ok: boolean; version?: string; mode?: string; daemon_running?: boolean }>(
@@ -1470,6 +1492,7 @@ export const api = {
     apps?: string[];
     categories?: string[];
     severities?: string[];
+    exploitability?: string[];
     state?: string;
     kev_only?: boolean;
     fixed_only?: boolean;
@@ -1485,6 +1508,8 @@ export const api = {
       q.set('categories', params.categories.join(','));
     if (params?.severities && params.severities.length > 0)
       q.set('severities', params.severities.join(','));
+    if (params?.exploitability && params.exploitability.length > 0)
+      q.set('exploitability', params.exploitability.join(','));
     if (params?.state) q.set('state', params.state);
     if (params?.kev_only) q.set('kev_only', 'true');
     if (params?.fixed_only) q.set('fixed_only', 'true');
@@ -1825,4 +1850,76 @@ export const api = {
     reuse_ai_patrol_webhook?: boolean;
   }) =>
     requestJSON<{ ok: boolean; message?: string }>('POST', '/api/business/test-webhook', payload),
+
+  runBusinessDualVerification: (payload: {
+    trigger_source?: string;
+    approval_id?: string;
+    asset_ids?: string[];
+    server_ids?: string[];
+    event_ids?: string[];
+    chain_ids?: string[];
+    include_active_mutation?: boolean;
+    auto_resolve?: boolean;
+  }) =>
+    requestJSON<{
+      ok: boolean;
+      report: DualVerificationReport;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/verify', payload),
+
+  listBusinessDualVerifications: () =>
+    requestJSON<{ ok: boolean; verifications: DualVerificationReport[] }>(
+      'GET',
+      '/api/business/verifications'
+    ),
+
+  runBusinessPreFlightGate: (payload: {
+    asset_ids?: string[];
+    server_ids?: string[];
+    refresh?: boolean;
+    strict?: boolean;
+    include_active_mutation?: boolean;
+  } = {}) =>
+    requestJSON<{ ok: boolean; report: PreFlightGateReport }>(
+      'POST',
+      '/api/business/preflight-gate',
+      payload
+    ),
+
+  upsertBusinessBackupTarget: (payload: BusinessBackupTargetMutationPayload) =>
+    requestJSON<{
+      ok: boolean;
+      target: BusinessBackupTarget;
+      snapshot?: BackupTargetSnapshot;
+      settings: BusinessSettingsView;
+    }>('POST', '/api/business/backups', payload),
+
+  deleteBusinessBackupTarget: (id: string) =>
+    requestJSON<{ ok: boolean; settings: BusinessSettingsView }>(
+      'DELETE',
+      `/api/business/backups/${encodeURIComponent(id)}`
+    ),
+
+  recordBackupRestoreDrill: (id: string, note = '') =>
+    requestJSON<{
+      ok: boolean;
+      target: BusinessBackupTarget;
+      settings: BusinessSettingsView;
+    }>('POST', `/api/business/backups/${encodeURIComponent(id)}/drill`, { note }),
+
+  inspectBusinessBackups: (target_id = '') =>
+    requestJSON<{ ok: boolean; snapshots: BackupTargetSnapshot[] }>(
+      'POST',
+      '/api/business/backups/inspect',
+      { target_id }
+    ),
+
+  runBusinessCTScan: (domains: string[] = []) =>
+    requestJSON<{ ok: boolean; snapshots: CTDomainSnapshot[] }>(
+      'POST',
+      '/api/business/ct-scan',
+      { domains }
+    ),
 };

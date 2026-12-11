@@ -623,6 +623,36 @@ func BuiltinAppCatalog() []AppDefinition {
 			KEVKeywords: []string{"minio"},
 			CPEHints:    []string{"cpe:2.3:a:minio:minio"},
 		},
+		{
+			ID:             "frp",
+			Name:           "FRP",
+			Category:       "devops_middleware",
+			Vendor:         "fatedier",
+			Description:    "高性能内网穿透代理 FRP (frps / frpc) 官方安全修复",
+			Homepage:       "https://github.com/fatedier/frp/security/advisories",
+			DefaultWatched: false,
+			OSVPackages: []OSVPackageRef{
+				{Ecosystem: "Go", Name: "github.com/fatedier/frp"},
+			},
+			GitHubRepos: []string{"fatedier/frp"},
+			KEVKeywords: []string{"frp", "fatedier"},
+			CPEHints:    []string{"cpe:2.3:a:fatedier:frp"},
+		},
+		{
+			ID:             "tailscale",
+			Name:           "Tailscale",
+			Category:       "devops_middleware",
+			Vendor:         "Tailscale",
+			Description:    "WireGuard 虚拟组网与零信任安全互联 Tailscale 官方安全公告",
+			Homepage:       "https://tailscale.com/security-bulletins/",
+			DefaultWatched: false,
+			OSVPackages: []OSVPackageRef{
+				{Ecosystem: "Go", Name: "tailscale.com"},
+			},
+			GitHubRepos: []string{"tailscale/tailscale"},
+			KEVKeywords: []string{"tailscale"},
+			CPEHints:    []string{"cpe:2.3:a:tailscale:tailscale"},
+		},
 	}
 
 	for i := range items {
@@ -647,10 +677,10 @@ func BuiltinAppPresets() []AppPreset {
 		{
 			ID:          "ops_infra",
 			Name:        "通用运维基础设施",
-			Description: "覆盖 OS、SSH/TLS、反代、容器与主流关系/缓存数据库",
+			Description: "覆盖 OS、SSH/TLS、反代、穿透组网、容器与主流关系/缓存数据库",
 			AppIDs: []string{
 				"linux-kernel", "ubuntu", "debian", "openssh", "openssl", "sudo",
-				"nginx", "docker", "mysql", "postgresql", "redis",
+				"nginx", "docker", "mysql", "postgresql", "redis", "frp", "tailscale",
 			},
 		},
 		{

@@ -282,6 +282,14 @@ type BusinessSettings struct {
 	ProbeMaxQPS                 int             `json:"probe_max_qps"`                      // 1..20, default 4
 	TrustedIPs                  []string        `json:"trusted_ips"`
 	TrustedCDNCIDRs             []string        `json:"trusted_cdn_cidrs,omitempty"`
+	// CT Log Monitoring (Optional, disabled by default)
+	CTMonitorEnabled    bool     `json:"ct_monitor_enabled,omitempty"`
+	CTIntervalHours     int      `json:"ct_interval_hours,omitempty"` // 6..168, default 24
+	CTAllowedSubdomains []string `json:"ct_allowed_subdomains,omitempty"`
+
+	// Data Backup Resilience Targets
+	BackupTargets []BusinessBackupTarget `json:"backup_targets,omitempty"`
+
 	SyncToAlertCenter           bool            `json:"sync_to_alert_center"`
 	NotifyWebhook               bool            `json:"notify_webhook"`
 	ReuseMonitorWebhook         bool            `json:"reuse_monitor_webhook"`
@@ -316,7 +324,11 @@ type BusinessSettingsView struct {
 	ProbeMaxQPS                 int                 `json:"probe_max_qps"`
 	TrustedIPs                  []string            `json:"trusted_ips"`
 	TrustedCDNCIDRs             []string            `json:"trusted_cdn_cidrs"`
-	SyncToAlertCenter           bool                `json:"sync_to_alert_center"`
+	CTMonitorEnabled            bool                   `json:"ct_monitor_enabled"`
+	CTIntervalHours             int                    `json:"ct_interval_hours"`
+	CTAllowedSubdomains         []string               `json:"ct_allowed_subdomains"`
+	BackupTargets               []BusinessBackupTarget `json:"backup_targets"`
+	SyncToAlertCenter           bool                   `json:"sync_to_alert_center"`
 	NotifyWebhook               bool                `json:"notify_webhook"`
 	ReuseMonitorWebhook         bool                `json:"reuse_monitor_webhook"`
 	ReuseAIPatrolWebhook        bool                `json:"reuse_ai_patrol_webhook"`
@@ -467,16 +479,46 @@ type SystemdSandboxFinding struct {
 	Detail             string   `json:"detail"`
 }
 
-// HostTunnelMeshSummary summarizes FRP/Tailscale/WireGuard posture observed directly on a host.
+// HostComponentFingerprint records an installed software version and active module/feature list collected read-only from a host.
+type HostComponentFingerprint struct {
+	ComponentID      string   `json:"component_id"` // linux-kernel, openssh, openssl, nginx, caddy, traefik, docker, mysql, postgresql, redis, frp, tailscale, wordpress
+	Name             string   `json:"name"`
+	UpstreamVersion  string   `json:"upstream_version,omitempty"`
+	DistroID         string   `json:"distro_id,omitempty"`      // debian, ubuntu, alpine, rhel, centos, rocky, almalinux
+	DistroVersion    string   `json:"distro_version,omitempty"` // 22.04, 12, etc.
+	DistroPackage    string   `json:"distro_package,omitempty"` // e.g. openssh-server, nginx, openssl
+	DistroPkgVersion string   `json:"distro_pkg_version,omitempty"`
+	LoadedModules    []string `json:"loaded_modules,omitempty"`
+	Source           string   `json:"source,omitempty"` // binary, dpkg, rpm, container
+}
+
+// HostEgressAudit captures Cloud IMDSv1 exposure and outbound egress filtering checks against loopback/RFC1918/metadata IPs.
+type HostEgressAudit struct {
+	Checked          bool     `json:"checked"`
+	IMDSv1Checked    bool     `json:"imds_v1_checked,omitempty"`
+	IMDSv1Exposed    bool     `json:"imds_v1_exposed,omitempty"`
+	IMDSStatusCode   int      `json:"imds_status_code,omitempty"`
+	BlocksLoopback   bool     `json:"blocks_loopback,omitempty"`
+	BlocksPrivateNet bool     `json:"blocks_private_net,omitempty"`
+	BlocksMetadata   bool     `json:"blocks_metadata,omitempty"`
+	EgressRulesFound []string `json:"egress_rules_found,omitempty"`
+	Issues           []string `json:"issues,omitempty"`
+}
+
+// HostTunnelMeshSummary summarizes FRP/Tailscale/WireGuard posture and Linux policy routing observed directly on a host.
 type HostTunnelMeshSummary struct {
-	FRPProcesses       []string `json:"frp_processes,omitempty"`
-	FRPIssues          []string `json:"frp_issues,omitempty"`
-	TailscaleInstalled bool     `json:"tailscale_installed,omitempty"`
-	TailscaleRunning   bool     `json:"tailscale_running,omitempty"`
-	AdvertisedSubnets  []string `json:"advertised_subnets,omitempty"`
-	ExitNodeAdvertised bool     `json:"exit_node_advertised,omitempty"`
-	IPForwardEnabled   bool     `json:"ip_forward_enabled,omitempty"`
-	RouteAnomalies     []string `json:"route_anomalies,omitempty"`
+	FRPProcesses         []string `json:"frp_processes,omitempty"`
+	FRPIssues            []string `json:"frp_issues,omitempty"`
+	TailscaleInstalled   bool     `json:"tailscale_installed,omitempty"`
+	TailscaleRunning     bool     `json:"tailscale_running,omitempty"`
+	AdvertisedSubnets    []string `json:"advertised_subnets,omitempty"`
+	ExitNodeAdvertised   bool     `json:"exit_node_advertised,omitempty"`
+	IPForwardEnabled     bool     `json:"ip_forward_enabled,omitempty"`
+	WireGuardInterfaces  []string `json:"wireguard_interfaces,omitempty"`
+	WireGuardBroadPeers  []string `json:"wireguard_broad_peers,omitempty"`
+	PolicyRouteAnomalies []string `json:"policy_route_anomalies,omitempty"`
+	DockerBridgeSubnets  []string `json:"docker_bridge_subnets,omitempty"`
+	RouteAnomalies       []string `json:"route_anomalies,omitempty"`
 }
 
 // WebrootIOCFinding flags residual backups or recently modified executable scripts in a webroot.
@@ -506,6 +548,10 @@ type HostDefenseSnapshot struct {
 	ContainerRisks      []ContainerSecurityFinding  `json:"container_risks,omitempty"`
 	SystemdSandboxRisks []SystemdSandboxFinding     `json:"systemd_sandbox_risks,omitempty"`
 	TunnelMesh          HostTunnelMeshSummary       `json:"tunnel_mesh"`
+	EgressAudit         HostEgressAudit             `json:"egress_audit"`
+	OSDistroID          string                      `json:"os_distro_id,omitempty"`
+	OSDistroVersion     string                      `json:"os_distro_version,omitempty"`
+	Components          []HostComponentFingerprint  `json:"components,omitempty"`
 	WebrootFindings     []WebrootIOCFinding         `json:"webroot_findings,omitempty"`
 	ActiveIssueCount    int                         `json:"active_issue_count"`
 	CriticalCount       int                         `json:"critical_count"`
@@ -564,11 +610,25 @@ type ActiveMutationProbeResult struct {
 	Detail     string `json:"detail"`
 }
 
+// TrustedProxyAudit reconciles app TRUSTED_PROXIES env vars (strictly non-secret CIDR/IP tokens) against reverse proxy / Docker bridge hops.
+type TrustedProxyAudit struct {
+	Checked             bool     `json:"checked"`
+	EnvVarName          string   `json:"env_var_name,omitempty"`
+	ConfiguredValues    []string `json:"configured_values,omitempty"`
+	DockerBridgeSubnets []string `json:"docker_bridge_subnets,omitempty"`
+	WildcardRisk        bool     `json:"wildcard_risk,omitempty"`
+	MissingWhenProxied  bool     `json:"missing_when_proxied,omitempty"`
+	SubnetMismatch      bool     `json:"subnet_mismatch,omitempty"`
+	Issues              []string `json:"issues,omitempty"`
+}
+
 // GatewayAuditResult summarizes white-box reverse proxy config analysis and optional black-box mutation tests.
 type GatewayAuditResult struct {
 	Checked                   bool                        `json:"checked"`
 	ProxyType                 string                      `json:"proxy_type,omitempty"`
 	ConfigParsed              bool                        `json:"config_parsed"`
+	SlicedByDomain            bool                        `json:"sliced_by_domain,omitempty"`
+	MatchedServerNames        []string                    `json:"matched_server_names,omitempty"`
 	Missing443Blackhole       bool                        `json:"missing_443_blackhole,omitempty"`
 	WeakTLSConfig             []string                    `json:"weak_tls_config,omitempty"`
 	EarlyDataEnabled          bool                        `json:"early_data_enabled,omitempty"`
@@ -578,6 +638,7 @@ type GatewayAuditResult struct {
 	CaseInsensitiveBypassRisk []string                    `json:"case_insensitive_bypass_risk,omitempty"`
 	BaotaOverwriteRisk        []string                    `json:"baota_overwrite_risk,omitempty"`
 	RateLimitDetected         bool                        `json:"rate_limit_detected,omitempty"`
+	TrustedProxyAudit         *TrustedProxyAudit          `json:"trusted_proxy_audit,omitempty"`
 	ActiveMutationResults     []ActiveMutationProbeResult `json:"active_mutation_results,omitempty"`
 	Issues                    []string                    `json:"issues,omitempty"`
 	Summary                   string                      `json:"summary,omitempty"`
@@ -604,23 +665,34 @@ type TunnelAuditResult struct {
 	MeshSubnetRoutes       []string `json:"mesh_subnet_routes,omitempty"`
 	MeshExitNode           bool     `json:"mesh_exit_node,omitempty"`
 	MeshIPForward          bool     `json:"mesh_ip_forward,omitempty"`
+	WireGuardInterfaces    []string `json:"wireguard_interfaces,omitempty"`
+	WireGuardBroadPeers    []string `json:"wireguard_broad_peers,omitempty"`
+	PolicyRouteAnomalies   []string `json:"policy_route_anomalies,omitempty"`
 	PeerNodesChecked       []string `json:"peer_nodes_checked,omitempty"`
 	Issues                 []string `json:"issues,omitempty"`
 }
 
-// CMSAuditResult summarizes CMS/WordPress plugins, xmlrpc, webroot backup residue, and script IOCs.
+// CMSPluginInfo records a discovered CMS plugin slug and its extracted version string.
+type CMSPluginInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+}
+
+// CMSAuditResult summarizes CMS/WordPress plugins, versions, xmlrpc, webroot backup residue, and script IOCs.
 type CMSAuditResult struct {
-	Checked               bool     `json:"checked"`
-	CMSType               string   `json:"cms_type,omitempty"`
-	WebRoot               string   `json:"web_root,omitempty"`
-	PluginCount           int      `json:"plugin_count"`
-	Plugins               []string `json:"plugins,omitempty"`
-	XMLRPCExposed         bool     `json:"xmlrpc_exposed,omitempty"`
-	RestUsersExposed      bool     `json:"rest_users_exposed,omitempty"`
-	BackupResidues        []string `json:"backup_residues,omitempty"`
-	RecentModifiedScripts []string `json:"recent_modified_scripts,omitempty"`
-	UploadDirExecRisk     bool     `json:"upload_dir_exec_risk,omitempty"`
-	Issues                []string `json:"issues,omitempty"`
+	Checked               bool            `json:"checked"`
+	CMSType               string          `json:"cms_type,omitempty"`
+	CoreVersion           string          `json:"core_version,omitempty"`
+	WebRoot               string          `json:"web_root,omitempty"`
+	PluginCount           int             `json:"plugin_count"`
+	Plugins               []string        `json:"plugins,omitempty"`
+	PluginVersions        []CMSPluginInfo `json:"plugin_versions,omitempty"`
+	XMLRPCExposed         bool            `json:"xmlrpc_exposed,omitempty"`
+	RestUsersExposed      bool            `json:"rest_users_exposed,omitempty"`
+	BackupResidues        []string        `json:"backup_residues,omitempty"`
+	RecentModifiedScripts []string        `json:"recent_modified_scripts,omitempty"`
+	UploadDirExecRisk     bool            `json:"upload_dir_exec_risk,omitempty"`
+	Issues                []string        `json:"issues,omitempty"`
 }
 
 // PrivateAdminAuditResult evaluates exposure and authentication hardening of a private management plane.
@@ -781,11 +853,156 @@ type BusinessSecurityEvent struct {
 	ResolvedAt       *time.Time               `json:"resolved_at,omitempty"`
 }
 
+// BusinessBackupTarget configures a monitored data backup job/directory on a managed server or dedicated backup node.
+type BusinessBackupTarget struct {
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	Enabled            bool       `json:"enabled"`
+	ServerID           string     `json:"server_id"`
+	AssetID            string     `json:"asset_id,omitempty"` // Optional linkage to a specific BusinessAsset
+	BackupDir          string     `json:"backup_dir"`
+	FilePattern        string     `json:"file_pattern,omitempty"`         // Glob pattern e.g. *.sql.gz, *.tar.gz (default *)
+	MaxAgeHours        int        `json:"max_age_hours,omitempty"`        // Max allowed age in hours (default 24)
+	MinSizeBytes       int64      `json:"min_size_bytes,omitempty"`       // Optional minimum expected size
+	MaxSizeDropPercent int        `json:"max_size_drop_percent,omitempty"` // Max allowed drop vs historical mean (default 50)
+	VerifyIntegrity    bool       `json:"verify_integrity"`               // Run bounded archive readability + sha256 prefix check
+	DrillIntervalDays  int        `json:"drill_interval_days,omitempty"`  // Optional restore drill reminder interval (days)
+	LastDrillAt        *time.Time `json:"last_drill_at,omitempty"`
+	LastDrillNote      string     `json:"last_drill_note,omitempty"`
+	DBEngine           string     `json:"db_engine,omitempty"`         // "", "mysql", "postgres"
+	DBBackupUser       string     `json:"db_backup_user,omitempty"`    // Optional backup DB account to verify read-only privileges via local socket/peer
+	DBContainerName    string     `json:"db_container_name,omitempty"` // Optional container running the DB for read-only grant audit
+	Notes              string     `json:"notes,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+// BackupTargetSnapshot stores the latest read-only backup resilience inspection telemetry for one target.
+type BackupTargetSnapshot struct {
+	TargetID          string     `json:"target_id"`
+	TargetName        string     `json:"target_name"`
+	ServerID          string     `json:"server_id"`
+	ServerName        string     `json:"server_name,omitempty"`
+	AssetID           string     `json:"asset_id,omitempty"`
+	AssetName         string     `json:"asset_name,omitempty"`
+	CollectedAt       time.Time  `json:"collected_at"`
+	DurationMs        int64      `json:"duration_ms"`
+	Status            string     `json:"status"` // healthy, warning, critical, error
+	LatestFilePath    string     `json:"latest_file_path,omitempty"`
+	LatestFileSize    int64      `json:"latest_file_size"`
+	LatestFileMtime   *time.Time `json:"latest_file_mtime,omitempty"`
+	AgeHours          float64    `json:"age_hours"`
+	SHA256Prefix      string     `json:"sha256_prefix,omitempty"`
+	IntegrityChecked  bool       `json:"integrity_checked,omitempty"`
+	IntegrityOK       bool       `json:"integrity_ok,omitempty"`
+	IntegrityDetail   string     `json:"integrity_detail,omitempty"`
+	AvgHistoricalSize int64      `json:"avg_historical_size,omitempty"`
+	SizeDropPercent   float64    `json:"size_drop_percent,omitempty"`
+	HistoricalSizes   []int64    `json:"historical_sizes,omitempty"`
+	InsideWebroot     bool       `json:"inside_webroot,omitempty"`
+	DrillOverdue      bool       `json:"drill_overdue,omitempty"`
+	DaysSinceDrill    int        `json:"days_since_drill,omitempty"`
+	DBReadOnlyChecked bool       `json:"db_readonly_checked,omitempty"`
+	DBReadOnlyOK      bool       `json:"db_readonly_ok,omitempty"`
+	DBPrivilegeIssues []string   `json:"db_privilege_issues,omitempty"`
+	Issues            []string   `json:"issues,omitempty"`
+	Error             string     `json:"error,omitempty"`
+}
+
+// CTCertRecord captures a certificate transparency entry relevant to shadow subdomain or sudden-issuance monitoring.
+type CTCertRecord struct {
+	CommonName     string    `json:"common_name"`
+	DNSNames       []string  `json:"dns_names,omitempty"`
+	Issuer         string    `json:"issuer,omitempty"`
+	NotBefore      time.Time `json:"not_before"`
+	NotAfter       time.Time `json:"not_after"`
+	RecentlyIssued bool      `json:"recently_issued,omitempty"`
+}
+
+// CTDomainSnapshot stores the latest low-frequency CT log scan for one registered apex domain.
+type CTDomainSnapshot struct {
+	ApexDomain       string         `json:"apex_domain"`
+	CheckedAt        time.Time      `json:"checked_at"`
+	TotalCertsSeen   int            `json:"total_certs_seen"`
+	ShadowSubdomains []string       `json:"shadow_subdomains,omitempty"`
+	RecentCerts      []CTCertRecord `json:"recent_certs,omitempty"`
+	Error            string         `json:"error,omitempty"`
+}
+
+// DualVerificationCheckItem represents one positive (business liveness) or negative (security fix) assertion.
+type DualVerificationCheckItem struct {
+	Direction   string `json:"direction"` // "positive" or "negative"
+	Kind        string `json:"kind"`
+	Target      string `json:"target"`
+	Title       string `json:"title"`
+	Passed      bool   `json:"passed"`
+	Skipped     bool   `json:"skipped,omitempty"`
+	BeforeState string `json:"before_state,omitempty"`
+	AfterState  string `json:"after_state,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	DurationMs  int64  `json:"duration_ms,omitempty"`
+}
+
+// DualVerificationReport captures a structured before-vs-after positive & negative verification run.
+type DualVerificationReport struct {
+	ID                   string                      `json:"id"`
+	TriggerSource        string                      `json:"trigger_source"` // manual_business, manual_event, manual_chain, approval_auto, approval_manual, mcp
+	ApprovalID           string                      `json:"approval_id,omitempty"`
+	AssetIDs             []string                    `json:"asset_ids,omitempty"`
+	ServerIDs            []string                    `json:"server_ids,omitempty"`
+	EventIDs             []string                    `json:"event_ids,omitempty"`
+	ChainIDs             []string                    `json:"chain_ids,omitempty"`
+	Status               string                      `json:"status"` // "passed", "failed", "partial"
+	PositivePassed       bool                        `json:"positive_passed"`
+	NegativePassed       bool                        `json:"negative_passed"`
+	PositiveChecks       []DualVerificationCheckItem `json:"positive_checks"`
+	NegativeChecks       []DualVerificationCheckItem `json:"negative_checks"`
+	BeforeSummary        string                      `json:"before_summary,omitempty"`
+	AfterSummary         string                      `json:"after_summary,omitempty"`
+	AutoResolveRequested bool                        `json:"auto_resolve_requested,omitempty"`
+	AutoResolvedEvents   []string                    `json:"auto_resolved_events,omitempty"`
+	StartedAt            time.Time                   `json:"started_at"`
+	CompletedAt          time.Time                   `json:"completed_at"`
+	DurationMs           int64                       `json:"duration_ms"`
+	Error                string                      `json:"error,omitempty"`
+}
+
+// PreFlightCheckItem describes one read-only security gate verification assertion before release.
+type PreFlightCheckItem struct {
+	Category    string `json:"category"`
+	RuleKind    string `json:"rule_kind"`
+	Target      string `json:"target"`
+	Title       string `json:"title"`
+	Status      string `json:"status"` // "pass", "warn", "fail"
+	Severity    string `json:"severity,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	Remediation string `json:"remediation,omitempty"`
+}
+
+// PreFlightGateReport summarizes the pre-release read-only security gate verdict.
+type PreFlightGateReport struct {
+	Verdict         string               `json:"verdict"` // "pass", "warn", "fail"
+	Strict          bool                 `json:"strict"`
+	Refreshed       bool                 `json:"refreshed"`
+	AssetIDs        []string             `json:"asset_ids,omitempty"`
+	ServerIDs       []string             `json:"server_ids,omitempty"`
+	PassedCount     int                  `json:"passed_count"`
+	WarnCount       int                  `json:"warn_count"`
+	FailCount       int                  `json:"fail_count"`
+	Checks          []PreFlightCheckItem `json:"checks"`
+	BlockingReasons []string             `json:"blocking_reasons,omitempty"`
+	CheckedAt       time.Time            `json:"checked_at"`
+	DurationMs      int64                `json:"duration_ms"`
+}
+
 // BusinessRuntimeState is persisted asynchronously to business_runtime.json without re-encrypting secrets.enc.
 type BusinessRuntimeState struct {
 	Discoveries        []BusinessDiscoveredCandidate     `json:"discoveries"`
 	HostSnapshots      map[string]*HostDefenseSnapshot   `json:"host_snapshots"`
 	AssetSnapshots     map[string]*BusinessAssetSnapshot `json:"asset_snapshots"`
+	BackupSnapshots    map[string]*BackupTargetSnapshot  `json:"backup_snapshots,omitempty"`
+	CTSnapshots        map[string]*CTDomainSnapshot      `json:"ct_snapshots,omitempty"`
+	DualVerifications  []DualVerificationReport          `json:"dual_verifications,omitempty"`
 	HistoryByAsset     map[string][]BusinessSamplePoint  `json:"history_by_asset"`
 	Events             []BusinessSecurityEvent           `json:"events"`
 	AttackChains       []AttackChainFinding              `json:"attack_chains"`
@@ -793,6 +1010,7 @@ type BusinessRuntimeState struct {
 	LastDiscoveryAt    *time.Time                        `json:"last_discovery_at,omitempty"`
 	LastDiscoveryError string                            `json:"last_discovery_error,omitempty"`
 	LastPostureSweepAt *time.Time                        `json:"last_posture_sweep_at,omitempty"`
+	LastCTScanAt       *time.Time                        `json:"last_ct_scan_at,omitempty"`
 	MigratedFromNewAPI bool                              `json:"migrated_from_newapi,omitempty"`
 }
 
@@ -830,6 +1048,14 @@ func DefaultBusinessRules() []BusinessRule {
 			Category:    "anti_osint",
 			Name:        "退役与测试资产「禁复活清单」异常存活",
 			Description: "已登记下线的域名、端口或旧服务重新出现 DNS 解析、HTTP 响应或主机监听",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_ct_shadow_subdomain",
+			Category:    "anti_osint",
+			Name:        "外部证书透明度（CT）检出影子子域名或异常新签发证书",
+			Description: "低频 CT 日志检查发现未登记在业务资产与白名单中的影子子域名或近期异常新签发证书",
 			Enabled:     true,
 			StateBased:  true,
 		},
@@ -893,6 +1119,14 @@ func DefaultBusinessRules() []BusinessRule {
 			Enabled:     true,
 			StateBased:  true,
 		},
+		{
+			Kind:        "biz_trusted_proxies_mismatch",
+			Category:    "gateway_tls",
+			Name:        "后端 TRUSTED_PROXIES 与实际反代 / Docker 网桥不对齐",
+			Description: "检测到容器或服务环境变量中 TRUSTED_PROXIES 缺失、配置为全放通通配符（0.0.0.0/0 或 *）或与实际 Docker 网桥/回环跳点不匹配",
+			Enabled:     true,
+			StateBased:  true,
+		},
 
 		// --- Pillar 4: Application Layer & Private Admin Plane ---
 		{
@@ -926,6 +1160,22 @@ func DefaultBusinessRules() []BusinessRule {
 			Category:    "ssrf_colocation",
 			Name:        "同机共驻潜在本地 SSRF 跳板风险",
 			Description: "同一宿主机同时运行面向公网的 Web/CMS/AI 业务与本机监听的数据库/穿透口/未鉴权仪表盘，存在借 SSRF 穿透内网风险",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_imdsv1_exposed",
+			Category:    "ssrf_colocation",
+			Name:        "云主机元数据 IMDSv1 未禁用（SSRF 可直窃 IAM 凭据）",
+			Description: "无 Token 请求 169.254.169.254/latest/meta-data/ 返回 200，提示未强制切换 IMDSv2",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_egress_unrestricted",
+			Category:    "ssrf_colocation",
+			Name:        "高危公网 Web/CMS 同机跳板缺少应用出网 Egress 隔离",
+			Description: "存在公网 Web/CMS 与同机本地高敏/穿透/元数据跳板面，但宿主机/容器出网未封禁回环、RFC1918 或云元数据段",
 			Enabled:     true,
 			StateBased:  true,
 		},
@@ -1059,6 +1309,48 @@ func DefaultBusinessRules() []BusinessRule {
 			WindowMinutes:     5,
 		},
 
+		// --- Data Backup Resilience Monitoring (Phase 2) ---
+		{
+			Kind:        "biz_backup_stale_or_missing",
+			Category:    "backup_resilience",
+			Name:        "数据备份超期静默失败或目标文件缺失",
+			Description: "已纳管的备份目录在最大允许龄期小时内未产生匹配的新备份文件，疑似备份任务静默失败",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_backup_size_anomaly",
+			Category:    "backup_resilience",
+			Name:        "数据备份体积骤降 / 空文件或归档损坏",
+			Description: "最新备份文件为 0 字节、低于最小体积阈值、较历史均值骤降超限或压缩归档可读性校验失败",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_backup_in_webroot",
+			Category:    "backup_resilience",
+			Name:        "数据备份目录误落盘在 Web 公开目录内",
+			Description: "备份目标目录位于 /var/www、/www/wwwroot 或业务 WebRoot 内，存在被公网直接下载泄露风险",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_backup_drill_overdue",
+			Category:    "backup_resilience",
+			Name:        "数据备份恢复演练周期逾期提醒",
+			Description: "已配置恢复演练周期的备份任务超过设定天数尚未登记完成恢复演练",
+			Enabled:     true,
+			StateBased:  true,
+		},
+		{
+			Kind:        "biz_backup_db_priv_excess",
+			Category:    "backup_resilience",
+			Name:        "数据库备份账号权限过宽（非严格只读）",
+			Description: "备份使用的数据库账号具备 SUPER / ALL PRIVILEGES / INSERT / UPDATE / DELETE / DROP 等写权限，违背最小只读原则",
+			Enabled:     true,
+			StateBased:  true,
+		},
+
 		// --- Cross-Layer Attack Chain Synthesis ---
 		{
 			Kind:        "biz_attack_chain_detected",
@@ -1116,6 +1408,10 @@ func DefaultBusinessSettings() BusinessSettings {
 		ProbeMaxQPS:                 4,
 		TrustedIPs:                  []string{},
 		TrustedCDNCIDRs:             []string{},
+		CTMonitorEnabled:            false,
+		CTIntervalHours:             24,
+		CTAllowedSubdomains:         []string{},
+		BackupTargets:               []BusinessBackupTarget{},
 		SyncToAlertCenter:           true,
 		NotifyWebhook:               true,
 		ReuseMonitorWebhook:         true,
@@ -1131,13 +1427,16 @@ func DefaultBusinessSettings() BusinessSettings {
 // DefaultBusinessRuntimeState initializes empty operational storage for business_runtime.json.
 func DefaultBusinessRuntimeState() *BusinessRuntimeState {
 	return &BusinessRuntimeState{
-		Discoveries:    []BusinessDiscoveredCandidate{},
-		HostSnapshots:  make(map[string]*HostDefenseSnapshot),
-		AssetSnapshots: make(map[string]*BusinessAssetSnapshot),
-		HistoryByAsset: make(map[string][]BusinessSamplePoint),
-		Events:         []BusinessSecurityEvent{},
-		AttackChains:   []AttackChainFinding{},
-		LogCursors:     make(map[string]NewAPILogCursor),
+		Discoveries:       []BusinessDiscoveredCandidate{},
+		HostSnapshots:     make(map[string]*HostDefenseSnapshot),
+		AssetSnapshots:    make(map[string]*BusinessAssetSnapshot),
+		BackupSnapshots:   make(map[string]*BackupTargetSnapshot),
+		CTSnapshots:       make(map[string]*CTDomainSnapshot),
+		DualVerifications: []DualVerificationReport{},
+		HistoryByAsset:    make(map[string][]BusinessSamplePoint),
+		Events:            []BusinessSecurityEvent{},
+		AttackChains:      []AttackChainFinding{},
+		LogCursors:        make(map[string]NewAPILogCursor),
 	}
 }
 
@@ -1240,6 +1539,29 @@ func NormalizeBusinessSettings(in BusinessSettings) BusinessSettings {
 	out.CustomWebhookURL = strings.TrimSpace(out.CustomWebhookURL)
 	out.TrustedIPs = sanitizeTrustedIPList(out.TrustedIPs)
 	out.TrustedCDNCIDRs = sanitizeTrustedIPList(out.TrustedCDNCIDRs)
+	if out.CTIntervalHours <= 0 {
+		out.CTIntervalHours = 24
+	} else if out.CTIntervalHours < 6 {
+		out.CTIntervalHours = 6
+	} else if out.CTIntervalHours > 168 {
+		out.CTIntervalHours = 168
+	}
+	out.CTAllowedSubdomains = dedupeCleanLowerStrings(out.CTAllowedSubdomains)
+	if out.BackupTargets == nil {
+		out.BackupTargets = []BusinessBackupTarget{}
+	} else {
+		cleanedBT := make([]BusinessBackupTarget, 0, len(out.BackupTargets))
+		seenBT := make(map[string]bool, len(out.BackupTargets))
+		for _, bt := range out.BackupTargets {
+			nb := NormalizeBusinessBackupTarget(bt)
+			if nb.ID == "" || seenBT[nb.ID] {
+				continue
+			}
+			seenBT[nb.ID] = true
+			cleanedBT = append(cleanedBT, nb)
+		}
+		out.BackupTargets = cleanedBT
+	}
 	out.Rules = mergeDefaultBusinessRules(out.Rules)
 
 	if out.Assets == nil {
@@ -1556,6 +1878,10 @@ func (s BusinessSettings) ToView() BusinessSettingsView {
 		ProbeMaxQPS:                 n.ProbeMaxQPS,
 		TrustedIPs:                  nonNilStrings(n.TrustedIPs),
 		TrustedCDNCIDRs:             nonNilStrings(n.TrustedCDNCIDRs),
+		CTMonitorEnabled:            n.CTMonitorEnabled,
+		CTIntervalHours:             n.CTIntervalHours,
+		CTAllowedSubdomains:         nonNilStrings(n.CTAllowedSubdomains),
+		BackupTargets:               cloneBusinessBackupTargets(n.BackupTargets),
 		SyncToAlertCenter:           n.SyncToAlertCenter,
 		NotifyWebhook:               n.NotifyWebhook,
 		ReuseMonitorWebhook:         n.ReuseMonitorWebhook,
@@ -1930,6 +2256,15 @@ func ensureBusinessRuntimeDefaults(rt *BusinessRuntimeState) {
 	if rt.AssetSnapshots == nil {
 		rt.AssetSnapshots = make(map[string]*BusinessAssetSnapshot)
 	}
+	if rt.BackupSnapshots == nil {
+		rt.BackupSnapshots = make(map[string]*BackupTargetSnapshot)
+	}
+	if rt.CTSnapshots == nil {
+		rt.CTSnapshots = make(map[string]*CTDomainSnapshot)
+	}
+	if rt.DualVerifications == nil {
+		rt.DualVerifications = []DualVerificationReport{}
+	}
 	if rt.HistoryByAsset == nil {
 		rt.HistoryByAsset = make(map[string][]BusinessSamplePoint)
 	}
@@ -1960,10 +2295,127 @@ func cloneBusinessAsset(a BusinessAsset) BusinessAsset {
 	return cp
 }
 
+// NormalizeBusinessBackupTarget cleans and clamps fields of a backup monitoring target.
+func NormalizeBusinessBackupTarget(in BusinessBackupTarget) BusinessBackupTarget {
+	out := in
+	out.ID = strings.TrimSpace(out.ID)
+	out.Name = strings.TrimSpace(out.Name)
+	out.ServerID = strings.TrimSpace(out.ServerID)
+	out.AssetID = strings.TrimSpace(out.AssetID)
+	out.BackupDir = strings.TrimSpace(out.BackupDir)
+	out.FilePattern = strings.TrimSpace(out.FilePattern)
+	if out.FilePattern == "" {
+		out.FilePattern = "*"
+	}
+	if out.MaxAgeHours <= 0 {
+		out.MaxAgeHours = 24
+	} else if out.MaxAgeHours > 8760 {
+		out.MaxAgeHours = 8760
+	}
+	if out.MinSizeBytes < 0 {
+		out.MinSizeBytes = 0
+	}
+	if out.MaxSizeDropPercent <= 0 {
+		out.MaxSizeDropPercent = 50
+	} else if out.MaxSizeDropPercent > 99 {
+		out.MaxSizeDropPercent = 99
+	}
+	if out.DrillIntervalDays < 0 {
+		out.DrillIntervalDays = 0
+	} else if out.DrillIntervalDays > 3650 {
+		out.DrillIntervalDays = 3650
+	}
+	out.LastDrillNote = strings.TrimSpace(out.LastDrillNote)
+	switch strings.ToLower(strings.TrimSpace(out.DBEngine)) {
+	case "mysql", "mariadb":
+		out.DBEngine = "mysql"
+	case "postgres", "postgresql", "pg":
+		out.DBEngine = "postgres"
+	default:
+		out.DBEngine = ""
+	}
+	out.DBBackupUser = strings.TrimSpace(out.DBBackupUser)
+	out.DBContainerName = strings.TrimSpace(out.DBContainerName)
+	out.Notes = strings.TrimSpace(out.Notes)
+	return out
+}
+
+func cloneBusinessBackupTarget(in BusinessBackupTarget) BusinessBackupTarget {
+	cp := in
+	if in.LastDrillAt != nil {
+		t := *in.LastDrillAt
+		cp.LastDrillAt = &t
+	}
+	return cp
+}
+
+func cloneBusinessBackupTargets(in []BusinessBackupTarget) []BusinessBackupTarget {
+	if len(in) == 0 {
+		return []BusinessBackupTarget{}
+	}
+	out := make([]BusinessBackupTarget, len(in))
+	for i, bt := range in {
+		out[i] = cloneBusinessBackupTarget(bt)
+	}
+	return out
+}
+
+func cloneBackupTargetSnapshot(in *BackupTargetSnapshot) *BackupTargetSnapshot {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.LatestFileMtime != nil {
+		t := *in.LatestFileMtime
+		cp.LatestFileMtime = &t
+	}
+	cp.HistoricalSizes = slices.Clone(in.HistoricalSizes)
+	cp.DBPrivilegeIssues = slices.Clone(in.DBPrivilegeIssues)
+	cp.Issues = slices.Clone(in.Issues)
+	return &cp
+}
+
+func cloneCTDomainSnapshot(in *CTDomainSnapshot) *CTDomainSnapshot {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	cp.ShadowSubdomains = slices.Clone(in.ShadowSubdomains)
+	if len(in.RecentCerts) > 0 {
+		cp.RecentCerts = make([]CTCertRecord, len(in.RecentCerts))
+		for i, c := range in.RecentCerts {
+			cc := c
+			cc.DNSNames = slices.Clone(c.DNSNames)
+			cp.RecentCerts[i] = cc
+		}
+	}
+	return &cp
+}
+
+func cloneDualVerificationReport(in DualVerificationReport) DualVerificationReport {
+	cp := in
+	cp.AssetIDs = slices.Clone(in.AssetIDs)
+	cp.ServerIDs = slices.Clone(in.ServerIDs)
+	cp.EventIDs = slices.Clone(in.EventIDs)
+	cp.ChainIDs = slices.Clone(in.ChainIDs)
+	cp.PositiveChecks = slices.Clone(in.PositiveChecks)
+	if cp.PositiveChecks == nil {
+		cp.PositiveChecks = []DualVerificationCheckItem{}
+	}
+	cp.NegativeChecks = slices.Clone(in.NegativeChecks)
+	if cp.NegativeChecks == nil {
+		cp.NegativeChecks = []DualVerificationCheckItem{}
+	}
+	cp.AutoResolvedEvents = slices.Clone(in.AutoResolvedEvents)
+	return cp
+}
+
 func cloneBusinessSettings(in BusinessSettings) BusinessSettings {
 	cp := in
 	cp.TrustedIPs = slices.Clone(in.TrustedIPs)
 	cp.TrustedCDNCIDRs = slices.Clone(in.TrustedCDNCIDRs)
+	cp.CTAllowedSubdomains = slices.Clone(in.CTAllowedSubdomains)
+	cp.BackupTargets = cloneBusinessBackupTargets(in.BackupTargets)
 	cp.Rules = slices.Clone(in.Rules)
 	cp.IgnoredDiscoveries = slices.Clone(in.IgnoredDiscoveries)
 	if in.Assets != nil {
@@ -2019,7 +2471,21 @@ func cloneHostDefenseSnapshot(in *HostDefenseSnapshot) *HostDefenseSnapshot {
 	cp.TunnelMesh.FRPProcesses = slices.Clone(in.TunnelMesh.FRPProcesses)
 	cp.TunnelMesh.FRPIssues = slices.Clone(in.TunnelMesh.FRPIssues)
 	cp.TunnelMesh.AdvertisedSubnets = slices.Clone(in.TunnelMesh.AdvertisedSubnets)
+	cp.TunnelMesh.WireGuardInterfaces = slices.Clone(in.TunnelMesh.WireGuardInterfaces)
+	cp.TunnelMesh.WireGuardBroadPeers = slices.Clone(in.TunnelMesh.WireGuardBroadPeers)
+	cp.TunnelMesh.PolicyRouteAnomalies = slices.Clone(in.TunnelMesh.PolicyRouteAnomalies)
+	cp.TunnelMesh.DockerBridgeSubnets = slices.Clone(in.TunnelMesh.DockerBridgeSubnets)
 	cp.TunnelMesh.RouteAnomalies = slices.Clone(in.TunnelMesh.RouteAnomalies)
+	cp.EgressAudit.EgressRulesFound = slices.Clone(in.EgressAudit.EgressRulesFound)
+	cp.EgressAudit.Issues = slices.Clone(in.EgressAudit.Issues)
+	if len(in.Components) > 0 {
+		cp.Components = make([]HostComponentFingerprint, len(in.Components))
+		for i, comp := range in.Components {
+			cc := comp
+			cc.LoadedModules = slices.Clone(comp.LoadedModules)
+			cp.Components[i] = cc
+		}
+	}
 	cp.WebrootFindings = slices.Clone(in.WebrootFindings)
 	return &cp
 }
@@ -2058,10 +2524,18 @@ func cloneBusinessAssetSnapshot(in *BusinessAssetSnapshot) *BusinessAssetSnapsho
 	}
 	if in.GatewayAudit != nil {
 		ga := *in.GatewayAudit
+		ga.MatchedServerNames = slices.Clone(in.GatewayAudit.MatchedServerNames)
 		ga.WeakTLSConfig = slices.Clone(in.GatewayAudit.WeakTLSConfig)
 		ga.SensitivePathsUnblocked = slices.Clone(in.GatewayAudit.SensitivePathsUnblocked)
 		ga.CaseInsensitiveBypassRisk = slices.Clone(in.GatewayAudit.CaseInsensitiveBypassRisk)
 		ga.BaotaOverwriteRisk = slices.Clone(in.GatewayAudit.BaotaOverwriteRisk)
+		if in.GatewayAudit.TrustedProxyAudit != nil {
+			tp := *in.GatewayAudit.TrustedProxyAudit
+			tp.ConfiguredValues = slices.Clone(in.GatewayAudit.TrustedProxyAudit.ConfiguredValues)
+			tp.DockerBridgeSubnets = slices.Clone(in.GatewayAudit.TrustedProxyAudit.DockerBridgeSubnets)
+			tp.Issues = slices.Clone(in.GatewayAudit.TrustedProxyAudit.Issues)
+			ga.TrustedProxyAudit = &tp
+		}
 		ga.ActiveMutationResults = slices.Clone(in.GatewayAudit.ActiveMutationResults)
 		ga.Issues = slices.Clone(in.GatewayAudit.Issues)
 		cp.GatewayAudit = &ga
@@ -2079,6 +2553,9 @@ func cloneBusinessAssetSnapshot(in *BusinessAssetSnapshot) *BusinessAssetSnapsho
 		ta.ActualControlPorts = slices.Clone(in.TunnelAudit.ActualControlPorts)
 		ta.DeadTargets = slices.Clone(in.TunnelAudit.DeadTargets)
 		ta.MeshSubnetRoutes = slices.Clone(in.TunnelAudit.MeshSubnetRoutes)
+		ta.WireGuardInterfaces = slices.Clone(in.TunnelAudit.WireGuardInterfaces)
+		ta.WireGuardBroadPeers = slices.Clone(in.TunnelAudit.WireGuardBroadPeers)
+		ta.PolicyRouteAnomalies = slices.Clone(in.TunnelAudit.PolicyRouteAnomalies)
 		ta.PeerNodesChecked = slices.Clone(in.TunnelAudit.PeerNodesChecked)
 		ta.Issues = slices.Clone(in.TunnelAudit.Issues)
 		cp.TunnelAudit = &ta
@@ -2086,6 +2563,7 @@ func cloneBusinessAssetSnapshot(in *BusinessAssetSnapshot) *BusinessAssetSnapsho
 	if in.CMSAudit != nil {
 		ca := *in.CMSAudit
 		ca.Plugins = slices.Clone(in.CMSAudit.Plugins)
+		ca.PluginVersions = slices.Clone(in.CMSAudit.PluginVersions)
 		ca.BackupResidues = slices.Clone(in.CMSAudit.BackupResidues)
 		ca.RecentModifiedScripts = slices.Clone(in.CMSAudit.RecentModifiedScripts)
 		ca.Issues = slices.Clone(in.CMSAudit.Issues)
@@ -2157,6 +2635,9 @@ func cloneBusinessRuntimeState(in *BusinessRuntimeState) *BusinessRuntimeState {
 		Discoveries:        make([]BusinessDiscoveredCandidate, len(in.Discoveries)),
 		HostSnapshots:      make(map[string]*HostDefenseSnapshot, len(in.HostSnapshots)),
 		AssetSnapshots:     make(map[string]*BusinessAssetSnapshot, len(in.AssetSnapshots)),
+		BackupSnapshots:    make(map[string]*BackupTargetSnapshot, len(in.BackupSnapshots)),
+		CTSnapshots:        make(map[string]*CTDomainSnapshot, len(in.CTSnapshots)),
+		DualVerifications:  make([]DualVerificationReport, len(in.DualVerifications)),
 		HistoryByAsset:     make(map[string][]BusinessSamplePoint, len(in.HistoryByAsset)),
 		Events:             make([]BusinessSecurityEvent, len(in.Events)),
 		AttackChains:       make([]AttackChainFinding, len(in.AttackChains)),
@@ -2172,6 +2653,15 @@ func cloneBusinessRuntimeState(in *BusinessRuntimeState) *BusinessRuntimeState {
 	}
 	for k, v := range in.AssetSnapshots {
 		cp.AssetSnapshots[k] = cloneBusinessAssetSnapshot(v)
+	}
+	for k, v := range in.BackupSnapshots {
+		cp.BackupSnapshots[k] = cloneBackupTargetSnapshot(v)
+	}
+	for k, v := range in.CTSnapshots {
+		cp.CTSnapshots[k] = cloneCTDomainSnapshot(v)
+	}
+	for i, v := range in.DualVerifications {
+		cp.DualVerifications[i] = cloneDualVerificationReport(v)
 	}
 	for k, pts := range in.HistoryByAsset {
 		cp.HistoryByAsset[k] = slices.Clone(pts)
@@ -2197,6 +2687,10 @@ func cloneBusinessRuntimeState(in *BusinessRuntimeState) *BusinessRuntimeState {
 	if in.LastPostureSweepAt != nil {
 		t := *in.LastPostureSweepAt
 		cp.LastPostureSweepAt = &t
+	}
+	if in.LastCTScanAt != nil {
+		t := *in.LastCTScanAt
+		cp.LastCTScanAt = &t
 	}
 	return cp
 }

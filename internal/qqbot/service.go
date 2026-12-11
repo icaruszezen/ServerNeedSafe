@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1334,9 +1335,22 @@ func (s *Service) NotifyVulnAdvisories(ctx context.Context, hits []vault.VulnAdv
 		return false
 	}
 
+	exploitableCnt := 0
+	for _, a := range hits {
+		if a.Exploitability != nil && a.Exploitability.Tier == vault.VulnTierExploitableNow {
+			exploitableCnt++
+		}
+	}
 	title := fmt.Sprintf("ServerNeedSafe · 发现 %d 条新官方高危漏洞动态", len(hits))
+	if exploitableCnt > 0 {
+		title = fmt.Sprintf("ServerNeedSafe · 发现 %d 条真实可打穿受管主机漏洞", exploitableCnt)
+	}
 	var md strings.Builder
-	md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新的主流应用官方高危漏洞动态\n", len(hits)))
+	if exploitableCnt > 0 {
+		md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新漏洞动态（其中 %d 条真实可打穿受管主机！）\n", len(hits), exploitableCnt))
+	} else {
+		md.WriteString(fmt.Sprintf("### [ServerNeedSafe] 发现 %d 条新的主流应用官方高危漏洞动态\n", len(hits)))
+	}
 	for i, a := range hits {
 		if i >= 6 {
 			md.WriteString(fmt.Sprintf("- ... 其余 %d 条请前往「漏洞监测」查看\n", len(hits)-6))
@@ -1346,12 +1360,40 @@ func (s *Service) NotifyVulnAdvisories(ctx context.Context, hits []vault.VulnAdv
 		if a.IsKEV {
 			kevTag = " [在野利用 KEV]"
 		}
+		tierTag := ""
+		if a.Exploitability != nil {
+			var hostLabels []string
+			for _, t := range a.Exploitability.Targets {
+				if t.Tier != a.Exploitability.Tier {
+					continue
+				}
+				lbl := t.ServerName
+				if lbl == "" {
+					lbl = t.AssetName
+				}
+				if lbl != "" && !slices.Contains(hostLabels, lbl) && len(hostLabels) < 3 {
+					hostLabels = append(hostLabels, lbl)
+				}
+			}
+			hostSuffix := ""
+			if len(hostLabels) > 0 {
+				hostSuffix = ":" + strings.Join(hostLabels, "/")
+			}
+			switch a.Exploitability.Tier {
+			case vault.VulnTierExploitableNow:
+				tierTag = fmt.Sprintf(" [真实可打穿·命中%d主机%s]", a.Exploitability.AffectedHostCount, hostSuffix)
+			case vault.VulnTierMitigatedInternal:
+				tierTag = fmt.Sprintf(" [内网缓解·命中%d主机%s]", a.Exploitability.AffectedHostCount, hostSuffix)
+			case vault.VulnTierScheduledUpgrade:
+				tierTag = " [计划升级]"
+			}
+		}
 		fixHint := "暂无明确补丁"
 		if a.FixedVersion != "" {
 			fixHint = "修复版本: " + a.FixedVersion
 		}
-		md.WriteString(fmt.Sprintf("- **[%s]%s %s** (%s) — %s（%s）\n",
-			strings.ToUpper(string(a.Severity)), kevTag, a.ID, strings.Join(a.AppNames, "/"), truncateRunes(a.Title, 80), fixHint))
+		md.WriteString(fmt.Sprintf("- **[%s]%s%s %s** (%s) — %s（%s）\n",
+			strings.ToUpper(string(a.Severity)), tierTag, kevTag, a.ID, strings.Join(a.AppNames, "/"), truncateRunes(a.Title, 80), fixHint))
 	}
 	mdText := md.String()
 

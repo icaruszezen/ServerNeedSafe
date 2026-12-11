@@ -49,10 +49,11 @@ func (s *Server) handleGetVulnOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ov, err := s.cfg.Vuln.BuildOverview(vuln.QueryFilter{
-		AppIDs:     splitCSV("apps"),
-		Categories: splitCSV("categories"),
-		Severities: splitCSV("severities"),
-		State:      strings.TrimSpace(q.Get("state")),
+		AppIDs:              splitCSV("apps"),
+		Categories:          splitCSV("categories"),
+		Severities:          splitCSV("severities"),
+		ExploitabilityTiers: splitCSV("exploitability"),
+		State:               strings.TrimSpace(q.Get("state")),
 		KEVOnly:    strings.EqualFold(strings.TrimSpace(q.Get("kev_only")), "true") || q.Get("kev_only") == "1",
 		FixedOnly:  strings.EqualFold(strings.TrimSpace(q.Get("fixed_only")), "true") || q.Get("fixed_only") == "1",
 		Days:       days,
@@ -115,6 +116,7 @@ func (s *Server) handleUpdateVulnConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.cfg.Vuln.Wake()
+	s.cfg.Vuln.SyncExploitableAlerts()
 	if len(newlyEnabled) > 0 {
 		s.cfg.Vuln.TriggerAsyncSync(newlyEnabled)
 	}
@@ -167,6 +169,7 @@ func (s *Server) handleDeleteCustomVulnApp(w http.ResponseWriter, r *http.Reques
 		writeDomainError(w, err)
 		return
 	}
+	s.cfg.Vuln.SyncExploitableAlerts()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"settings": view,
@@ -191,6 +194,9 @@ func (s *Server) handleUpdateVulnState(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, strings.TrimSpace(req.ID))
 	}
 	updated := s.cfg.Store.UpdateVulnUserStates(ids, req.Read, req.Starred, req.Ignored)
+	if updated > 0 && req.Ignored != nil && s.cfg.Vuln != nil {
+		s.cfg.Vuln.SyncExploitableAlerts()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
 		"updated":          updated,

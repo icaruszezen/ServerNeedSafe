@@ -81,8 +81,9 @@ type Service struct {
 	patrolAnalyzeWG     sync.WaitGroup
 	stopCh              chan struct{}
 	onPersist          func()
-	patrolNotifyHook   func(ctx context.Context, rec vault.PatrolRecord) bool
-	approvalNotifyHook func(ctx context.Context, ap vault.ExternalApproval) bool
+	patrolNotifyHook     func(ctx context.Context, rec vault.PatrolRecord) bool
+	approvalNotifyHook   func(ctx context.Context, ap vault.ExternalApproval) bool
+	approvalPostExecHook func(ctx context.Context, ap vault.ExternalApproval) *vault.DualVerificationReport
 	sessionLocksMu     sync.Mutex
 	sessionLocks       map[string]*sync.Mutex
 	sessionRunMu       sync.Mutex
@@ -209,6 +210,14 @@ func (s *Service) SetEventNotifyHooks(
 	s.mu.Lock()
 	s.patrolNotifyHook = onPatrol
 	s.approvalNotifyHook = onApproval
+	s.mu.Unlock()
+}
+
+// SetApprovalPostExecHook registers an asynchronous post-completion dual verification callback invoked
+// whenever an approved external MCP change plan finishes with status == "completed".
+func (s *Service) SetApprovalPostExecHook(fn func(ctx context.Context, ap vault.ExternalApproval) *vault.DualVerificationReport) {
+	s.mu.Lock()
+	s.approvalPostExecHook = fn
 	s.mu.Unlock()
 }
 

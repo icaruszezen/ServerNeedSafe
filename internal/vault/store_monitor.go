@@ -210,7 +210,7 @@ func mergeEventFingerprints(existing, incoming []string, capLimit int) ([]string
 }
 
 func isExternalDomainAlertKind(ruleKind string) bool {
-	return strings.HasPrefix(ruleKind, "newapi_") || strings.HasPrefix(ruleKind, "biz_")
+	return strings.HasPrefix(ruleKind, "newapi_") || strings.HasPrefix(ruleKind, "biz_") || strings.HasPrefix(ruleKind, "vuln_")
 }
 
 func healthBreachesFromAlerts(alerts []MonitorAlert, serverID string, ruleManualMap map[string]bool) []CandidateBreach {
@@ -2663,6 +2663,16 @@ func (s *Store) ResolveMonitorAlert(alertID, clientIP string) (*MonitorAlert, er
 				s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusResolved, now)
 				s.mirrorAlertStatusToBusinessLocked(al.DedupKey, AlertStatusResolved, now)
 				delete(s.monitorRT.BreachStreaks, al.DedupKey)
+				if strings.HasPrefix(al.DedupKey, "vuln_exploitable|") {
+					fp := strings.TrimSpace(al.MetricText)
+					if fp == "" {
+						fp = "resolved"
+					}
+					if s.monitorRT.HandledEvents[al.DedupKey] == nil {
+						s.monitorRT.HandledEvents[al.DedupKey] = make(map[string]time.Time)
+					}
+					s.monitorRT.HandledEvents[al.DedupKey][fp] = now
+				}
 
 				if al.ManualResolve || IsRuleKindManualResolve(al.RuleKind) {
 					fps := slices.Clone(al.EventFingerprints)

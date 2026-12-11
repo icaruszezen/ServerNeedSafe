@@ -721,6 +721,25 @@ func ProbeBusinessSite(
 
 	proxyRaw := effectiveProxyURL(asset, cfg)
 	client := buildBusinessHTTPClient(baseClient, proxyRaw, asset.SkipTLSVerify, 8*time.Second, true)
+	origHost := strings.ToLower(strings.TrimSpace(parsedURL.Hostname()))
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 6 {
+			return fmt.Errorf("重定向次数过多")
+		}
+		targetHost := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+		if targetHost == "" || (targetHost != origHost && !isAllowedProbeHost(targetHost, allowedHosts)) {
+			// Stop before following cross-origin redirects outside the registered asset allowlist (prevents redirect SSRF).
+			return http.ErrUseLastResponse
+		}
+		if targetHost != origHost {
+			for k := range asset.CustomHeaders {
+				if ck := strings.TrimSpace(k); ck != "" {
+					req.Header.Del(ck)
+				}
+			}
+		}
+		return nil
+	}
 
 	originBase := parsedURL.Scheme + "://" + parsedURL.Host
 	endpoint := siteURL
@@ -954,10 +973,14 @@ func probeCDNOriginDirectBypass(
 	limiter *targetRateLimiter,
 ) vault.OriginDirectResult {
 	res := vault.OriginDirectResult{
-		Checked:  true,
+		Checked:  false,
 		OriginIP: originIP,
 		Domain:   domain,
 		Vantage:  "local",
+	}
+	if ctx.Err() != nil {
+		res.Detail = ctx.Err().Error()
+		return res
 	}
 	if err := limiter.Wait(ctx, originIP+":443", cfg.ProbeMaxQPS); err != nil {
 		res.Detail = err.Error()
@@ -997,10 +1020,17 @@ func probeCDNOriginDirectBypass(
 
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			res.Checked = false
+			res.Detail = ctx.Err().Error()
+			return res
+		}
+		res.Checked = true
 		res.DirectBypass = false
 		res.Detail = "直连源站 IP:443 已被拒绝或超时（源站隔离有效）"
 		return res
 	}
+	res.Checked = true
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	res.StatusCode = resp.StatusCode
@@ -1106,19 +1136,34 @@ func RunActiveMutationProbes(
 	cfg vault.BusinessSettings,
 	limiter *targetRateLimiter,
 ) []vault.ActiveMutationProbeResult {
+	res, _ := runActiveMutationProbesDetailed(ctx, baseClient, asset, allowedHosts, cfg, limiter)
+	return res
+}
+
+func runActiveMutationProbesDetailed(
+	ctx context.Context,
+	baseClient *http.Client,
+	asset vault.BusinessAsset,
+	allowedHosts map[string]bool,
+	cfg vault.BusinessSettings,
+	limiter *targetRateLimiter,
+) ([]vault.ActiveMutationProbeResult, bool) {
 	siteURL := strings.TrimRight(strings.TrimSpace(asset.SiteURL), "/")
 	if siteURL == "" {
-		return nil
+		return nil, false
 	}
 	u, err := url.Parse(siteURL)
 	if err != nil || !isAllowedProbeHost(u.Hostname(), allowedHosts) {
-		return nil
+		return nil, false
 	}
 
 	originBase := u.Scheme + "://" + u.Host
 	proxyRaw := effectiveProxyURL(asset, cfg)
 	client := buildBusinessHTTPClient(baseClient, proxyRaw, asset.SkipTLSVerify, 6*time.Second, false)
+	attempted := 0
+	succeeded := 0
 	doProbe := func(path string, extraHeaders map[string]string) (int, string, string, error) {
+		attempted++
 		if wErr := limiter.Wait(ctx, u.Hostname(), cfg.ProbeMaxQPS); wErr != nil {
 			return 0, "", "", wErr
 		}
@@ -1135,6 +1180,7 @@ func RunActiveMutationProbes(
 			return 0, "", "", dErr
 		}
 		defer resp.Body.Close()
+		succeeded++
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		return resp.StatusCode, strings.ToLower(resp.Header.Get("Content-Type")), string(b), nil
 	}
@@ -1321,7 +1367,8 @@ func RunActiveMutationProbes(
 		}
 	}
 
-	return results
+	probeFailed := (attempted > 0 && succeeded == 0) || ctx.Err() != nil
+	return results, probeFailed
 }
 
 // ProbeRetiredTargets verifies Pillar 1's "No-Resurrection" watchlist:

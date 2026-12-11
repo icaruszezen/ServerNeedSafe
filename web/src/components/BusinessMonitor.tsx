@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   Bell,
   Bot,
@@ -8,17 +9,22 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   Copy,
+  Cpu,
+  Database,
   Edit3,
   ExternalLink,
   EyeOff,
   FileWarning,
   GitBranch,
   Globe,
+  HardDrive,
   KeyRound,
   Layers,
   Link2,
+  Loader2,
   Lock,
   Network,
   Plus,
@@ -44,10 +50,13 @@ import { formatDateTime } from './MonitorCharts';
 import type {
   AlertSeverity,
   AttackChainFinding,
+  BackupTargetSnapshot,
   BusinessAssetCardItem,
   BusinessAssetDetailResponse,
   BusinessAssetMutationPayload,
   BusinessAssetView,
+  BusinessBackupTarget,
+  BusinessBackupTargetMutationPayload,
   BusinessDiscoveredCandidate,
   BusinessFaultDomain,
   BusinessKind,
@@ -58,11 +67,14 @@ import type {
   BusinessSensitivityGroup,
   BusinessSettingsView,
   BusinessThreatLevel,
+  CTDomainSnapshot,
+  DualVerificationReport,
   HostDefenseSnapshot,
+  PreFlightGateReport,
   ServerView,
 } from '../types';
 
-export type BusinessSubTab = 'overview' | 'assets' | 'hosts' | 'events' | 'policy';
+export type BusinessSubTab = 'overview' | 'assets' | 'hosts' | 'backups' | 'events' | 'policy';
 
 export interface BusinessMonitorProps {
   servers: ServerView[];
@@ -143,6 +155,7 @@ const RULE_CATEGORY_LABELS: Record<string, string> = {
   host_privilege: '主机权限边界与容器沙箱',
   ioc_attack: '动态攻击与 Web IOC',
   availability: '可用性与证书健康',
+  backup_resilience: '数据备份韧性',
   newapi_business: 'NewAPI 业务层专项',
 };
 
@@ -231,6 +244,85 @@ function parseCSVPorts(raw: string): number[] {
     }
   }
   return out;
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = bytes;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[u]}`;
+}
+
+interface BackupFormState {
+  id: string;
+  name: string;
+  enabled: boolean;
+  server_id: string;
+  asset_id: string;
+  backup_dir: string;
+  file_pattern: string;
+  max_age_hours: number;
+  min_size_mb: string;
+  max_size_drop_percent: number;
+  verify_integrity: boolean;
+  drill_interval_days: number;
+  db_engine: string;
+  db_backup_user: string;
+  db_container_name: string;
+  notes: string;
+  inspect_now: boolean;
+}
+
+function emptyBackupForm(servers: ServerView[]): BackupFormState {
+  return {
+    id: '',
+    name: '',
+    enabled: true,
+    server_id: servers[0]?.id || '',
+    asset_id: '',
+    backup_dir: '/var/backups',
+    file_pattern: '*.tar.gz',
+    max_age_hours: 24,
+    min_size_mb: '',
+    max_size_drop_percent: 50,
+    verify_integrity: true,
+    drill_interval_days: 30,
+    db_engine: '',
+    db_backup_user: '',
+    db_container_name: '',
+    notes: '',
+    inspect_now: true,
+  };
+}
+
+function backupFormFromTarget(t: BusinessBackupTarget): BackupFormState {
+  return {
+    id: t.id,
+    name: t.name,
+    enabled: t.enabled,
+    server_id: t.server_id,
+    asset_id: t.asset_id || '',
+    backup_dir: t.backup_dir,
+    file_pattern: t.file_pattern || '*',
+    max_age_hours: t.max_age_hours || 24,
+    min_size_mb:
+      t.min_size_bytes && t.min_size_bytes > 0
+        ? String(Number((t.min_size_bytes / (1024 * 1024)).toFixed(2)))
+        : '',
+    max_size_drop_percent: t.max_size_drop_percent || 50,
+    verify_integrity: t.verify_integrity,
+    drill_interval_days: t.drill_interval_days || 0,
+    db_engine: t.db_engine || '',
+    db_backup_user: t.db_backup_user || '',
+    db_container_name: t.db_container_name || '',
+    notes: t.notes || '',
+    inspect_now: false,
+  };
 }
 
 const CompactSparkline: React.FC<{ points: BusinessSamplePoint[] }> = ({ points }) => {
@@ -570,7 +662,9 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   // Events filters
   const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'resolved'>('active');
-  const [eventScopeFilter, setEventScopeFilter] = useState<'all' | 'business' | 'host' | 'attack_chain'>('all');
+  const [eventScopeFilter, setEventScopeFilter] = useState<
+    'all' | 'business' | 'host' | 'attack_chain' | 'backup' | 'ct'
+  >('all');
   const [eventCatFilter, setEventCatFilter] = useState('all');
   const [eventSevFilter, setEventSevFilter] = useState<'all' | AlertSeverity>('all');
   const [eventSearch, setEventSearch] = useState('');
@@ -579,6 +673,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const [policyDraft, setPolicyDraft] = useState<BusinessSettingsView | null>(null);
   const [policyTrustedText, setPolicyTrustedText] = useState('');
   const [policyCDNText, setPolicyCDNText] = useState('');
+  const [policyCTAllowedText, setPolicyCTAllowedText] = useState('');
   const [policyWebhookInput, setPolicyWebhookInput] = useState('');
   const [policyClearWebhook, setPolicyClearWebhook] = useState(false);
   const [policyProxyInput, setPolicyProxyInput] = useState('');
@@ -588,11 +683,45 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const [policyRuleCat, setPolicyRuleCat] = useState('all');
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
+  const [scanningCT, setScanningCT] = useState(false);
 
   // Asset create/edit modal
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState<AssetFormState>(() => emptyAssetForm(servers));
   const [savingAsset, setSavingAsset] = useState(false);
+
+  // Phase 2: Pre-Flight Security Gate modal
+  const [gateModalOpen, setGateModalOpen] = useState(false);
+  const [gateAssetId, setGateAssetId] = useState('');
+  const [gateServerId, setGateServerId] = useState('');
+  const [gateStrict, setGateStrict] = useState(false);
+  const [gateRefresh, setGateRefresh] = useState(true);
+  const [gateIncludeMutation, setGateIncludeMutation] = useState(false);
+  const [gateRunning, setGateRunning] = useState(false);
+  const [gateReport, setGateReport] = useState<PreFlightGateReport | null>(null);
+
+  // Phase 2: Post-Remediation Dual Verification modal
+  const [verifyModal, setVerifyModal] = useState<{
+    title: string;
+    trigger_source: string;
+    asset_ids?: string[];
+    server_ids?: string[];
+    event_ids?: string[];
+    chain_ids?: string[];
+  } | null>(null);
+  const [verifyAutoResolve, setVerifyAutoResolve] = useState(true);
+  const [verifyIncludeMutation, setVerifyIncludeMutation] = useState(true);
+  const [verifyRunning, setVerifyRunning] = useState(false);
+  const [verifyReport, setVerifyReport] = useState<DualVerificationReport | null>(null);
+
+  // Phase 2: Backup Resilience modals & state
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [backupForm, setBackupForm] = useState<BackupFormState>(() => emptyBackupForm(servers));
+  const [savingBackup, setSavingBackup] = useState(false);
+  const [inspectingBackupKey, setInspectingBackupKey] = useState('');
+  const [drillModalTarget, setDrillModalTarget] = useState<BusinessBackupTarget | null>(null);
+  const [drillNote, setDrillNote] = useState('');
+  const [savingDrill, setSavingDrill] = useState(false);
 
   // Safe IP block command preview modal
   const [blockModal, setBlockModal] = useState<{ ip: string; serverId?: string } | null>(null);
@@ -604,16 +733,54 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   }, [servers]);
 
   const policyHydratedRef = useRef(false);
+  const verifyReqSeqRef = useRef(0);
+  const gateReqSeqRef = useRef(0);
   const onBadgeChangeRef = useRef(onBadgeChange);
   const onNotifyRef = useRef(onNotify);
   onBadgeChangeRef.current = onBadgeChange;
   onNotifyRef.current = onNotify;
+
+  // Allow Escape key to close active modals cleanly
+  useEffect(() => {
+    const anyModalOpen =
+      gateModalOpen || Boolean(verifyModal) || backupModalOpen || Boolean(drillModalTarget) || modalOpen || Boolean(blockModal);
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (drillModalTarget) setDrillModalTarget(null);
+      else if (backupModalOpen) setBackupModalOpen(false);
+      else if (verifyModal) {
+        verifyReqSeqRef.current += 1;
+        setVerifyRunning(false);
+        setVerifyModal(null);
+      } else if (gateModalOpen) {
+        gateReqSeqRef.current += 1;
+        setGateRunning(false);
+        setGateModalOpen(false);
+      } else if (blockModal) setBlockModal(null);
+      else if (modalOpen) setModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [gateModalOpen, verifyModal, backupModalOpen, drillModalTarget, modalOpen, blockModal]);
+
+  // Reset stale Pre-Flight Gate target selections if the selected asset/server is deleted
+  useEffect(() => {
+    if (gateAssetId && overview?.settings?.assets) {
+      const exists = overview.settings.assets.some((a) => a.id === gateAssetId && a.enabled && a.kind !== 'retired');
+      if (!exists) setGateAssetId('');
+    }
+    if (gateServerId && !servers.some((s) => s.id === gateServerId)) {
+      setGateServerId('');
+    }
+  }, [gateAssetId, gateServerId, overview?.settings?.assets, servers]);
 
   const hydratePolicy = useCallback((settings: BusinessSettingsView) => {
     policyHydratedRef.current = true;
     setPolicyDraft(settings);
     setPolicyTrustedText((settings.trusted_ips || []).join('\n'));
     setPolicyCDNText((settings.trusted_cdn_cidrs || []).join('\n'));
+    setPolicyCTAllowedText((settings.ct_allowed_subdomains || []).join('\n'));
     setPolicyWebhookInput('');
     setPolicyClearWebhook(false);
     setPolicyProxyInput('');
@@ -915,6 +1082,9 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         probe_max_qps: policyDraft.probe_max_qps,
         trusted_ips: parseCSVStrings(policyTrustedText),
         trusted_cdn_cidrs: parseCSVStrings(policyCDNText),
+        ct_monitor_enabled: Boolean(policyDraft.ct_monitor_enabled),
+        ct_interval_hours: policyDraft.ct_interval_hours || 24,
+        ct_allowed_subdomains: parseCSVStrings(policyCTAllowedText),
         sync_to_alert_center: policyDraft.sync_to_alert_center,
         notify_webhook: policyDraft.notify_webhook,
         reuse_monitor_webhook: policyDraft.reuse_monitor_webhook,
@@ -948,6 +1118,232 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
       onNotify(err instanceof Error ? err.message : '测试通知失败');
     } finally {
       setTestingWebhook(false);
+    }
+  };
+
+  // --- Phase 2 Handlers: Dual Verification, Pre-Flight Gate, Backups, CT ---
+
+  const closeVerifyModal = () => {
+    verifyReqSeqRef.current += 1;
+    setVerifyRunning(false);
+    setVerifyModal(null);
+  };
+
+  const closeGateModal = () => {
+    gateReqSeqRef.current += 1;
+    setGateRunning(false);
+    setGateModalOpen(false);
+  };
+
+  const openDualVerifyModal = (ctx: {
+    title: string;
+    trigger_source: string;
+    asset_ids?: string[];
+    server_ids?: string[];
+    event_ids?: string[];
+    chain_ids?: string[];
+  }) => {
+    verifyReqSeqRef.current += 1;
+    setVerifyRunning(false);
+    setVerifyModal(ctx);
+    setVerifyReport(null);
+    setVerifyAutoResolve(true);
+    setVerifyIncludeMutation(true);
+  };
+
+  const handleRunDualVerify = async () => {
+    if (!verifyModal || verifyRunning) return;
+    const reqSeq = ++verifyReqSeqRef.current;
+    setVerifyRunning(true);
+    try {
+      const res = await api.runBusinessDualVerification({
+        trigger_source: verifyModal.trigger_source,
+        asset_ids: verifyModal.asset_ids,
+        server_ids: verifyModal.server_ids,
+        event_ids: verifyModal.event_ids,
+        chain_ids: verifyModal.chain_ids,
+        include_active_mutation: verifyIncludeMutation,
+        auto_resolve: verifyAutoResolve,
+      });
+      if (verifyReqSeqRef.current !== reqSeq) return;
+      setVerifyReport(res.report);
+      onBadgeChange?.(
+        res.business_active_alerts,
+        res.business_undiscovered,
+        res.business_attack_chains
+      );
+      if (res.report.status === 'passed') {
+        const closed = res.report.auto_resolved_events?.length || 0;
+        onNotify(
+          closed > 0
+            ? `双复验通过！已自动闭环 ${closed} 条关联安全事件与告警`
+            : '正负向双复验全部通过：业务零误伤且风险已清除'
+        );
+      } else if (res.report.error) {
+        onNotify(`双复验未完全通过（采集异常）：${res.report.error}`);
+      } else {
+        onNotify('双复验已完成，部分检查未通过，请查看详细对比');
+      }
+      await loadOverview(true);
+      if (selectedAssetId) await loadAssetDetail(selectedAssetId);
+    } catch (err) {
+      if (verifyReqSeqRef.current !== reqSeq) return;
+      onNotify(err instanceof Error ? err.message : '执行修复后双复验失败');
+    } finally {
+      if (verifyReqSeqRef.current === reqSeq) {
+        setVerifyRunning(false);
+      }
+    }
+  };
+
+  const handleRunPreFlightGate = async () => {
+    if (gateRunning) return;
+    const reqSeq = ++gateReqSeqRef.current;
+    setGateRunning(true);
+    try {
+      const res = await api.runBusinessPreFlightGate({
+        asset_ids: gateAssetId ? [gateAssetId] : undefined,
+        server_ids: gateServerId ? [gateServerId] : undefined,
+        refresh: gateRefresh,
+        strict: gateStrict,
+        include_active_mutation: gateIncludeMutation,
+      });
+      if (gateReqSeqRef.current !== reqSeq) return;
+      setGateReport(res.report);
+      onNotify(
+        res.report.verdict === 'pass'
+          ? '上线前安全门禁通过（PASS）'
+          : res.report.verdict === 'warn'
+          ? `上线前安全门禁预警（WARN · ${res.report.warn_count} 项预警）`
+          : `上线前安全门禁拦截（FAIL · ${res.report.fail_count} 项阻断）`
+      );
+    } catch (err) {
+      if (gateReqSeqRef.current !== reqSeq) return;
+      onNotify(err instanceof Error ? err.message : '执行上线前安全门禁失败');
+    } finally {
+      if (gateReqSeqRef.current === reqSeq) {
+        setGateRunning(false);
+      }
+    }
+  };
+
+  const openCreateBackupModal = () => {
+    setBackupForm(emptyBackupForm(servers));
+    setBackupModalOpen(true);
+  };
+
+  const openEditBackupModal = (t: BusinessBackupTarget) => {
+    setBackupForm(backupFormFromTarget(t));
+    setBackupModalOpen(true);
+  };
+
+  const handleSaveBackupTarget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!backupForm.name.trim() || !backupForm.server_id || !backupForm.backup_dir.trim()) {
+      onNotify('请填写任务名称、目标主机与备份目录绝对路径');
+      return;
+    }
+    setSavingBackup(true);
+    try {
+      const minMB = Number(backupForm.min_size_mb);
+      const payload: BusinessBackupTargetMutationPayload = {
+        id: backupForm.id || undefined,
+        name: backupForm.name.trim(),
+        enabled: backupForm.enabled,
+        server_id: backupForm.server_id,
+        asset_id: backupForm.asset_id || undefined,
+        backup_dir: backupForm.backup_dir.trim(),
+        file_pattern: backupForm.file_pattern.trim() || '*',
+        max_age_hours: backupForm.max_age_hours || 24,
+        min_size_bytes:
+          Number.isFinite(minMB) && minMB > 0 ? Math.round(minMB * 1024 * 1024) : 0,
+        max_size_drop_percent: backupForm.max_size_drop_percent || 50,
+        verify_integrity: backupForm.verify_integrity,
+        drill_interval_days: backupForm.drill_interval_days || 0,
+        db_engine: backupForm.db_engine || undefined,
+        db_backup_user: backupForm.db_backup_user.trim() || undefined,
+        db_container_name: backupForm.db_container_name.trim() || undefined,
+        notes: backupForm.notes.trim() || undefined,
+        inspect_now: backupForm.inspect_now,
+      };
+      const res = await api.upsertBusinessBackupTarget(payload);
+      setBackupModalOpen(false);
+      onNotify(backupForm.id ? `已更新备份任务「${res.target.name}」` : `已新增备份任务「${res.target.name}」`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存备份任务失败');
+    } finally {
+      setSavingBackup(false);
+    }
+  };
+
+  const handleDeleteBackupTarget = async (t: BusinessBackupTarget) => {
+    if (!window.confirm(`确认删除备份监控任务「${t.name}」？`)) return;
+    try {
+      await api.deleteBusinessBackupTarget(t.id);
+      onNotify(`已删除备份任务「${t.name}」`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '删除备份任务失败');
+    }
+  };
+
+  const handleInspectBackups = async (targetId = '') => {
+    const key = targetId || '_all';
+    setInspectingBackupKey(key);
+    try {
+      const res = await api.inspectBusinessBackups(targetId);
+      onNotify(`备份韧性巡检完成：共核查 ${res.snapshots?.length || 0} 项任务`);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '巡检备份任务失败');
+    } finally {
+      setInspectingBackupKey('');
+    }
+  };
+
+  const handleSubmitRestoreDrill = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!drillModalTarget) return;
+    setSavingDrill(true);
+    try {
+      await api.recordBackupRestoreDrill(drillModalTarget.id, drillNote.trim());
+      onNotify(`已登记「${drillModalTarget.name}」的恢复演练记录`);
+      setDrillModalTarget(null);
+      setDrillNote('');
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '登记恢复演练失败');
+    } finally {
+      setSavingDrill(false);
+    }
+  };
+
+  const handleRunCTScan = async () => {
+    if (scanningCT) return;
+    setScanningCT(true);
+    try {
+      const savedAllow = (overview?.settings?.ct_allowed_subdomains || []).join('\n').trim();
+      const hasUnsavedAllow = policyCTAllowedText.trim() !== savedAllow;
+      const res = await api.runBusinessCTScan();
+      const snaps = res.snapshots || [];
+      const failedCount = snaps.filter((item) => Boolean(item.error)).length;
+      const shadows = snaps.reduce((acc, item) => acc + (item.shadow_subdomains?.length || 0), 0);
+      const unsavedHint = hasUnsavedAllow ? '（提示：当前白名单编辑尚未保存，本次按已保存策略执行）' : '';
+      if (failedCount > 0) {
+        onNotify(
+          `CT 日志扫描完成：覆盖 ${snaps.length} 个主域名（${failedCount} 个拉取失败/限流），检出 ${shadows} 个影子子域名${unsavedHint}`
+        );
+      } else {
+        onNotify(
+          `CT 日志扫描完成：覆盖 ${snaps.length} 个主域名，发现 ${shadows} 个未登记影子子域名${unsavedHint}`
+        );
+      }
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '执行 CT 日志扫描失败');
+    } finally {
+      setScanningCT(false);
     }
   };
 
@@ -1055,6 +1451,17 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            onClick={() => {
+              setGateReport(null);
+              setGateModalOpen(true);
+            }}
+            title="发布或变更前一键只读检验 443 黑洞、四方边界、XFF 与权限倒挂是否达标"
+          >
+            <ClipboardCheck size={14} /> 上线前安全门禁
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
             onClick={handleDiscover}
             disabled={discovering}
           >
@@ -1107,6 +1514,16 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           <Server size={14} /> 主机纵深边界 ({overview?.host_snapshots?.length || 0})
           {(kpi?.host_redline_findings || 0) > 0 && (
             <span className="nav-badge amber">{kpi?.host_redline_findings}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`subtab-btn ${subTab === 'backups' ? 'active' : ''}`}
+          onClick={() => setSubTab('backups')}
+        >
+          <HardDrive size={14} /> 备份韧性 ({overview?.settings?.backup_targets?.length || 0})
+          {(kpi?.backup_unhealthy || 0) > 0 && (
+            <span className="nav-badge danger">{kpi?.backup_unhealthy}</span>
           )}
         </button>
         <button
@@ -1187,12 +1604,14 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               <div className="kpi-sub">严重 {kpi?.critical_events || 0} · 已联动告警中心</div>
             </div>
             <div className="panel kpi-card">
-              <div className="kpi-label">待纳管发现 / 攻击源</div>
+              <div className="kpi-label">待纳管发现 / 备份·CT</div>
               <div className="kpi-value">
                 {kpi?.undiscovered_count || 0}
                 <span className="kpi-unit"> / {kpi?.unique_attacker_ips || 0} IP</span>
               </div>
-              <div className="kpi-sub">窗口攻击命中 {kpi?.window_attack_hits || 0} 次</div>
+              <div className="kpi-sub">
+                备份异常 {kpi?.backup_unhealthy || 0}/{kpi?.backup_targets_total || 0} · CT 影子 {kpi?.ct_shadow_count || 0}
+              </div>
             </div>
           </div>
 
@@ -1286,6 +1705,21 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         <strong>{ch.title}</strong>
                       </div>
                       <div className="biz-chain-actions">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() =>
+                            openDualVerifyModal({
+                              title: `攻击链修复复验 · ${ch.title}`,
+                              trigger_source: 'manual_chain',
+                              chain_ids: [ch.id],
+                              asset_ids: ch.asset_ids,
+                              server_ids: ch.server_ids,
+                            })
+                          }
+                        >
+                          <ShieldCheck size={12} /> 修复后双复验
+                        </button>
                         <button
                           type="button"
                           className="btn btn-primary btn-xs"
@@ -1397,6 +1831,63 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </div>
             </div>
           )}
+
+          {/* Recent Dual Verifications History */}
+          {overview.dual_verifications && overview.dual_verifications.length > 0 && (
+            <div className="panel">
+              <div className="panel-header-row">
+                <div className="biz-panel-title">
+                  <ShieldCheck size={15} className="accent-icon" />
+                  <strong>最近修复后正负向双复验记录 ({overview.dual_verifications.length})</strong>
+                </div>
+              </div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>触发来源</th>
+                      <th>正向业务</th>
+                      <th>负向加固</th>
+                      <th>修复前后摘要</th>
+                      <th>自动闭环</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {overview.dual_verifications.slice(0, 6).map((dv) => (
+                      <tr key={dv.id}>
+                        <td className="mono">{formatDateTime(dv.completed_at)}</td>
+                        <td className="mono">{dv.trigger_source}</td>
+                        <td>
+                          <span className={`pill ${dv.positive_passed ? 'pill-green' : 'pill-danger'}`}>
+                            {dv.positive_passed ? '零误伤' : '异常'}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`pill ${dv.negative_passed ? 'pill-green' : 'pill-danger'}`}>
+                            {dv.negative_passed ? '已清除' : '未清除'}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: 12 }}>
+                          <div>{dv.after_summary || dv.before_summary || '—'}</div>
+                          {dv.error && (
+                            <div className="text-danger" style={{ fontSize: 11.5, marginTop: 2 }}>
+                              采集异常：{dv.error}
+                            </div>
+                          )}
+                        </td>
+                        <td className="mono">
+                          {dv.auto_resolved_events?.length
+                            ? `${dv.auto_resolved_events.length} 条已关闭`
+                            : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1468,6 +1959,23 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <Zap size={13} /> 主动变异复测
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      openDualVerifyModal({
+                        title: `业务修复双复验 · ${assetDetail.asset.name}`,
+                        trigger_source: 'manual_business',
+                        asset_ids: [assetDetail.asset.id],
+                        server_ids: assetDetail.asset.server_id
+                          ? [assetDetail.asset.server_id]
+                          : undefined,
+                      })
+                    }
+                    title="执行正向业务存活验证 + 负向原安全告警定向清除验证"
+                  >
+                    <ShieldCheck size={13} /> 修复后双复验
+                  </button>
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -1608,8 +2116,16 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   {/* Gateway White-box & Active Mutation Panel */}
                   {assetDetail.snapshot?.gateway_audit?.checked && (
                     <div className="panel">
-                      <div className="panel-title-sm">
+                      <div className="panel-title-sm" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                         <Shield size={14} /> Web 网关解析一致性审计 ({assetDetail.snapshot.gateway_audit.proxy_type || 'auto'})
+                        {assetDetail.snapshot.gateway_audit.sliced_by_domain && (
+                          <span className="pill pill-teal" style={{ fontSize: 11 }}>
+                            按 server_name 精确切片
+                            {assetDetail.snapshot.gateway_audit.matched_server_names?.length
+                              ? ` (${assetDetail.snapshot.gateway_audit.matched_server_names.slice(0, 2).join(', ')})`
+                              : ''}
+                          </span>
+                        )}
                       </div>
                       <p className="muted-inline">{assetDetail.snapshot.gateway_audit.summary}</p>
                       <div className="biz-tag-row">
@@ -1623,6 +2139,45 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           上传禁执行：{assetDetail.snapshot.gateway_audit.upload_exec_risk ? '缺失' : '达标'}
                         </span>
                       </div>
+                      {assetDetail.snapshot.gateway_audit.trusted_proxy_audit?.checked && (
+                        <div className="biz-subblock" style={{ marginTop: 10 }}>
+                          <div className="biz-subblock-title">
+                            <Network size={13} /> 后端 TRUSTED_PROXIES 跨层对齐
+                          </div>
+                          <div className="biz-kv-grid">
+                            <div>
+                              <span className="biz-kv-label">环境变量配置</span>
+                              <strong className="mono">
+                                {assetDetail.snapshot.gateway_audit.trusted_proxy_audit.configured_values?.length
+                                  ? `${assetDetail.snapshot.gateway_audit.trusted_proxy_audit.env_var_name || 'TRUSTED_PROXIES'}=${assetDetail.snapshot.gateway_audit.trusted_proxy_audit.configured_values.join(',')}`
+                                  : '未设置'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="biz-kv-label">宿主机 Docker 网桥</span>
+                              <strong className="mono">
+                                {assetDetail.snapshot.gateway_audit.trusted_proxy_audit.docker_bridge_subnets?.join(', ') || '—'}
+                              </strong>
+                            </div>
+                            <div>
+                              <span className="biz-kv-label">对齐状态</span>
+                              <strong
+                                className={
+                                  assetDetail.snapshot.gateway_audit.trusted_proxy_audit.wildcard_risk ||
+                                  assetDetail.snapshot.gateway_audit.trusted_proxy_audit.subnet_mismatch ||
+                                  assetDetail.snapshot.gateway_audit.trusted_proxy_audit.missing_when_proxied
+                                    ? 'text-danger'
+                                    : 'text-green'
+                                }
+                              >
+                                {assetDetail.snapshot.gateway_audit.trusted_proxy_audit.issues?.length
+                                  ? assetDetail.snapshot.gateway_audit.trusted_proxy_audit.issues.join('；')
+                                  : '与反代/网桥跳点一致'}
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                       {assetDetail.snapshot.gateway_audit.active_mutation_results?.length ? (
                         <div className="table-scroll" style={{ marginTop: 10 }}>
                           <table className="data-table">
@@ -1755,6 +2310,31 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             {assetDetail.snapshot.tunnel_audit.dead_targets?.join('；') || '无僵尸映射'}
                           </strong>
                         </div>
+                        {(assetDetail.snapshot.tunnel_audit.wireguard_interfaces?.length ||
+                          assetDetail.snapshot.tunnel_audit.wireguard_broad_peers?.length) ? (
+                          <div>
+                            <span className="biz-kv-label">WireGuard 接口与宽泛 AllowedIPs</span>
+                            <strong
+                              className={
+                                assetDetail.snapshot.tunnel_audit.wireguard_broad_peers?.length
+                                  ? 'text-danger'
+                                  : 'text-green'
+                              }
+                            >
+                              {assetDetail.snapshot.tunnel_audit.wireguard_broad_peers?.length
+                                ? assetDetail.snapshot.tunnel_audit.wireguard_broad_peers.join('；')
+                                : `接口 ${(assetDetail.snapshot.tunnel_audit.wireguard_interfaces || []).join(', ')} 正常`}
+                            </strong>
+                          </div>
+                        ) : null}
+                        {assetDetail.snapshot.tunnel_audit.policy_route_anomalies?.length ? (
+                          <div>
+                            <span className="biz-kv-label">Linux 策略路由异常</span>
+                            <strong className="text-danger">
+                              {assetDetail.snapshot.tunnel_audit.policy_route_anomalies.join('；')}
+                            </strong>
+                          </div>
+                        ) : null}
                       </div>
                     </div>
                   )}
@@ -1764,6 +2344,11 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     <div className="panel">
                       <div className="panel-title-sm">
                         <FileWarning size={14} /> CMS / 边缘站体检与 Web 目录 IOC
+                        {assetDetail.snapshot.cms_audit.core_version && (
+                          <span className="pill pill-teal mono" style={{ marginLeft: 8, fontSize: 11 }}>
+                            {assetDetail.snapshot.cms_audit.cms_type || 'CMS'} v{assetDetail.snapshot.cms_audit.core_version}
+                          </span>
+                        )}
                       </div>
                       <div className="biz-kv-grid">
                         <div>
@@ -1787,6 +2372,22 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           <strong>{assetDetail.snapshot.cms_audit.recent_modified_scripts?.join(', ') || '无'}</strong>
                         </div>
                       </div>
+                      {assetDetail.snapshot.cms_audit.plugin_versions &&
+                        assetDetail.snapshot.cms_audit.plugin_versions.length > 0 && (
+                          <div style={{ marginTop: 10 }}>
+                            <div className="biz-kv-label" style={{ marginBottom: 4 }}>
+                              已采集插件版本（联动漏洞实态匹配）
+                            </div>
+                            <div className="biz-tag-row">
+                              {assetDetail.snapshot.cms_audit.plugin_versions.slice(0, 20).map((pl, pi) => (
+                                <span key={pi} className="pill pill-muted mono" style={{ fontSize: 11 }}>
+                                  {pl.name}
+                                  {pl.version ? ` ${pl.version}` : ''}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                     </div>
                   )}
 
@@ -2153,7 +2754,94 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             {hs.ssrf_risk.summary || '未发现公网 Web 与本地高敏口共驻风险'}
                           </strong>
                         </div>
+                        <div className="biz-strip-cell">
+                          <span className="biz-kv-label">云元数据 IMDSv1 / 出网 Egress</span>
+                          <strong
+                            className={
+                              hs.egress_audit?.imds_v1_exposed
+                                ? 'text-danger'
+                                : hs.egress_audit?.issues?.length
+                                ? 'text-amber'
+                                : 'text-green'
+                            }
+                          >
+                            {hs.egress_audit?.imds_v1_exposed
+                              ? `高危：IMDSv1 可直连 (HTTP ${hs.egress_audit.imds_status_code || 200})！请切 IMDSv2`
+                              : hs.egress_audit?.checked
+                              ? `${hs.egress_audit.imds_v1_checked ? 'IMDSv1 已禁用/不可达' : '未检出云元数据'} · ${
+                                  hs.egress_audit.blocks_private_net || hs.egress_audit.blocks_metadata
+                                    ? '已配置出网封禁'
+                                    : '未检出出网私网封禁规则'
+                                }`
+                              : '待下次纵深巡检'}
+                          </strong>
+                        </div>
                       </div>
+
+                      {/* WireGuard & Linux Policy Routing Anomalies (if any) */}
+                      {((hs.tunnel_mesh?.wireguard_interfaces?.length || 0) > 0 ||
+                        (hs.tunnel_mesh?.wireguard_broad_peers?.length || 0) > 0 ||
+                        (hs.tunnel_mesh?.policy_route_anomalies?.length || 0) > 0) && (
+                        <div className="biz-subblock" style={{ marginTop: 10 }}>
+                          <div className="biz-subblock-title">
+                            <Link2 size={13} /> 虚拟组网 WireGuard 与 Linux 策略路由深度审计
+                          </div>
+                          <div className="biz-tag-row">
+                            {hs.tunnel_mesh.wireguard_interfaces?.map((iface) => (
+                              <span key={iface} className="pill pill-teal mono">
+                                WG: {iface}
+                              </span>
+                            ))}
+                            {hs.tunnel_mesh.wireguard_broad_peers?.map((bp, bi) => (
+                              <span key={`wbp-${bi}`} className="pill pill-danger">
+                                宽泛 AllowedIPs: {bp}
+                              </span>
+                            ))}
+                            {hs.tunnel_mesh.policy_route_anomalies?.map((pa, pi) => (
+                              <span key={`pra-${pi}`} className="pill pill-danger">
+                                策略路由异常: {pa}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Collected Component Fingerprints (Feeds VulnCenter Exploitability Engine) */}
+                      {hs.components && hs.components.length > 0 && (
+                        <div className="biz-subblock" style={{ marginTop: 10 }}>
+                          <div className="biz-subblock-title">
+                            <Cpu size={13} /> 组件版本指纹（联动漏洞中心实态可利用性去噪）
+                            {hs.os_distro_id && (
+                              <span className="pill pill-muted mono" style={{ marginLeft: 8, fontSize: 11 }}>
+                                OS: {hs.os_distro_id} {hs.os_distro_version || ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="biz-tag-row">
+                            {hs.components.map((c, ci) => (
+                              <span
+                                key={`${c.component_id}-${ci}`}
+                                className="pill pill-muted mono"
+                                style={{ fontSize: 11 }}
+                                title={
+                                  c.distro_pkg_version
+                                    ? `${c.distro_package || c.component_id} (${c.distro_pkg_version})${
+                                        c.loaded_modules?.length
+                                          ? ` · 模块 ${c.loaded_modules.length} 个`
+                                          : ''
+                                      }`
+                                    : undefined
+                                }
+                              >
+                                {c.name}: {c.upstream_version || c.distro_pkg_version || 'detected'}
+                                {c.distro_pkg_version && c.upstream_version
+                                  ? ` [${c.distro_pkg_version}]`
+                                  : ''}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {/* 4-Way Network Boundary Reconciliation Table */}
                       {hs.network_boundary && hs.network_boundary.length > 0 && (
@@ -2283,6 +2971,283 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
       )}
 
       {/* ================================================================
+          TAB 3.5: DATA BACKUP RESILIENCE MONITORING
+      ================================================================ */}
+      {overview && subTab === 'backups' && (
+        <div className="biz-section-stack">
+          <div className="panel">
+            <div className="panel-header-row">
+              <div className="biz-panel-title">
+                <HardDrive size={16} className="accent-icon" />
+                <strong>数据备份韧性专项监控</strong>
+                <span className="muted-inline">
+                  定时只读检查最新备份龄期、体积突降、归档完整性、Web 目录误放、恢复演练周期与数据库只读权限
+                </span>
+              </div>
+              <div className="inline-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={inspectingBackupKey !== ''}
+                  onClick={() => void handleInspectBackups('')}
+                >
+                  <RefreshCw
+                    size={13}
+                    className={inspectingBackupKey === '_all' ? 'spin' : ''}
+                  />
+                  {inspectingBackupKey === '_all' ? '巡检备份中…' : '立即巡检全部备份'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={openCreateBackupModal}
+                >
+                  <Plus size={14} /> 新增备份监控任务
+                </button>
+              </div>
+            </div>
+
+            {(!overview.settings.backup_targets ||
+              overview.settings.backup_targets.length === 0) ? (
+              <div className="empty-state-box" style={{ padding: '28px 16px' }}>
+                <Database size={28} />
+                <h3>尚未登记数据备份监控任务</h3>
+                <p>
+                  登记数据库或网站归档的备份目录与命名通配符后，系统将通过只读 SSH 自动防静默失败、检测体积骤降（如空库/截断）、核验归档完整性并按期提醒恢复演练。
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={openCreateBackupModal}
+                >
+                  <Plus size={14} /> 立即登记首个备份任务
+                </button>
+              </div>
+            ) : (
+              <div className="biz-card-grid" style={{ marginTop: 12 }}>
+                {overview.settings.backup_targets.map((target) => {
+                  const snap: BackupTargetSnapshot | undefined = (
+                    overview.backup_snapshots || []
+                  ).find((s) => s.target_id === target.id);
+                  const srvName = serverMap[target.server_id]?.name || snap?.server_name || target.server_id;
+                  const linkedAsset = overview.settings.assets.find((a) => a.id === target.asset_id);
+                  const statusTone =
+                    !target.enabled
+                      ? 'muted'
+                      : !snap
+                      ? 'muted'
+                      : snap.status === 'healthy'
+                      ? 'green'
+                      : snap.status === 'warning'
+                      ? 'amber'
+                      : 'danger';
+                  const statusLabel =
+                    !target.enabled
+                      ? '已停用'
+                      : !snap
+                      ? '待首次巡检'
+                      : snap.status === 'healthy'
+                      ? '备份健康'
+                      : snap.status === 'warning'
+                      ? '存在预警'
+                      : snap.status === 'critical'
+                      ? '严重异常'
+                      : '采集失败';
+
+                  return (
+                    <div key={target.id} className="panel biz-asset-card">
+                      <div className="biz-asset-card-head">
+                        <div className="biz-asset-title-block">
+                          <div className="biz-tag-row">
+                            <span className={`pill pill-${statusTone}`}>{statusLabel}</span>
+                            <span className="pill pill-muted mono">{srvName}</span>
+                            {linkedAsset && (
+                              <span className="pill pill-teal">{linkedAsset.name}</span>
+                            )}
+                            {target.db_engine && (
+                              <span className="pill pill-muted mono">
+                                DB: {target.db_engine}
+                              </span>
+                            )}
+                          </div>
+                          <h3 className="biz-asset-name" style={{ cursor: 'default' }}>
+                            {target.name}
+                          </h3>
+                          <div className="muted-inline mono biz-asset-sub">
+                            {target.backup_dir} ({target.file_pattern || '*'})
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="biz-kv-grid" style={{ marginTop: 8 }}>
+                        <div>
+                          <span className="biz-kv-label">最新备份龄期</span>
+                          <strong
+                            className={
+                              snap?.error || (snap && snap.age_hours > (target.max_age_hours || 24))
+                                ? 'text-danger'
+                                : ''
+                            }
+                          >
+                            {snap?.latest_file_mtime
+                              ? `${snap.age_hours.toFixed(1)}h (上限 ${target.max_age_hours || 24}h)`
+                              : snap?.error
+                              ? '采集失败'
+                              : snap
+                              ? '无匹配文件'
+                              : '—'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">最新体积 / 均值对比</span>
+                          <strong
+                            className={
+                              snap &&
+                              snap.size_drop_percent &&
+                              snap.size_drop_percent >= (target.max_size_drop_percent || 50)
+                                ? 'text-danger'
+                                : ''
+                            }
+                          >
+                            {snap?.latest_file_path
+                              ? `${formatBytes(snap.latest_file_size)}${
+                                  snap.avg_historical_size
+                                    ? ` (均 ${formatBytes(snap.avg_historical_size)}${
+                                        snap.size_drop_percent && snap.size_drop_percent > 0
+                                          ? ` · -${snap.size_drop_percent.toFixed(0)}%`
+                                          : ''
+                                      })`
+                                    : ''
+                                }`
+                              : '—'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">完整性与 Web 目录安全</span>
+                          <strong
+                            className={
+                              snap?.inside_webroot ||
+                              (snap?.integrity_checked && !snap.integrity_ok)
+                                ? 'text-danger'
+                                : 'text-green'
+                            }
+                          >
+                            {snap?.inside_webroot
+                              ? '高危：落盘在 Web 目录!'
+                              : snap?.integrity_checked
+                              ? snap.integrity_ok
+                                ? `归档可读${snap.sha256_prefix ? ` · #${snap.sha256_prefix.slice(0, 8)}` : ''}`
+                                : `校验失败: ${snap.integrity_detail || '损坏'}`
+                              : target.verify_integrity
+                              ? '待核验'
+                              : '未开启归档校验'}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="biz-kv-label">恢复演练周期</span>
+                          <strong className={snap?.drill_overdue ? 'text-amber' : ''}>
+                            {target.drill_interval_days
+                              ? target.last_drill_at
+                                ? `${formatDateTime(target.last_drill_at)} (${
+                                    snap?.days_since_drill ?? 0
+                                  }/${target.drill_interval_days}天${
+                                    snap?.drill_overdue ? ' · 已逾期' : ''
+                                  })`
+                                : `从未演练 (每 ${target.drill_interval_days} 天)`
+                              : '未设定提醒'}
+                          </strong>
+                          {target.last_drill_note && (
+                            <div className="muted-inline" style={{ fontSize: 11, marginTop: 2 }}>
+                              演练备注：{target.last_drill_note}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {snap?.error && (
+                        <div className="text-danger" style={{ fontSize: 12, marginTop: 6 }}>
+                          远端采集错误：{snap.error}
+                        </div>
+                      )}
+
+                      {snap?.db_readonly_checked && (
+                        <div style={{ fontSize: 12, marginTop: 6 }}>
+                          <span className="biz-kv-label">数据库备份账号最小权限：</span>
+                          <strong className={snap.db_readonly_ok ? 'text-green' : 'text-danger'}>
+                            {snap.db_readonly_ok
+                              ? `${target.db_backup_user} 仅含只读权限`
+                              : snap.db_privilege_issues?.join('；') || '权限过宽'}
+                          </strong>
+                        </div>
+                      )}
+
+                      {snap?.latest_file_path && (
+                        <div
+                          className="mono muted-inline"
+                          style={{ fontSize: 11, marginTop: 4, wordBreak: 'break-all' }}
+                        >
+                          最新文件：{snap.latest_file_path}
+                        </div>
+                      )}
+
+                      {snap?.issues && snap.issues.length > 0 && (
+                        <ul className="biz-finding-list" style={{ marginTop: 6 }}>
+                          {snap.issues.map((iss, ii) => (
+                            <li key={ii} className="text-danger" style={{ fontSize: 12 }}>
+                              {iss}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      <div className="biz-card-footer" style={{ marginTop: 10 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={inspectingBackupKey !== ''}
+                          onClick={() => void handleInspectBackups(target.id)}
+                        >
+                          <RefreshCw
+                            size={12}
+                            className={inspectingBackupKey === target.id ? 'spin' : ''}
+                          />
+                          立即巡检
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => {
+                            setDrillModalTarget(target);
+                            setDrillNote('');
+                          }}
+                        >
+                          <CheckCircle2 size={12} /> 登记恢复演练
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => openEditBackupModal(target)}
+                        >
+                          <Edit3 size={12} /> 编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs text-danger"
+                          onClick={() => void handleDeleteBackupTarget(target)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
           TAB 4: UNIFIED SECURITY EVENTS STREAM
       ================================================================ */}
       {overview && subTab === 'events' && (
@@ -2302,13 +3267,17 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 className="input input-sm"
                 value={eventScopeFilter}
                 onChange={(e) =>
-                  setEventScopeFilter(e.target.value as 'all' | 'business' | 'host' | 'attack_chain')
+                  setEventScopeFilter(
+                    e.target.value as 'all' | 'business' | 'host' | 'attack_chain' | 'backup' | 'ct'
+                  )
                 }
               >
                 <option value="all">全部范围</option>
                 <option value="attack_chain">跨层攻击链</option>
                 <option value="business">业务资产</option>
                 <option value="host">主机纵深边界</option>
+                <option value="backup">备份韧性</option>
+                <option value="ct">外部 CT 日志</option>
               </select>
               <select
                 className="input input-sm"
@@ -2361,7 +3330,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         {ev.severity.toUpperCase()}
                       </span>
                       <span className="pill pill-teal">
-                        {ev.scope === 'attack_chain' ? '跨层攻击链' : ev.scope === 'host' ? '主机边界' : ev.asset_name || '业务'}
+                        {ev.scope === 'attack_chain'
+                          ? '跨层攻击链'
+                          : ev.scope === 'host'
+                          ? '主机边界'
+                          : ev.scope === 'backup'
+                          ? '备份韧性'
+                          : ev.scope === 'ct'
+                          ? '外部 CT 日志'
+                          : ev.asset_name || '业务'}
                       </span>
                       <span className="pill pill-muted">
                         {RULE_CATEGORY_LABELS[ev.category] || ev.category}
@@ -2417,6 +3394,39 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         onClick={() => handleEventStatus(ev.id, 'acknowledged')}
                       >
                         <Check size={12} /> 确认知晓
+                      </button>
+                    )}
+                    {ev.status !== 'resolved' && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() =>
+                          openDualVerifyModal({
+                            title: `事件修复双复验 · ${ev.title}`,
+                            trigger_source:
+                              ev.scope === 'backup'
+                                ? 'manual_backup'
+                                : ev.scope === 'ct'
+                                ? 'manual_ct'
+                                : 'manual_event',
+                            event_ids: [ev.id],
+                            asset_ids:
+                              ev.scope !== 'backup' && ev.scope !== 'ct' && ev.asset_id
+                                ? [ev.asset_id]
+                                : undefined,
+                            server_ids:
+                              ev.scope !== 'backup' && ev.scope !== 'ct' && ev.server_id
+                                ? [ev.server_id]
+                                : undefined,
+                          })
+                        }
+                      >
+                        <ShieldCheck size={12} />{' '}
+                        {ev.scope === 'ct'
+                          ? '重扫 CT 核验'
+                          : ev.scope === 'backup'
+                          ? '复测备份韧性'
+                          : '修复后双复验'}
                       </button>
                     )}
                     {ev.status !== 'resolved' && (
@@ -2725,6 +3735,120 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 />
                 <span>清空已保存的独立 Webhook URL</span>
               </label>
+            )}
+          </div>
+
+          {/* Optional Low-Frequency External Certificate Transparency (CT) Log Monitoring */}
+          <div className="panel">
+            <div className="panel-header-row">
+              <div className="biz-panel-title">
+                <Globe size={15} className="accent-icon" />
+                <strong>外部证书透明度（CT）日志监控（可选低频）</strong>
+                {overview?.runtime?.last_ct_scan_at && (
+                  <span className="muted-inline mono" style={{ fontSize: 11.5 }}>
+                    最近扫描：{formatDateTime(overview.runtime.last_ct_scan_at)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={scanningCT}
+                onClick={() => void handleRunCTScan()}
+              >
+                <RefreshCw size={13} className={scanningCT ? 'spin' : ''} />
+                {scanningCT ? '扫描 CT 日志中…' : '立即扫描 CT 日志'}
+              </button>
+            </div>
+            <p className="muted-inline" style={{ marginBottom: 10 }}>
+              默认关闭；开启后将复用全局 HTTP 代理低频查询公开 CT 日志（crt.sh），自动发现已登记主域名下未纳管的影子子域名与近 7 天异常新签发证书。
+            </p>
+            <div className="na-form-grid">
+              <label className="field-check">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policyDraft.ct_monitor_enabled)}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, ct_monitor_enabled: e.target.checked })
+                  }
+                />
+                <span>启用外部 CT 日志低频影子子域名巡检（修改后点击上方「保存全部策略」）</span>
+              </label>
+              <div className="field">
+                <label>CT 扫描周期（小时，6-168，默认 24）</label>
+                <input
+                  type="number"
+                  className="input"
+                  min={6}
+                  max={168}
+                  value={policyDraft.ct_interval_hours ? policyDraft.ct_interval_hours : ''}
+                  placeholder="24"
+                  onChange={(e) =>
+                    setPolicyDraft({
+                      ...policyDraft,
+                      ct_interval_hours: e.target.value === '' ? 0 : Number(e.target.value),
+                    })
+                  }
+                />
+              </div>
+              <div className="field" style={{ gridColumn: '1 / -1' }}>
+                <label>合法子域名白名单（每行或逗号分隔，支持 *.cdn.example.com 通配符，跳过影子告警）</label>
+                <textarea
+                  className="input mono"
+                  rows={2}
+                  value={policyCTAllowedText}
+                  onChange={(e) => setPolicyCTAllowedText(e.target.value)}
+                  placeholder="mail.example.com, *.static.example.com"
+                />
+              </div>
+            </div>
+
+            {overview?.ct_snapshots && overview.ct_snapshots.length > 0 && (
+              <div className="table-scroll" style={{ marginTop: 12 }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>主域名 (Apex)</th>
+                      <th>扫描时间</th>
+                      <th>证书数</th>
+                      <th>未登记影子子域名</th>
+                      <th>近 7 天新签发</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {overview.ct_snapshots.map((ct: CTDomainSnapshot) => (
+                      <tr key={ct.apex_domain}>
+                        <td className="mono">
+                          <strong>{ct.apex_domain}</strong>
+                        </td>
+                        <td className="mono">{formatDateTime(ct.checked_at)}</td>
+                        <td className="mono">{ct.total_certs_seen}</td>
+                        <td>
+                          {ct.error ? (
+                            <span className="text-danger">{ct.error}</span>
+                          ) : ct.shadow_subdomains && ct.shadow_subdomains.length > 0 ? (
+                            <div className="biz-tag-row">
+                              {ct.shadow_subdomains.slice(0, 8).map((sub) => (
+                                <span key={sub} className="pill pill-danger mono" style={{ fontSize: 11 }}>
+                                  {sub}
+                                </span>
+                              ))}
+                              {ct.shadow_subdomains.length > 8 && (
+                                <span className="pill pill-muted">
+                                  +{ct.shadow_subdomains.length - 8}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="pill pill-green">无影子子域名</span>
+                          )}
+                        </td>
+                        <td className="mono">{ct.recent_certs?.length || 0} 张</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
 
@@ -3456,6 +4580,690 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 ))}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: PRE-FLIGHT SECURITY GATE (READ-ONLY RELEASE CHECK)
+      ================================================================ */}
+      {gateModalOpen && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={closeGateModal}
+        >
+          <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">上线前安全门禁（Pre-Flight Security Gate）</h3>
+                <p className="modal-subtitle">
+                  严格只读检验公网 :443 黑洞、四方网络边界、敏感路径、XFF/TRUSTED_PROXIES、权限倒挂与 IMDSv1 基线（不修改运行态与告警）
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={closeGateModal}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="na-modal-body">
+              <div className="na-form-grid">
+                <div className="field">
+                  <label>范围：指定业务资产（可选，默认全部已启用业务）</label>
+                  <select
+                    className="input input-sm"
+                    value={gateAssetId}
+                    onChange={(e) => setGateAssetId(e.target.value)}
+                  >
+                    <option value="">全部已启用业务资产</option>
+                    {(overview?.settings?.assets || [])
+                      .filter((a) => a.enabled && a.kind !== 'retired')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({KIND_META[a.kind]?.shortLabel})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>范围：指定受管主机（可选，默认全部主机）</label>
+                  <select
+                    className="input input-sm"
+                    value={gateServerId}
+                    onChange={(e) => setGateServerId(e.target.value)}
+                  >
+                    <option value="">全部关联受管主机</option>
+                    {servers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="na-check-list" style={{ marginTop: 10 }}>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={gateRefresh}
+                    onChange={(e) => setGateRefresh(e.target.checked)}
+                  />
+                  <span>执行实时只读探针刷新（取消勾选则直接评估最近一次缓存快照）</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={gateStrict}
+                    onChange={(e) => setGateStrict(e.target.checked)}
+                  />
+                  <span>严格模式（Strict：任意 Warning 预警项亦判定为 FAIL 拦截）</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={gateIncludeMutation}
+                    onChange={(e) => setGateIncludeMutation(e.target.checked)}
+                  />
+                  <span>同时执行无害主动变异探测（仅对已开启该选项的业务生效）</span>
+                </label>
+              </div>
+
+              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={gateRunning}
+                  onClick={() => void handleRunPreFlightGate()}
+                >
+                  {gateRunning ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <ClipboardCheck size={14} />
+                  )}
+                  {gateRunning ? '正在执行门禁核验…' : '立即执行上线前门禁'}
+                </button>
+              </div>
+
+              {gateReport && (
+                <div style={{ marginTop: 14 }}>
+                  <div
+                    className={`panel na-fault-banner tone-${
+                      gateReport.verdict === 'pass'
+                        ? 'green'
+                        : gateReport.verdict === 'warn'
+                        ? 'amber'
+                        : 'danger'
+                    }`}
+                  >
+                    <div className="na-fault-banner-left">
+                      <span
+                        className={`pill pill-${
+                          gateReport.verdict === 'pass'
+                            ? 'green'
+                            : gateReport.verdict === 'warn'
+                            ? 'amber'
+                            : 'danger'
+                        }`}
+                      >
+                        {gateReport.verdict.toUpperCase()}
+                      </span>
+                      <strong>
+                        {gateReport.verdict === 'pass'
+                          ? '全部安全门禁基线达标，允许发布'
+                          : gateReport.verdict === 'warn'
+                          ? `存在 ${gateReport.warn_count} 项安全预警，建议确认后再发布`
+                          : `命中 ${gateReport.fail_count} 项阻断红线，建议修复后重验`}
+                      </strong>
+                    </div>
+                    <div className="na-fault-banner-right mono">
+                      通过 {gateReport.passed_count} · 预警 {gateReport.warn_count} · 阻断{' '}
+                      {gateReport.fail_count} · {gateReport.duration_ms}ms
+                    </div>
+                  </div>
+
+                  {gateReport.blocking_reasons && gateReport.blocking_reasons.length > 0 && (
+                    <div className="biz-subblock" style={{ marginTop: 10 }}>
+                      <div className="biz-subblock-title text-danger">
+                        <AlertTriangle size={13} /> 阻断原因摘要
+                      </div>
+                      <ul className="biz-finding-list">
+                        {gateReport.blocking_reasons.map((r, ri) => (
+                          <li key={ri} className="text-danger">
+                            {r}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="table-scroll" style={{ marginTop: 10, maxHeight: 340 }}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>状态</th>
+                          <th>目标</th>
+                          <th>检查项</th>
+                          <th>详情与加固建议</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(gateReport.checks || []).map((ck, idx) => (
+                          <tr key={idx}>
+                            <td>
+                              <span
+                                className={`pill pill-${
+                                  ck.status === 'pass'
+                                    ? 'green'
+                                    : ck.status === 'warn'
+                                    ? 'amber'
+                                    : 'danger'
+                                }`}
+                              >
+                                {ck.status.toUpperCase()}
+                              </span>
+                            </td>
+                            <td className="mono">{ck.target}</td>
+                            <td>
+                              <strong>{ck.title}</strong>
+                            </td>
+                            <td style={{ fontSize: 12 }}>
+                              <div>{ck.detail}</div>
+                              {ck.remediation && (
+                                <div className="muted-inline" style={{ marginTop: 2 }}>
+                                  建议：{ck.remediation}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: POST-REMEDIATION POSITIVE + NEGATIVE DUAL VERIFICATION
+      ================================================================ */}
+      {verifyModal && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={closeVerifyModal}
+        >
+          <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">{verifyModal.title}</h3>
+                <p className="modal-subtitle">
+                  正向验证正常业务零误伤 + 负向定向复测原触发风险已清除；双通过后可自动闭环关联告警
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={closeVerifyModal}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="na-modal-body">
+              <div className="na-check-list">
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={verifyAutoResolve}
+                    onChange={(e) => setVerifyAutoResolve(e.target.checked)}
+                  />
+                  <span>正向与负向全部通过且零探针报错时，自动将关联事件与告警中心条目置为已解决</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={verifyIncludeMutation}
+                    onChange={(e) => setVerifyIncludeMutation(e.target.checked)}
+                  />
+                  <span>对涉及网关绕过的业务执行无害定向变异复测（大小写 / 双斜杠 / XFF / 敏感路径）</span>
+                </label>
+              </div>
+              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={verifyRunning}
+                  onClick={() => void handleRunDualVerify()}
+                >
+                  {verifyRunning ? (
+                    <Loader2 size={14} className="spin" />
+                  ) : (
+                    <ShieldCheck size={14} />
+                  )}
+                  {verifyRunning ? '正在执行正负向双复验…' : '立即开始双复验'}
+                </button>
+              </div>
+
+              {verifyReport && (
+                <div style={{ marginTop: 14 }}>
+                  <div
+                    className={`panel na-fault-banner tone-${
+                      verifyReport.status === 'passed'
+                        ? 'green'
+                        : verifyReport.status === 'partial'
+                        ? 'amber'
+                        : 'danger'
+                    }`}
+                  >
+                    <div className="na-fault-banner-left">
+                      <span
+                        className={`pill pill-${
+                          verifyReport.status === 'passed'
+                            ? 'green'
+                            : verifyReport.status === 'partial'
+                            ? 'amber'
+                            : 'danger'
+                        }`}
+                      >
+                        {verifyReport.status === 'passed'
+                          ? '双复验通过'
+                          : verifyReport.status === 'partial'
+                          ? '部分通过'
+                          : '复验未通过'}
+                      </span>
+                      <strong>
+                        正向业务 {verifyReport.positive_passed ? '✓ 零误伤' : '✗ 异常'} · 负向加固{' '}
+                        {verifyReport.negative_passed ? '✓ 已清除' : '✗ 仍存在风险'}
+                      </strong>
+                    </div>
+                    <div className="na-fault-banner-right mono">
+                      {verifyReport.duration_ms}ms
+                      {verifyReport.auto_resolved_events?.length
+                        ? ` · 自动闭环 ${verifyReport.auto_resolved_events.length} 条告警`
+                        : ''}
+                    </div>
+                  </div>
+
+                  {verifyReport.error && (
+                    <div
+                      className="panel text-danger"
+                      style={{
+                        marginTop: 10,
+                        fontSize: 12,
+                        borderColor: 'var(--danger-border)',
+                        background: 'var(--danger-soft)',
+                      }}
+                    >
+                      <strong>采集/复验异常：</strong>
+                      {verifyReport.error}
+                    </div>
+                  )}
+
+                  {(verifyReport.before_summary || verifyReport.after_summary) && (
+                    <div className="biz-kv-grid" style={{ marginTop: 10 }}>
+                      <div>
+                        <span className="biz-kv-label">修复前基线</span>
+                        <strong>{verifyReport.before_summary || '—'}</strong>
+                      </div>
+                      <div>
+                        <span className="biz-kv-label">修复后实态</span>
+                        <strong>{verifyReport.after_summary || '—'}</strong>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="dual-verify-check-grid" style={{ marginTop: 12 }}>
+                    <div>
+                      <div className="dual-verify-col-title">
+                        正向验证（业务零误伤 · {verifyReport.positive_checks?.length || 0} 项）
+                      </div>
+                      {(verifyReport.positive_checks || []).map((ck, ci) => (
+                        <div key={`mp-${ci}`} className="dual-verify-item">
+                          <span className={`pill pill-${ck.passed ? 'green' : 'danger'}`}>
+                            {ck.passed ? '通过' : '失败'}
+                          </span>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>
+                              {ck.title}{' '}
+                              <span className="mono muted-inline">({ck.target})</span>
+                            </div>
+                            {ck.detail && (
+                              <div className="muted-inline" style={{ fontSize: 11.5 }}>
+                                {ck.detail}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div>
+                      <div className="dual-verify-col-title">
+                        负向验证（风险定向清除 · {verifyReport.negative_checks?.length || 0} 项）
+                      </div>
+                      {(verifyReport.negative_checks || []).map((ck, ci) => (
+                        <div key={`mn-${ci}`} className="dual-verify-item">
+                          <span className={`pill pill-${ck.passed ? 'green' : 'danger'}`}>
+                            {ck.passed ? '已清除' : '未清除'}
+                          </span>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>
+                              {ck.title}{' '}
+                              <span className="mono muted-inline">({ck.target})</span>
+                            </div>
+                            {(ck.before_state || ck.after_state) && (
+                              <div className="mono" style={{ fontSize: 11.5 }}>
+                                {ck.before_state || '—'} → {ck.after_state || '—'}
+                              </div>
+                            )}
+                            {ck.detail && (
+                              <div className="muted-inline" style={{ fontSize: 11.5 }}>
+                                {ck.detail}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: CREATE / EDIT DATA BACKUP RESILIENCE TARGET
+      ================================================================ */}
+      {backupModalOpen && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setBackupModalOpen(false)}
+        >
+          <div className="na-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">
+                  {backupForm.id ? '编辑数据备份监控任务' : '新增数据备份韧性监控任务'}
+                </h3>
+                <p className="modal-subtitle">
+                  仅执行只读文件元信息、有界归档完整性校验与本机 Socket/Peer 只读账号权限核查，不额外存储数据库密码
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setBackupModalOpen(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form className="na-modal-body" onSubmit={(e) => void handleSaveBackupTarget(e)}>
+              <div className="na-form-grid">
+                <div className="field">
+                  <label>任务名称 *</label>
+                  <input
+                    className="input"
+                    required
+                    value={backupForm.name}
+                    onChange={(e) => setBackupForm({ ...backupForm, name: e.target.value })}
+                    placeholder="例如：核心 MySQL 每日冷备 / WordPress 整站归档"
+                  />
+                </div>
+                <div className="field">
+                  <label>所在受管服务器 *</label>
+                  <select
+                    className="input"
+                    required
+                    value={backupForm.server_id}
+                    onChange={(e) => setBackupForm({ ...backupForm, server_id: e.target.value })}
+                  >
+                    <option value="">请选择服务器</option>
+                    {servers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>关联业务资产（可选）</label>
+                  <select
+                    className="input"
+                    value={backupForm.asset_id}
+                    onChange={(e) => setBackupForm({ ...backupForm, asset_id: e.target.value })}
+                  >
+                    <option value="">独立备份机 / 不绑定具体业务</option>
+                    {(overview?.settings?.assets || []).map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>备份绝对目录路径 *</label>
+                  <input
+                    className="input mono"
+                    required
+                    value={backupForm.backup_dir}
+                    onChange={(e) => setBackupForm({ ...backupForm, backup_dir: e.target.value })}
+                    placeholder="/var/backups/mysql"
+                  />
+                </div>
+                <div className="field">
+                  <label>文件匹配通配符</label>
+                  <input
+                    className="input mono"
+                    value={backupForm.file_pattern}
+                    onChange={(e) => setBackupForm({ ...backupForm, file_pattern: e.target.value })}
+                    placeholder="*.sql.gz 或 *.tar.gz"
+                  />
+                </div>
+                <div className="field">
+                  <label>最大允许龄期（小时，超过触发静默失败告警）</label>
+                  <input
+                    type="number"
+                    className="input"
+                    min={1}
+                    max={8760}
+                    value={backupForm.max_age_hours}
+                    onChange={(e) =>
+                      setBackupForm({ ...backupForm, max_age_hours: Number(e.target.value) })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>最小正常体积下限（MB，可选）</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    className="input"
+                    value={backupForm.min_size_mb}
+                    onChange={(e) => setBackupForm({ ...backupForm, min_size_mb: e.target.value })}
+                    placeholder="留空不设固定下限（仍检查 0 字节）"
+                  />
+                </div>
+                <div className="field">
+                  <label>体积突降告警阈值（较历史均值下降 %，默认 50）</label>
+                  <input
+                    type="number"
+                    className="input"
+                    min={10}
+                    max={99}
+                    value={backupForm.max_size_drop_percent}
+                    onChange={(e) =>
+                      setBackupForm({
+                        ...backupForm,
+                        max_size_drop_percent: Number(e.target.value),
+                      })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>恢复演练提醒周期（天，0 表示关闭）</label>
+                  <input
+                    type="number"
+                    className="input"
+                    min={0}
+                    max={365}
+                    value={backupForm.drill_interval_days}
+                    onChange={(e) =>
+                      setBackupForm({
+                        ...backupForm,
+                        drill_interval_days: Number(e.target.value),
+                      })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>可选：数据库备份账号只读权限审计</label>
+                  <select
+                    className="input"
+                    value={backupForm.db_engine}
+                    onChange={(e) => setBackupForm({ ...backupForm, db_engine: e.target.value })}
+                  >
+                    <option value="">不检查数据库账号权限</option>
+                    <option value="mysql">MySQL / MariaDB (SHOW GRANTS)</option>
+                    <option value="postgres">PostgreSQL (pg_roles)</option>
+                  </select>
+                </div>
+                {backupForm.db_engine && (
+                  <>
+                    <div className="field">
+                      <label>数据库备份账号名（如 backup_ro）</label>
+                      <input
+                        className="input mono"
+                        value={backupForm.db_backup_user}
+                        onChange={(e) =>
+                          setBackupForm({ ...backupForm, db_backup_user: e.target.value })
+                        }
+                        placeholder="backup_ro"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>数据库容器名（若运行在 Docker 中，可选）</label>
+                      <input
+                        className="input mono"
+                        value={backupForm.db_container_name}
+                        onChange={(e) =>
+                          setBackupForm({ ...backupForm, db_container_name: e.target.value })
+                        }
+                        placeholder="留空则使用宿主机本机客户端"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="na-check-list" style={{ marginTop: 10 }}>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={backupForm.verify_integrity}
+                    onChange={(e) =>
+                      setBackupForm({ ...backupForm, verify_integrity: e.target.checked })
+                    }
+                  />
+                  <span>执行有界归档完整性测试（gzip/zstd/unzip -t）与前 16MB SHA-256 校验</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={backupForm.enabled}
+                    onChange={(e) => setBackupForm({ ...backupForm, enabled: e.target.checked })}
+                  />
+                  <span>启用该备份任务的 7×24 定时巡检</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={backupForm.inspect_now}
+                    onChange={(e) =>
+                      setBackupForm({ ...backupForm, inspect_now: e.target.checked })
+                    }
+                  />
+                  <span>保存后立即执行一次只读备份巡检</span>
+                </label>
+              </div>
+
+              <div className="modal-footer" style={{ marginTop: 14 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setBackupModalOpen(false)}
+                >
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingBackup}>
+                  <Save size={14} /> {savingBackup ? '保存中…' : '保存备份任务'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: RECORD BACKUP RESTORE DRILL
+      ================================================================ */}
+      {drillModalTarget && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setDrillModalTarget(null)}
+        >
+          <div className="na-modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">登记备份恢复演练 · {drillModalTarget.name}</h3>
+                <p className="modal-subtitle">
+                  记录实际验证备份可恢复的时间与结论，自动重置恢复演练逾期倒计时
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setDrillModalTarget(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form className="na-modal-body" onSubmit={(e) => void handleSubmitRestoreDrill(e)}>
+              <div className="field">
+                <label>演练备注（例如：已在测试容器还原验证通过，耗时 2m15s）</label>
+                <textarea
+                  className="input"
+                  rows={3}
+                  value={drillNote}
+                  onChange={(e) => setDrillNote(e.target.value)}
+                  placeholder="填写恢复演练核验说明（可选）"
+                />
+              </div>
+              <div className="modal-footer" style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setDrillModalTarget(null)}
+                >
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={savingDrill}>
+                  <CheckCircle2 size={14} /> {savingDrill ? '记录中…' : '确认登记演练'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

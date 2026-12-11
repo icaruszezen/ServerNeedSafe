@@ -33,6 +33,9 @@ type BusinessSettingsUpdateInput struct {
 	ProbeMaxQPS                 *int            `json:"probe_max_qps,omitempty"`
 	TrustedIPs                  *[]string       `json:"trusted_ips,omitempty"`
 	TrustedCDNCIDRs             *[]string       `json:"trusted_cdn_cidrs,omitempty"`
+	CTMonitorEnabled            *bool           `json:"ct_monitor_enabled,omitempty"`
+	CTIntervalHours             *int            `json:"ct_interval_hours,omitempty"`
+	CTAllowedSubdomains         *[]string       `json:"ct_allowed_subdomains,omitempty"`
 	SyncToAlertCenter           *bool           `json:"sync_to_alert_center,omitempty"`
 	NotifyWebhook               *bool           `json:"notify_webhook,omitempty"`
 	ReuseMonitorWebhook         *bool           `json:"reuse_monitor_webhook,omitempty"`
@@ -226,6 +229,15 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 			}
 			cur.TrustedCDNCIDRs = validated
 		}
+		if in.CTMonitorEnabled != nil {
+			cur.CTMonitorEnabled = *in.CTMonitorEnabled
+		}
+		if in.CTIntervalHours != nil {
+			cur.CTIntervalHours = *in.CTIntervalHours
+		}
+		if in.CTAllowedSubdomains != nil {
+			cur.CTAllowedSubdomains = dedupeCleanLowerStrings(*in.CTAllowedSubdomains)
+		}
 		if in.SyncToAlertCenter != nil {
 			cur.SyncToAlertCenter = *in.SyncToAlertCenter
 		}
@@ -265,15 +277,19 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 	if err != nil {
 		return BusinessSettingsView{}, err
 	}
-	// Resolve active alerts/events for rules explicitly disabled by the operator (consistent with UpdateMonitorPolicy/UpdateNewAPISettings)
+	// Resolve active alerts/events for rules explicitly disabled by the operator, or when CT monitoring is turned off.
+	disabledKinds := make(map[string]bool)
 	if in.Rules != nil {
-		disabledKinds := make(map[string]bool)
 		for _, r := range out.Rules {
 			if !r.Enabled {
 				disabledKinds[r.Kind] = true
 			}
 		}
-		if len(disabledKinds) > 0 {
+	}
+	if in.CTMonitorEnabled != nil && !*in.CTMonitorEnabled {
+		disabledKinds["biz_ct_shadow_subdomain"] = true
+	}
+	if len(disabledKinds) > 0 {
 			now := time.Now().UTC()
 			s.rtMu.Lock()
 			if s.businessRT != nil {
@@ -321,9 +337,8 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 					s.dirtyMonitor = true
 				}
 			}
-			s.rtMu.Unlock()
-			s.triggerFlush()
-		}
+		s.rtMu.Unlock()
+		s.triggerFlush()
 	}
 	s.RecordAudit("business.policy.update", "business-monitor", "更新业务安全纵深监控策略与规则阈值", clientIP, true)
 	return out.ToView(), nil
@@ -647,6 +662,12 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 			return ErrNotFound
 		}
 		cur.Assets = append(cur.Assets[:idx], cur.Assets[idx+1:]...)
+		// Clear dangling AssetID references on BackupTargets bound to the deleted business asset.
+		for j := range cur.BackupTargets {
+			if cur.BackupTargets[j].AssetID == id {
+				cur.BackupTargets[j].AssetID = ""
+			}
+		}
 		norm := NormalizeBusinessSettings(cur)
 		sec.BusinessSettings = norm
 		outView = norm.ToView()
@@ -666,6 +687,47 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		delete(s.businessRT.AssetSnapshots, id)
 		delete(s.businessRT.HistoryByAsset, id)
 		delete(s.businessRT.LogCursors, id)
+		for _, bs := range s.businessRT.BackupSnapshots {
+			if bs != nil && bs.AssetID == id {
+				bs.AssetID = ""
+				bs.AssetName = ""
+			}
+		}
+		// Prune orphaned CT snapshots whose apex domain is no longer referenced by any remaining active asset.
+		remainingDomains := make(map[string]bool)
+		for _, rem := range outView.Assets {
+			if rem.Kind == BusinessKindRetired {
+				continue
+			}
+			for _, d := range rem.Domains {
+				if ld := strings.ToLower(strings.TrimSpace(d)); ld != "" {
+					remainingDomains[ld] = true
+				}
+			}
+		}
+		var removedCTPrefixes []string
+		for apex := range s.businessRT.CTSnapshots {
+			lap := strings.ToLower(strings.TrimSpace(apex))
+			stillOwned := false
+			for d := range remainingDomains {
+				if d == lap || strings.HasSuffix(d, "."+lap) {
+					stillOwned = true
+					break
+				}
+			}
+			if !stillOwned {
+				delete(s.businessRT.CTSnapshots, apex)
+				removedCTPrefixes = append(removedCTPrefixes, "bizct|"+lap+"|")
+			}
+		}
+		hasRemovedCTPrefix := func(dk string) bool {
+			for _, pfx := range removedCTPrefixes {
+				if strings.HasPrefix(dk, pfx) {
+					return true
+				}
+			}
+			return false
+		}
 		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
 			if slices.Contains(c.AssetIDs, id) {
 				removedChainKeys["bizchain|"+c.ID] = true
@@ -676,7 +738,7 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
-			if (ev.AssetID == id || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+			if (ev.AssetID == id || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey] || hasRemovedCTPrefix(ev.DedupKey)) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
@@ -1262,6 +1324,9 @@ func (s *Store) reconcileBusinessEventsLocked(
 		if scope == "host" && ev.ServerID != hostServerID {
 			continue
 		}
+		if (scope == "backup" || scope == "ct") && !strings.HasPrefix(ev.DedupKey, dedupPrefix) {
+			continue
+		}
 		if !statefulResolveKinds[ev.RuleKind] {
 			continue
 		}
@@ -1485,6 +1550,8 @@ func (s *Store) mirrorAlertStatusToBusinessLocked(dedupKey string, status AlertS
 	if !strings.HasPrefix(dedupKey, "biz|") &&
 		!strings.HasPrefix(dedupKey, "bizhost|") &&
 		!strings.HasPrefix(dedupKey, "bizchain|") &&
+		!strings.HasPrefix(dedupKey, "bizbak|") &&
+		!strings.HasPrefix(dedupKey, "bizct|") &&
 		!strings.HasPrefix(dedupKey, "newapi|") {
 		return
 	}
@@ -1596,6 +1663,14 @@ func businessSecurityEventToMonitorAlert(ev BusinessSecurityEvent, host string) 
 	switch ev.Scope {
 	case "attack_chain":
 		prefix = "[跨层攻击链]"
+	case "backup":
+		if ev.AssetName != "" {
+			prefix = fmt.Sprintf("[备份韧性·%s]", ev.AssetName)
+		} else {
+			prefix = "[备份韧性]"
+		}
+	case "ct":
+		prefix = "[CT证书监控]"
 	case "host":
 		if ev.ServerName != "" {
 			prefix = fmt.Sprintf("[纵深边界·%s]", ev.ServerName)
@@ -1657,4 +1732,543 @@ func businessDedupKeysEquivalent(a, b string) bool {
 		return strings.TrimPrefix(a, "newapi|") == strings.TrimPrefix(b, "biz|")
 	}
 	return false
+}
+
+// ============================================================================
+// Phase 2: Backup Targets, CT Scans, and Dual Verification Persistence
+// ============================================================================
+
+// BusinessBackupTargetMutationInput represents a create/update payload for a backup resilience monitoring target.
+type BusinessBackupTargetMutationInput struct {
+	ID                 string `json:"id,omitempty"`
+	Name               string `json:"name"`
+	Enabled            *bool  `json:"enabled,omitempty"`
+	ServerID           string `json:"server_id"`
+	AssetID            string `json:"asset_id,omitempty"`
+	BackupDir          string `json:"backup_dir"`
+	FilePattern        string `json:"file_pattern,omitempty"`
+	MaxAgeHours        int    `json:"max_age_hours,omitempty"`
+	MinSizeBytes       int64  `json:"min_size_bytes,omitempty"`
+	MaxSizeDropPercent int    `json:"max_size_drop_percent,omitempty"`
+	VerifyIntegrity    *bool  `json:"verify_integrity,omitempty"`
+	DrillIntervalDays  int    `json:"drill_interval_days,omitempty"`
+	DBEngine           string `json:"db_engine,omitempty"`
+	DBBackupUser       string `json:"db_backup_user,omitempty"`
+	DBContainerName    string `json:"db_container_name,omitempty"`
+	Notes              string `json:"notes,omitempty"`
+}
+
+// UpsertBusinessBackupTarget creates or updates a backup monitoring target inside secrets.enc.
+func (s *Store) UpsertBusinessBackupTarget(in BusinessBackupTargetMutationInput, clientIP string) (BusinessBackupTarget, BusinessSettingsView, error) {
+	now := time.Now().UTC()
+	name := strings.TrimSpace(in.Name)
+	serverID := strings.TrimSpace(in.ServerID)
+	backupDir := strings.TrimSpace(in.BackupDir)
+	if name == "" {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, fmt.Errorf("%w: 请填写备份任务名称", ErrInvalidInput)
+	}
+	if serverID == "" {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, fmt.Errorf("%w: 请选择备份所在的受管服务器", ErrInvalidInput)
+	}
+	if !strings.HasPrefix(backupDir, "/") || strings.Contains(backupDir, "..") {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, fmt.Errorf("%w: 备份目录必须是以 / 开头的合法绝对路径且不能包含 ..", ErrInvalidInput)
+	}
+
+	var saved BusinessBackupTarget
+	var outView BusinessSettingsView
+	isCreate := false
+
+	err := s.mutateSecrets(func(sec *SecretsState) error {
+		foundSrv := false
+		for _, srv := range sec.Servers {
+			if srv.ID == serverID {
+				foundSrv = true
+				break
+			}
+		}
+		if !foundSrv {
+			return fmt.Errorf("%w: 指定的备份目标服务器不存在", ErrInvalidInput)
+		}
+		cur := NormalizeBusinessSettings(sec.BusinessSettings)
+		assetID := strings.TrimSpace(in.AssetID)
+		if assetID != "" {
+			foundAsset := false
+			for _, a := range cur.Assets {
+				if a.ID == assetID {
+					foundAsset = true
+					break
+				}
+			}
+			if !foundAsset {
+				return fmt.Errorf("%w: 关联的业务资产不存在", ErrInvalidInput)
+			}
+		}
+
+		idx := -1
+		if tid := strings.TrimSpace(in.ID); tid != "" {
+			for i := range cur.BackupTargets {
+				if cur.BackupTargets[i].ID == tid {
+					idx = i
+					break
+				}
+			}
+		}
+
+		var item BusinessBackupTarget
+		if idx >= 0 {
+			item = cloneBusinessBackupTarget(cur.BackupTargets[idx])
+		} else {
+			isCreate = true
+			item = BusinessBackupTarget{
+				ID:              "bak-" + uuid.NewString()[:8],
+				Enabled:         true,
+				VerifyIntegrity: true,
+				CreatedAt:       now,
+			}
+		}
+		item.Name = name
+		if in.Enabled != nil {
+			item.Enabled = *in.Enabled
+		}
+		item.ServerID = serverID
+		item.AssetID = assetID
+		item.BackupDir = backupDir
+		item.FilePattern = in.FilePattern
+		item.MaxAgeHours = in.MaxAgeHours
+		item.MinSizeBytes = in.MinSizeBytes
+		item.MaxSizeDropPercent = in.MaxSizeDropPercent
+		if in.VerifyIntegrity != nil {
+			item.VerifyIntegrity = *in.VerifyIntegrity
+		}
+		item.DrillIntervalDays = in.DrillIntervalDays
+		item.DBEngine = in.DBEngine
+		item.DBBackupUser = in.DBBackupUser
+		item.DBContainerName = in.DBContainerName
+		item.Notes = in.Notes
+		item.UpdatedAt = now
+		item = NormalizeBusinessBackupTarget(item)
+
+		if idx >= 0 {
+			cur.BackupTargets[idx] = item
+		} else {
+			cur.BackupTargets = append(cur.BackupTargets, item)
+		}
+		cur.Initialized = true
+		norm := NormalizeBusinessSettings(cur)
+		sec.BusinessSettings = norm
+		saved = cloneBusinessBackupTarget(item)
+		outView = norm.ToView()
+		return nil
+	})
+	if err != nil {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, err
+	}
+
+	// If disabled, resolve active backup events/alerts for this target
+	if !saved.Enabled {
+		s.resolveBackupTargetAlerts(saved.ID, now)
+	}
+
+	action := "business.backup.update"
+	if isCreate {
+		action = "business.backup.create"
+	}
+	s.RecordAudit(action, saved.Name, fmt.Sprintf("配置数据备份韧性监控任务 %s (%s)", saved.Name, saved.BackupDir), clientIP, true)
+	return saved, outView, nil
+}
+
+// DeleteBusinessBackupTarget removes a backup target, its runtime snapshot, and resolves active backup alerts.
+func (s *Store) DeleteBusinessBackupTarget(id, clientIP string) (BusinessSettingsView, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return BusinessSettingsView{}, ErrInvalidInput
+	}
+	var deletedName string
+	var outView BusinessSettingsView
+	err := s.mutateSecrets(func(sec *SecretsState) error {
+		cur := NormalizeBusinessSettings(sec.BusinessSettings)
+		idx := -1
+		for i := range cur.BackupTargets {
+			if cur.BackupTargets[i].ID == id {
+				idx = i
+				deletedName = cur.BackupTargets[i].Name
+				break
+			}
+		}
+		if idx < 0 {
+			return ErrNotFound
+		}
+		cur.BackupTargets = append(cur.BackupTargets[:idx], cur.BackupTargets[idx+1:]...)
+		norm := NormalizeBusinessSettings(cur)
+		sec.BusinessSettings = norm
+		outView = norm.ToView()
+		return nil
+	})
+	if err != nil {
+		return BusinessSettingsView{}, err
+	}
+
+	now := time.Now().UTC()
+	s.resolveBackupTargetAlerts(id, now)
+	s.rtMu.Lock()
+	if s.businessRT != nil && s.businessRT.BackupSnapshots != nil {
+		delete(s.businessRT.BackupSnapshots, id)
+		s.dirtyBusiness = true
+	}
+	s.rtMu.Unlock()
+	s.triggerFlush()
+
+	s.RecordAudit("business.backup.delete", deletedName, fmt.Sprintf("删除数据备份韧性监控任务 (%s)", id), clientIP, true)
+	return outView, nil
+}
+
+// RecordBackupRestoreDrill records a completed backup restore drill timestamp and resolves any overdue alert.
+func (s *Store) RecordBackupRestoreDrill(id, note, clientIP string) (BusinessBackupTarget, BusinessSettingsView, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, ErrInvalidInput
+	}
+	now := time.Now().UTC()
+	var saved BusinessBackupTarget
+	var outView BusinessSettingsView
+	err := s.mutateSecrets(func(sec *SecretsState) error {
+		cur := NormalizeBusinessSettings(sec.BusinessSettings)
+		idx := -1
+		for i := range cur.BackupTargets {
+			if cur.BackupTargets[i].ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return ErrNotFound
+		}
+		t := now
+		cur.BackupTargets[idx].LastDrillAt = &t
+		cur.BackupTargets[idx].LastDrillNote = strings.TrimSpace(note)
+		cur.BackupTargets[idx].UpdatedAt = now
+		norm := NormalizeBusinessSettings(cur)
+		sec.BusinessSettings = norm
+		saved = cloneBusinessBackupTarget(cur.BackupTargets[idx])
+		outView = norm.ToView()
+		return nil
+	})
+	if err != nil {
+		return BusinessBackupTarget{}, BusinessSettingsView{}, err
+	}
+
+	// Resolve drill_overdue event & alert immediately
+	dedupKey := "bizbak|" + id + "|biz_backup_drill_overdue"
+	s.rtMu.Lock()
+	if s.businessRT != nil {
+		for i := range s.businessRT.Events {
+			ev := &s.businessRT.Events[i]
+			if ev.DedupKey == dedupKey && ev.Status != AlertStatusResolved {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
+				ev.LastSeenAt = now
+				s.dirtyBusiness = true
+			}
+		}
+		if snap := s.businessRT.BackupSnapshots[id]; snap != nil {
+			snap.DrillOverdue = false
+			snap.DaysSinceDrill = 0
+			// Strip drill-overdue issues and recompute snapshot status so BackupUnhealthy KPI updates immediately.
+			filteredIssues := make([]string, 0, len(snap.Issues))
+			for _, iss := range snap.Issues {
+				if strings.Contains(iss, "恢复演练") {
+					continue
+				}
+				filteredIssues = append(filteredIssues, iss)
+			}
+			snap.Issues = filteredIssues
+			if snap.Status != "error" {
+				if len(snap.Issues) == 0 {
+					snap.Status = "healthy"
+				} else {
+					prefix := "bizbak|" + id + "|"
+					newStatus := "warning"
+					for _, ev := range s.businessRT.Events {
+						if strings.HasPrefix(ev.DedupKey, prefix) && ev.Status != AlertStatusResolved && ev.Severity == SeverityCritical {
+							newStatus = "critical"
+							break
+						}
+					}
+					snap.Status = newStatus
+				}
+			}
+			s.dirtyBusiness = true
+		}
+		if saved.AssetID != "" {
+			s.recomputeAssetActiveEventCountLocked(saved.AssetID)
+		}
+	}
+	if s.monitorRT != nil {
+		for i := range s.monitorRT.Alerts {
+			al := &s.monitorRT.Alerts[i]
+			if al.DedupKey == dedupKey && al.Status != AlertStatusResolved {
+				t := now
+				al.Status = AlertStatusResolved
+				al.ResolvedAt = &t
+				al.LastSeenAt = now
+				s.dirtyMonitor = true
+			}
+		}
+	}
+	s.rtMu.Unlock()
+	s.triggerFlush()
+
+	s.RecordAudit("business.backup.drill", saved.Name, fmt.Sprintf("登记完成数据备份恢复演练 (%s): %s", saved.Name, saved.LastDrillNote), clientIP, true)
+	return saved, outView, nil
+}
+
+func (s *Store) resolveBackupTargetAlerts(targetID string, now time.Time) {
+	prefix := "bizbak|" + targetID + "|"
+	s.rtMu.Lock()
+	changed := false
+	touchedAssets := make(map[string]bool)
+	if s.businessRT != nil {
+		for i := range s.businessRT.Events {
+			ev := &s.businessRT.Events[i]
+			if strings.HasPrefix(ev.DedupKey, prefix) && ev.Status != AlertStatusResolved {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
+				ev.LastSeenAt = now
+				if ev.AssetID != "" {
+					touchedAssets[ev.AssetID] = true
+				}
+				s.dirtyBusiness = true
+				changed = true
+			}
+		}
+		for aid := range touchedAssets {
+			s.recomputeAssetActiveEventCountLocked(aid)
+		}
+	}
+	if s.monitorRT != nil {
+		for i := range s.monitorRT.Alerts {
+			al := &s.monitorRT.Alerts[i]
+			if strings.HasPrefix(al.DedupKey, prefix) && al.Status != AlertStatusResolved {
+				t := now
+				al.Status = AlertStatusResolved
+				al.ResolvedAt = &t
+				al.LastSeenAt = now
+				s.dirtyMonitor = true
+				changed = true
+			}
+		}
+	}
+	s.rtMu.Unlock()
+	if changed {
+		s.triggerFlush()
+	}
+}
+
+// RecordBackupTargetSweep persists a backup resilience snapshot and reconciles backup events into AlertCenter.
+func (s *Store) RecordBackupTargetSweep(
+	snap *BackupTargetSnapshot,
+	hostAddr string,
+	incomingEvents []BusinessSecurityEvent,
+	statefulResolveKinds map[string]bool,
+) (triggered []MonitorAlert, resolved []MonitorAlert, err error) {
+	if snap == nil || strings.TrimSpace(snap.TargetID) == "" {
+		return nil, nil, ErrInvalidInput
+	}
+	cfg, cfgErr := s.GetBusinessSettings()
+	if cfgErr != nil {
+		return nil, nil, cfgErr
+	}
+	monCfg, _, _ := s.GetMonitorPolicy()
+	maxAlerts := max(50, monCfg.MaxAlertRecords)
+	now := snap.CollectedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+		snap.CollectedAt = now
+	}
+
+	s.rtMu.Lock()
+	if s.businessRT == nil {
+		s.businessRT = DefaultBusinessRuntimeState()
+	}
+	ensureBusinessRuntimeDefaults(s.businessRT)
+	if s.monitorRT == nil {
+		s.monitorRT = DefaultMonitorRuntimeState()
+	}
+	ensureMonitorRuntimeDefaults(s.monitorRT)
+
+	scopePrefix := "bizbak|" + snap.TargetID + "|"
+	triggered, resolved = s.reconcileBusinessEventsLocked(
+		cfg,
+		maxAlerts,
+		"backup",
+		snap.AssetID,
+		snap.ServerID,
+		hostAddr,
+		scopePrefix,
+		incomingEvents,
+		statefulResolveKinds,
+		now,
+	)
+
+	s.businessRT.BackupSnapshots[snap.TargetID] = cloneBackupTargetSnapshot(snap)
+	if snap.AssetID != "" {
+		s.recomputeAssetActiveEventCountLocked(snap.AssetID)
+	}
+	s.dirtyBusiness = true
+	s.rtMu.Unlock()
+	s.triggerFlush()
+	return triggered, resolved, nil
+}
+
+// RecordCTDomainScan persists a CT log snapshot for an apex domain and reconciles shadow-subdomain events.
+func (s *Store) RecordCTDomainScan(
+	snap *CTDomainSnapshot,
+	incomingEvents []BusinessSecurityEvent,
+) (triggered []MonitorAlert, resolved []MonitorAlert, err error) {
+	if snap == nil || strings.TrimSpace(snap.ApexDomain) == "" {
+		return nil, nil, ErrInvalidInput
+	}
+	cfg, cfgErr := s.GetBusinessSettings()
+	if cfgErr != nil {
+		return nil, nil, cfgErr
+	}
+	monCfg, _, _ := s.GetMonitorPolicy()
+	maxAlerts := max(50, monCfg.MaxAlertRecords)
+	now := snap.CheckedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+		snap.CheckedAt = now
+	}
+
+	s.rtMu.Lock()
+	if s.businessRT == nil {
+		s.businessRT = DefaultBusinessRuntimeState()
+	}
+	ensureBusinessRuntimeDefaults(s.businessRT)
+	if s.monitorRT == nil {
+		s.monitorRT = DefaultMonitorRuntimeState()
+	}
+	ensureMonitorRuntimeDefaults(s.monitorRT)
+
+	stateful := map[string]bool{}
+	if snap.Error == "" {
+		stateful["biz_ct_shadow_subdomain"] = true
+	}
+	scopePrefix := "bizct|" + strings.ToLower(strings.TrimSpace(snap.ApexDomain)) + "|"
+	triggered, resolved = s.reconcileBusinessEventsLocked(
+		cfg,
+		maxAlerts,
+		"ct",
+		"",
+		"",
+		snap.ApexDomain,
+		scopePrefix,
+		incomingEvents,
+		stateful,
+		now,
+	)
+	s.businessRT.CTSnapshots[strings.ToLower(strings.TrimSpace(snap.ApexDomain))] = cloneCTDomainSnapshot(snap)
+	t := now
+	s.businessRT.LastCTScanAt = &t
+	s.dirtyBusiness = true
+	s.rtMu.Unlock()
+	s.triggerFlush()
+	return triggered, resolved, nil
+}
+
+// RecordDualVerificationReport prepends a DualVerificationReport into business_runtime.json (capped at 100 entries).
+func (s *Store) RecordDualVerificationReport(report DualVerificationReport) {
+	s.rtMu.Lock()
+	if s.businessRT == nil {
+		s.businessRT = DefaultBusinessRuntimeState()
+	}
+	ensureBusinessRuntimeDefaults(s.businessRT)
+	cp := cloneDualVerificationReport(report)
+	s.businessRT.DualVerifications = append([]DualVerificationReport{cp}, s.businessRT.DualVerifications...)
+	if len(s.businessRT.DualVerifications) > 100 {
+		s.businessRT.DualVerifications = slices.Clone(s.businessRT.DualVerifications[:100])
+	}
+	s.dirtyBusiness = true
+	s.rtMu.Unlock()
+	s.triggerFlush()
+}
+
+// ResolveBusinessEventsByIDs resolves the given firing/acknowledged business events and mirrors to AlertCenter.
+func (s *Store) ResolveBusinessEventsByIDs(eventIDs []string, clientIP string) []string {
+	if len(eventIDs) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(eventIDs))
+	for _, id := range eventIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			want[t] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	var resolvedIDs []string
+	resolvedDedup := make(map[string]bool)
+	touchedAssets := make(map[string]bool)
+	touchedHosts := make(map[string]bool)
+
+	s.rtMu.Lock()
+	if s.businessRT != nil {
+		for i := range s.businessRT.Events {
+			ev := &s.businessRT.Events[i]
+			if want[ev.ID] && ev.Status != AlertStatusResolved {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
+				ev.LastSeenAt = now
+				resolvedIDs = append(resolvedIDs, ev.ID)
+				if ev.DedupKey != "" {
+					resolvedDedup[ev.DedupKey] = true
+				}
+				if ev.AssetID != "" {
+					touchedAssets[ev.AssetID] = true
+				}
+				if ev.Scope == "host" && ev.ServerID != "" {
+					touchedHosts[ev.ServerID] = true
+				}
+				s.dirtyBusiness = true
+			}
+		}
+		for aid := range touchedAssets {
+			s.recomputeAssetActiveEventCountLocked(aid)
+		}
+		for sid := range touchedHosts {
+			s.recomputeHostActiveIssueCountLocked(sid)
+		}
+	}
+	if len(resolvedDedup) > 0 && s.monitorRT != nil {
+		for i := range s.monitorRT.Alerts {
+			al := &s.monitorRT.Alerts[i]
+			if al.Status == AlertStatusResolved {
+				continue
+			}
+			for dk := range resolvedDedup {
+				if businessDedupKeysEquivalent(al.DedupKey, dk) {
+					t := now
+					al.Status = AlertStatusResolved
+					al.ResolvedAt = &t
+					al.LastSeenAt = now
+					s.dirtyMonitor = true
+					break
+				}
+			}
+		}
+	}
+	s.rtMu.Unlock()
+
+	if len(resolvedIDs) > 0 {
+		s.triggerFlush()
+		s.RecordAudit("business.dual_verify.auto_resolve", "business-monitor",
+			fmt.Sprintf("修复后双复验通过，自动标记 %d 条业务安全事件为 resolved", len(resolvedIDs)), clientIP, true)
+	}
+	return resolvedIDs
 }

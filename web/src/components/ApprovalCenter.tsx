@@ -218,6 +218,8 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
 
   const [resolvingId, setResolvingId] = useState<string>('');
   const [cancellingId, setCancellingId] = useState<string>('');
+  const [verifyingId, setVerifyingId] = useState<string>('');
+  const [expandedVerifyIds, setExpandedVerifyIds] = useState<Record<string, boolean>>({});
   const [stepSelectionMap, setStepSelectionMap] = useState<Record<string, Record<string, boolean>>>(
     {}
   );
@@ -634,6 +636,49 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
     }
   };
 
+  const handleVerifyExternalApproval = async (ap: ExternalApproval) => {
+    if (verifyingId) return;
+    setVerifyingId(ap.id);
+    // Invalidate any in-flight background poll so it cannot overwrite the fresh verification result
+    pollSeqRef.current += 1;
+    try {
+      const res = await api.verifyExternalApproval(ap.id, {
+        auto_resolve: Boolean(ap.auto_resolve_on_pass),
+        include_active_mutation: true,
+      });
+      if (!mountedRef.current) return;
+      pollSeqRef.current += 1;
+      setExternalApprovals((prev) =>
+        prev.map((item) => {
+          if (item.id !== ap.id) return item;
+          if (res.approval) return res.approval;
+          return { ...item, dual_verification: res.report };
+        })
+      );
+      setExpandedVerifyIds((prev) => ({ ...prev, [ap.id]: true }));
+      const rep = res.report;
+      if (rep.status === 'passed') {
+        const closed = rep.auto_resolved_events?.length || 0;
+        onNotify(
+          closed > 0
+            ? `正负向双复验全部通过，已自动闭环 ${closed} 条关联安全事件与告警`
+            : '正负向双复验全部通过：业务正常且原风险已清除'
+        );
+      } else if (rep.error) {
+        onNotify(`正负向双复验未完全通过（存在采集异常）：${rep.error}`);
+      } else {
+        onNotify('正负向双复验完成：存在未通过检查项，请查看明细对比');
+      }
+    } catch (err: any) {
+      if (!mountedRef.current) return;
+      onNotify(err?.message || '触发修复后双复验失败');
+    } finally {
+      if (mountedRef.current) {
+        setVerifyingId('');
+      }
+    }
+  };
+
   const hasExtraFilters = Boolean(sourceFilter !== 'all' || serverFilter || searchQuery.trim());
 
   const resetFilters = () => {
@@ -727,6 +772,32 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                 <Radar size={10.5} style={{ marginRight: 3 }} />
                 关联巡检: {ap.patrol_record_id.slice(0, 8)}
               </button>
+            )}
+            {((ap.business_asset_ids && ap.business_asset_ids.length > 0) ||
+              (ap.business_event_ids && ap.business_event_ids.length > 0) ||
+              (ap.attack_chain_ids && ap.attack_chain_ids.length > 0)) && (
+              <span className="tag-chip teal" style={{ fontSize: 11 }}>
+                <ShieldCheck size={10.5} style={{ marginRight: 3 }} />
+                业务安全修复联动
+              </span>
+            )}
+            {ap.dual_verification && (
+              <span
+                className={`tag-chip ${
+                  ap.dual_verification.status === 'passed'
+                    ? 'teal'
+                    : ap.dual_verification.status === 'partial'
+                    ? 'amber'
+                    : 'danger'
+                }`}
+                style={{ fontSize: 11 }}
+              >
+                {ap.dual_verification.status === 'passed'
+                  ? '双复验通过'
+                  : ap.dual_verification.status === 'partial'
+                  ? '双复验部分通过'
+                  : '双复验未通过'}
+              </span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1074,24 +1145,212 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
             </div>
           ) : (
             <div className="mcp-plan-terminal-footer">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <strong>{statusMeta.label}</strong>
-                {planElapsedText ? (
-                  <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                    总耗时 {planElapsedText}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <strong>{statusMeta.label}</strong>
+                  {planElapsedText ? (
+                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                      总耗时 {planElapsedText}
+                    </span>
+                  ) : null}
+                  {ap.resolved_at && (
+                    <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                      {new Date(ap.resolved_at).toLocaleString('zh-CN')}
+                    </span>
+                  )}
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    · 外部 AI 可通过 get_approval_status(&quot;{ap.id}&quot;) 或 wait_for_approval 读取每步结果
                   </span>
-                ) : null}
-                {ap.resolved_at && (
-                  <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                    {new Date(ap.resolved_at).toLocaleString('zh-CN')}
-                  </span>
+                </div>
+                {(ap.status === 'completed' ||
+                  ap.status === 'approved' ||
+                  ap.status === 'partial_failed') && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-teal"
+                    disabled={Boolean(verifyingId)}
+                    onClick={() => void handleVerifyExternalApproval(ap)}
+                    title={
+                      ap.auto_resolve_on_pass
+                        ? '执行正负向双复验（双通过后自动闭环关联告警）'
+                        : '执行正向业务零误伤探测 + 负向原安全风险定向清除复验'
+                    }
+                  >
+                    {verifyingId === ap.id ? (
+                      <Loader2 size={12} className="spin-icon" />
+                    ) : (
+                      <ShieldCheck size={12} />
+                    )}
+                    {verifyingId === ap.id
+                      ? '双复验中...'
+                      : ap.dual_verification
+                      ? '重新双复验'
+                      : '修复后双复验'}
+                  </button>
                 )}
-                <span style={{ color: 'var(--text-muted)' }}>
-                  · 外部 AI 可通过 get_approval_status(&quot;{ap.id}&quot;) 或 wait_for_approval 读取每步结果
-                </span>
               </div>
               {ap.execution_error && (
                 <div style={{ color: 'var(--danger-text)', marginTop: 4 }}>{ap.execution_error}</div>
+              )}
+
+              {ap.dual_verification && (
+                <div
+                  className={`dual-verify-inline-box status-${ap.dual_verification.status}`}
+                  style={{ marginTop: 10 }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12.5 }}>修复后正负向双复验报告</strong>
+                      <span
+                        className={`tag-chip ${
+                          ap.dual_verification.positive_passed ? 'teal' : 'danger'
+                        }`}
+                        style={{ fontSize: 10.5 }}
+                      >
+                        正向业务：{ap.dual_verification.positive_passed ? '零误伤通过' : '发现异常'}
+                      </span>
+                      <span
+                        className={`tag-chip ${
+                          ap.dual_verification.negative_passed ? 'teal' : 'danger'
+                        }`}
+                        style={{ fontSize: 10.5 }}
+                      >
+                        负向加固：{ap.dual_verification.negative_passed ? '风险已清除' : '仍有残留'}
+                      </span>
+                      {ap.dual_verification.auto_resolved_events &&
+                        ap.dual_verification.auto_resolved_events.length > 0 && (
+                          <span className="tag-chip teal" style={{ fontSize: 10.5 }}>
+                            已自动闭环 {ap.dual_verification.auto_resolved_events.length} 条告警
+                          </span>
+                        )}
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        {ap.dual_verification.duration_ms}ms ·{' '}
+                        {new Date(ap.dual_verification.completed_at).toLocaleString('zh-CN')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() =>
+                        setExpandedVerifyIds((prev) => ({ ...prev, [ap.id]: !prev[ap.id] }))
+                      }
+                    >
+                      {expandedVerifyIds[ap.id] ? '收起明细' : '展开明细'}
+                    </button>
+                  </div>
+
+                  {ap.dual_verification.error && (
+                    <div
+                      className="text-danger"
+                      style={{ fontSize: 12, marginTop: 6, fontWeight: 500 }}
+                    >
+                      采集/复验异常：{ap.dual_verification.error}
+                    </div>
+                  )}
+
+                  {(ap.dual_verification.before_summary || ap.dual_verification.after_summary) && (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--text-secondary)',
+                        marginTop: 6,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2,
+                      }}
+                    >
+                      {ap.dual_verification.before_summary && (
+                        <div>修复前：{ap.dual_verification.before_summary}</div>
+                      )}
+                      {ap.dual_verification.after_summary && (
+                        <div>修复后：{ap.dual_verification.after_summary}</div>
+                      )}
+                    </div>
+                  )}
+
+                  {expandedVerifyIds[ap.id] && (
+                    <div className="dual-verify-check-grid" style={{ marginTop: 8 }}>
+                      <div>
+                        <div className="dual-verify-col-title">
+                          正向验证（业务零误伤 · {ap.dual_verification.positive_checks?.length || 0} 项）
+                        </div>
+                        {(ap.dual_verification.positive_checks || []).map((ck, ci) => (
+                          <div key={`p-${ci}`} className="dual-verify-item">
+                            <span
+                              className={`tag-chip ${ck.passed ? 'teal' : 'danger'}`}
+                              style={{ fontSize: 10 }}
+                            >
+                              {ck.passed ? '通过' : '失败'}
+                            </span>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontSize: 12, fontWeight: 500 }}>
+                                {ck.title}{' '}
+                                <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                                  ({ck.target})
+                                </span>
+                              </div>
+                              {ck.detail && (
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  {ck.detail}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div>
+                        <div className="dual-verify-col-title">
+                          负向验证（漏洞/风险已阻断 · {ap.dual_verification.negative_checks?.length || 0} 项）
+                        </div>
+                        {(ap.dual_verification.negative_checks || []).map((ck, ci) => (
+                          <div key={`n-${ci}`} className="dual-verify-item">
+                            <span
+                              className={`tag-chip ${ck.passed ? 'teal' : 'danger'}`}
+                              style={{ fontSize: 10 }}
+                            >
+                              {ck.passed ? '已清除' : '未清除'}
+                            </span>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontSize: 12, fontWeight: 500 }}>
+                                {ck.title}{' '}
+                                <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                                  ({ck.target})
+                                </span>
+                              </div>
+                              {(ck.before_state || ck.after_state) && (
+                                <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                  {ck.before_state || '—'} → {ck.after_state || '—'}
+                                </div>
+                              )}
+                              {ck.detail && (
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  {ck.detail}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}

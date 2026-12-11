@@ -623,10 +623,27 @@ type ExternalApproval struct {
 	ExecutionOut    string                 `json:"execution_out,omitempty"`
 	ExecutionError  string                 `json:"execution_error,omitempty"`
 	DurationMs      int64                  `json:"duration_ms,omitempty"`
-	WebhookNotified bool                   `json:"webhook_notified,omitempty"`
-	CreatedAt       time.Time              `json:"created_at"`
-	StartedAt       *time.Time             `json:"started_at,omitempty"`
-	ResolvedAt      *time.Time             `json:"resolved_at,omitempty"`
+	WebhookNotified     bool                    `json:"webhook_notified,omitempty"`
+	BusinessAssetIDs    []string                `json:"business_asset_ids,omitempty"`
+	BusinessEventIDs    []string                `json:"business_event_ids,omitempty"`
+	AttackChainIDs      []string                `json:"attack_chain_ids,omitempty"`
+	AllowedServerIDs    []string                `json:"allowed_server_ids,omitempty"`
+	AutoVerifyAfterExec *bool                   `json:"auto_verify_after_exec,omitempty"`
+	AutoResolveOnPass   bool                    `json:"auto_resolve_on_pass,omitempty"`
+	DualVerification    *DualVerificationReport `json:"dual_verification,omitempty"`
+	CreatedAt           time.Time               `json:"created_at"`
+	StartedAt           *time.Time              `json:"started_at,omitempty"`
+	ResolvedAt          *time.Time              `json:"resolved_at,omitempty"`
+}
+
+// IsExternalApprovalVerifiable reports whether an external change plan has executed and is eligible for post-remediation dual verification.
+func IsExternalApprovalVerifiable(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "partial_failed":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsExternalApprovalTerminal reports whether an external change plan has reached an immutable final state.
@@ -1556,6 +1573,18 @@ func cloneExternalApproval(ap ExternalApproval) ExternalApproval {
 	cp := ap
 	cp.ServerIDs = slices.Clone(ap.ServerIDs)
 	cp.ServerNames = slices.Clone(ap.ServerNames)
+	cp.BusinessAssetIDs = slices.Clone(ap.BusinessAssetIDs)
+	cp.BusinessEventIDs = slices.Clone(ap.BusinessEventIDs)
+	cp.AttackChainIDs = slices.Clone(ap.AttackChainIDs)
+	cp.AllowedServerIDs = slices.Clone(ap.AllowedServerIDs)
+	if ap.AutoVerifyAfterExec != nil {
+		b := *ap.AutoVerifyAfterExec
+		cp.AutoVerifyAfterExec = &b
+	}
+	if ap.DualVerification != nil {
+		dv := cloneDualVerificationReport(*ap.DualVerification)
+		cp.DualVerification = &dv
+	}
 	if ap.Steps != nil {
 		cp.Steps = make([]ExternalApprovalStep, len(ap.Steps))
 		for i, st := range ap.Steps {
