@@ -38,6 +38,7 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 	pendingExtPatrols, _ := s.cfg.Store.CountExternalPending()
 	pendingExtApprovals, runningExtApprovals, pendingSessionApprovals := s.cfg.Store.CountApprovalSummary()
 	vulnUnreadHigh := s.cfg.Store.CountUnreadHighVulns()
+	newapiActiveAlerts, newapiUndiscovered := s.cfg.Store.CountNewAPIBadge()
 	runningAISessions := 0
 	if s.cfg.AI != nil {
 		runningAISessions = s.cfg.AI.CountActiveSessionRuns()
@@ -58,6 +59,8 @@ func (s *Server) handleWorkspaceBootstrap(w http.ResponseWriter, r *http.Request
 		"pending_session_approvals":  pendingSessionApprovals,
 		"pending_approvals_total":    pendingExtApprovals + pendingSessionApprovals,
 		"vuln_unread_high":           vulnUnreadHigh,
+		"newapi_active_alerts":       newapiActiveAlerts,
+		"newapi_undiscovered":        newapiUndiscovered,
 		"running_ai_sessions":        runningAISessions,
 	})
 }

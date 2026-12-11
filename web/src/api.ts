@@ -76,6 +76,15 @@ import type {
   QQBotSettingsView,
   QQBotTarget,
   QQBotTargetType,
+  NewAPIDiscoveredCandidate,
+  NewAPIInstanceDetailResponse,
+  NewAPIInstanceMutationPayload,
+  NewAPIInstanceSnapshot,
+  NewAPIInstanceView,
+  NewAPIOverviewResponse,
+  NewAPIPolicyUpdatePayload,
+  NewAPIRuntimeStatus,
+  NewAPISettingsView,
   WorkspaceBootstrapResponse,
 } from './types';
 
@@ -1612,4 +1621,92 @@ export const api = {
     requestJSON<{ ok: boolean }>('POST', '/api/notifications/qqbot/clear-logs', {
       include_discovered,
     }),
+
+  // 7x24 NewAPI Attack & Security Monitor
+  getNewAPIOverview: () =>
+    requestJSON<NewAPIOverviewResponse>('GET', '/api/newapi/overview'),
+
+  getNewAPIInstanceDetail: (id: string) =>
+    requestJSON<NewAPIInstanceDetailResponse>(
+      'GET',
+      `/api/newapi/instances/${encodeURIComponent(id)}`
+    ),
+
+  discoverNewAPI: (server_ids: string[] = []) =>
+    requestJSON<{
+      ok: boolean;
+      discoveries: NewAPIDiscoveredCandidate[];
+      runtime: NewAPIRuntimeStatus;
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('POST', '/api/newapi/discover', { server_ids }),
+
+  ignoreNewAPIDiscovery: (key: string) =>
+    requestJSON<{
+      ok: boolean;
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('POST', '/api/newapi/discover/ignore', { key }),
+
+  restoreNewAPIDiscoveries: () =>
+    requestJSON<{ ok: boolean }>('POST', '/api/newapi/discover/restore', {}),
+
+  upsertNewAPIInstance: (payload: NewAPIInstanceMutationPayload) =>
+    requestJSON<{
+      ok: boolean;
+      instance: NewAPIInstanceView;
+      snapshot?: NewAPIInstanceSnapshot;
+      settings: NewAPISettingsView;
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('POST', '/api/newapi/instances', payload),
+
+  deleteNewAPIInstance: (id: string) =>
+    requestJSON<{
+      ok: boolean;
+      settings: NewAPISettingsView;
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('DELETE', `/api/newapi/instances/${encodeURIComponent(id)}`),
+
+  inspectNewAPI: (instance_id = '', force_admin_api = true) =>
+    requestJSON<{
+      ok: boolean;
+      snapshot?: NewAPIInstanceSnapshot;
+      snapshots?: NewAPIInstanceSnapshot[];
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('POST', '/api/newapi/inspect', { instance_id, force_admin_api }),
+
+  updateNewAPIPolicy: (payload: NewAPIPolicyUpdatePayload) =>
+    requestJSON<{
+      ok: boolean;
+      settings: NewAPISettingsView;
+      runtime: NewAPIRuntimeStatus;
+    }>('PUT', '/api/newapi/policy', payload),
+
+  addNewAPIWhitelist: (ip: string, instance_id = '') =>
+    requestJSON<{
+      ok: boolean;
+      settings: NewAPISettingsView;
+    }>('POST', '/api/newapi/whitelist', { ip, instance_id }),
+
+  updateNewAPIEventStatus: (id: string, status: 'acknowledged' | 'resolved') =>
+    requestJSON<{
+      ok: boolean;
+      newapi_active_alerts: number;
+      newapi_undiscovered: number;
+    }>('POST', '/api/newapi/events/status', { id, status }),
+
+  clearResolvedNewAPIEvents: (instance_id = '') =>
+    requestJSON<{ ok: boolean; removed: number }>('POST', '/api/newapi/events/clear-resolved', {
+      instance_id,
+    }),
+
+  testNewAPIWebhook: (payload: {
+    custom_webhook_url?: string;
+    reuse_monitor_webhook?: boolean;
+    reuse_ai_patrol_webhook?: boolean;
+  }) =>
+    requestJSON<{ ok: boolean; message?: string }>('POST', '/api/newapi/test-webhook', payload),
 };

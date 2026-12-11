@@ -2031,7 +2031,7 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 		// - Never auto-resolve enabled ManualResolve discrete event alerts (must be closed manually)!
 		for idx := range mon.Alerts {
 			al := &mon.Alerts[idx]
-			if al.ServerID != srvCfg.ID || al.Status == AlertStatusResolved {
+			if al.ServerID != srvCfg.ID || al.Status == AlertStatusResolved || strings.HasPrefix(al.RuleKind, "newapi_") {
 				continue
 			}
 			if _, stillBreached := activeBreachMap[al.DedupKey]; stillBreached {
@@ -2476,7 +2476,7 @@ func (s *Store) UpdateMonitorPolicy(settings MonitorSettings, rules []MonitorAle
 		affectedHealthServers := make(map[string]bool)
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if al.Status != AlertStatusResolved && !activeKinds[al.RuleKind] {
+			if al.Status != AlertStatusResolved && !strings.HasPrefix(al.RuleKind, "newapi_") && !activeKinds[al.RuleKind] {
 				al.Status = AlertStatusResolved
 				al.ResolvedAt = &now
 				al.LastSeenAt = now
@@ -2561,6 +2561,7 @@ func (s *Store) AcknowledgeMonitorAlert(alertID, clientIP string) (*MonitorAlert
 				now := time.Now().UTC()
 				al.Status = AlertStatusAcknowledged
 				al.AcknowledgedAt = &now
+				s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusAcknowledged, now)
 				recomputeSnapshotHealthLocked(s.monitorRT, al.ServerID, nil)
 				s.dirtyMonitor = true
 				s.appendAuditRuntimeLocked("monitor.alert_ack", al.ServerName, al.Title, clientIP, true)
@@ -2608,6 +2609,7 @@ func (s *Store) AcknowledgeMonitorAlertsBulk(alertIDs []string, serverID, client
 		}
 		al.Status = AlertStatusAcknowledged
 		al.AcknowledgedAt = &now
+		s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusAcknowledged, now)
 		affectedServers[al.ServerID] = true
 		acked++
 	}
@@ -2652,6 +2654,7 @@ func (s *Store) ResolveMonitorAlert(alertID, clientIP string) (*MonitorAlert, er
 				al.Status = AlertStatusResolved
 				al.ResolvedAt = &now
 				al.LastSeenAt = now
+				s.mirrorAlertStatusToNewAPILocked(al.DedupKey, AlertStatusResolved, now)
 				delete(s.monitorRT.BreachStreaks, al.DedupKey)
 
 				if al.ManualResolve || IsRuleKindManualResolve(al.RuleKind) {

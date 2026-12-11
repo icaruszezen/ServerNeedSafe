@@ -90,6 +90,9 @@ func buildRuleCategoryIndex() map[string]string {
 
 // RuleCategoryForKind returns the canonical category key for a monitoring rule kind.
 func RuleCategoryForKind(kind string) string {
+	if strings.HasPrefix(kind, "newapi_") {
+		return "newapi"
+	}
 	if cat, ok := ruleCategoryIndex[kind]; ok {
 		return cat
 	}
@@ -1924,6 +1927,78 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 				Description: "通过 chronyc makestep 或重启 timesyncd 校正时钟偏差",
 				Command:     "sudo chronyc -a makestep 2>/dev/null || sudo systemctl restart systemd-timesyncd",
 				Risk:        "mutating",
+			},
+		}
+
+	case "newapi_container_down", "newapi_container_restarting", "newapi_container_resource":
+		adv.Summary = "NewAPI 服务容器运行状态异常，需尽快核查容器退出码、OOM 记录与近期容器日志"
+		adv.RootCause = fallbackStr(al.Detail, "NewAPI 容器异常退出、被内核 OOM Killer 击杀或反复重启。")
+		adv.Steps = []string{
+			"检查容器退出码、OOMKilled 标记及最近 100 行标准错误日志",
+			"核查数据库连接池、Redis 连通性与容器内存上限配置",
+			"前往左侧「NewAPI 监控」查看容器运行趋势与关联攻击记录",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "查看 NewAPI 容器状态与最近日志",
+				Description: "只读检查容器健康状态、重启次数及近 100 行日志",
+				Command:     "docker ps -a --filter name=new-api --format 'table {{.Names}}\\t{{.Image}}\\t{{.State}}\\t{{.Status}}' && docker logs --tail 80 $(docker ps -aq --filter name=new-api | head -n1) 2>&1 | tail -n 80",
+				Risk:        "readonly",
+			},
+			{
+				Label:       "检查容器是否触发 OOMKilled",
+				Description: "查看容器退出码与 OOM 状态",
+				Command:     "docker inspect --format '{{.Name}} state={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} restarts={{.RestartCount}}' $(docker ps -aq --filter name=new-api | head -n1)",
+				Risk:        "readonly",
+			},
+		}
+
+	case "newapi_site_down", "newapi_site_slow", "newapi_tls_expiring":
+		adv.Summary = "NewAPI 对外站点可达性、响应延迟或 HTTPS 证书出现异常，请结合双视角（公网/回环）结果快速定位"
+		adv.RootCause = fallbackStr(al.Detail, "外部访问失败、反代/CDN 异常或 TLS 证书临近过期。")
+		adv.Steps = []string{
+			"在「NewAPI 监控」页面确认同机本地回环 (/api/status) 是否正常，以区分容器故障与反代/CDN 故障",
+			"核查 Nginx/Caddy 反代配置、上游超时设置及 TLS 证书自动续期任务",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "宿主机本地回环探测 NewAPI /api/status",
+				Description: "绕过外部反代直接测试本地 3000 端口响应",
+				Command:     "curl -sS -m 5 -w '\\nHTTP=%{http_code} TIME=%{time_total}s\\n' http://127.0.0.1:3000/api/status",
+				Risk:        "readonly",
+			},
+			{
+				Label:       "检查反代 Nginx/Caddy 最近错误日志",
+				Description: "排查 502/504 上游超时或证书加载报错",
+				Command:     "tail -n 60 /var/log/nginx/error.log 2>/dev/null || journalctl -u caddy -n 60 --no-pager 2>/dev/null",
+				Risk:        "readonly",
+			},
+		}
+
+	case "newapi_login_bruteforce", "newapi_apikey_bruteforce", "newapi_redemption_bruteforce",
+		"newapi_endpoint_abuse", "newapi_admin_probe", "newapi_vuln_scan",
+		"newapi_sensitive_port_attempt", "newapi_port_public_exposure",
+		"newapi_cc_traffic_spike", "newapi_gateway_5xx_spike",
+		"newapi_quota_burn_spike", "newapi_user_register_surge", "newapi_channel_abnormal":
+		adv.Summary = "检测到针对 NewAPI 的疑似攻击、暴力破解、敏感探测或异常业务消耗，请核实来源 IP 与证据后人工处置"
+		adv.RootCause = fallbackStr(al.Detail, "高频异常请求或敏感业务端口试探触发 NewAPI 安全防护规则。")
+		adv.Steps = []string{
+			"前往左侧「NewAPI 监控」查看脱敏日志证据、攻击源 IP 榜单与命中路径分布",
+			"先确认来源 IP 是否为自有业务/CDN 回源 IP（切勿误封 CDN 回源 IP），合法来源可一键加入白名单",
+			"确认恶意攻击源后，可在「NewAPI 监控」生成 ufw/iptables/Nginx 限流封禁命令并在终端核验执行",
+		}
+		adv.Commands = []AlertCommandSuggestion{
+			{
+				Label:       "查看监听端口与对外暴露情况",
+				Description: "检查 NewAPI 内部端口及数据库/Redis 是否意外绑定 0.0.0.0",
+				Command:     "ss -tulnp | grep -E ':(3000|3306|5432|6379|2375|8888|9000)\\b' || true",
+				Risk:        "readonly",
+			},
+			{
+				Label:       "统计最近反代或防火墙高频来源 IP",
+				Description: "只读查看实时连接数 Top 15 来源 IP",
+				Command:     "ss -ntu state established | awk 'NR>1 {print $5}' | sed 's/:[0-9]*$//' | sort | uniq -c | sort -nr | head -n 15",
+				Risk:        "readonly",
 			},
 		}
 
