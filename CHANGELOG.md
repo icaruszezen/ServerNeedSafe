@@ -3,6 +3,73 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.13.0 (2026-12-11)
+
+## 中文更新说明
+
+> 本版本将 NewAPI 监控升级为统一业务纵深安全平台，并新增漏洞实态去噪、修复复验、备份韧性、上线门禁和证书透明度等闭环能力。
+
+### ✨ 新功能与核心增强
+- 新增独立「NewAPI 监控」能力，支持自动发现与一键纳管、只读 Docker 容器巡检、外网与同机回环双视角 `/api/status` 可用性拨测、TLS/证书监测以及可配置的 19 条攻击检测规则；覆盖凭证爆破、接口滥用、后台探测、敏感端口暴露、CC/DoS 洪峰和可选业务额度监控，并统一接入告警中心、Webhook 和 QQBot。（#47）
+- 将 NewAPI 专项升级为统一「业务监控」工作台，内置 NewAPI、公网 Web/API、私有管理面、CMS/边缘站、内网穿透/组网、数据库/内部基础和退役资产共 7 类模板，支持主服务器与 FRP/OpenWrt 等多对端节点绑定及 6 级敏感度隔离；启动和导入旧备份时会自动迁移原有 NewAPI 配置与运行状态。（#49）
+- 新增三层纵深巡检：主机边界与权限基线、业务专项黑盒及白盒巡检、跨层攻击链合成；自动串联 SSRF、权限倒挂提权、网关绕过、源站绕过和 Docker 防火墙绕过等攻击链，并输出爆炸半径和最优阻断点。（#49）
+- 新增漏洞实态可利用性评估，复用主机/业务巡检中的发行版、包版本、Nginx 模块和 WordPress 组件信息，支持 Debian/Ubuntu 安全回移识别及 `exploitable_now`、`mitigated_internal`、`scheduled_upgrade`、`not_affected` 和 `unknown` 分级，并提供只推送真实受影响漏洞的降噪选项。（#51）
+- 新增修复后正负向双复验及上线前只读安全门禁：可按业务、主机、事件、攻击链或审批单触发，支持标准/严格模式，并在全部通过时自动闭环关联事件和告警。（#51）
+- 新增数据备份韧性专项监控，可登记宿主机或独立备份机任务，检查目录、文件龄期、体积突降、归档完整性、恢复演练周期及只读数据库备份权限，并支持恢复演练登记和告警同步。（#51）
+- 补强 Phase 2 主机及虚拟组网巡检，包括云元数据 IMDSv1、出网封禁、WireGuard `AllowedIPs`、Linux 策略路由、Traefik/Caddy 细粒度网关审计，以及 `TRUSTED_PROXIES` 与反代/Docker 网桥的跨层对账。（#51）
+- 新增可选、默认关闭的外部证书透明度（CT）日志监控，通过全局代理低频查询 `crt.sh`，发现未登记影子子域名和近期异常新签发证书，并支持合法子域名白名单。（#51）
+
+### 🔒 安全与权限加固
+- NewAPI 和统一业务巡检均采用只读远端采集、低优先级、超时和日志截断保护；主动探测严格限于已登记资产，支持 QPS 封顶、加白 Header 和外部探测节点，并不会后台自动封禁 IP。（#47 #49）
+- 强化日志证据脱敏，隐藏 `sk-...`、`Bearer ...` 和 `password=...` 等敏感信息；支持全局及实例级 IP/CIDR 白名单，并识别内网与 CDN 防止误封。（#47）
+- 漏洞告警与修复通知会突出 `[真实可打穿]` 结果；业务巡检、备份韧性和真实可利用漏洞只会同步到当前授权范围，并支持优先推送到告警中心、Webhook 和 QQBot。（#51）
+- MCP 新增统一业务只读工具与资源，包括总览、资产详情、攻击链、主动巡检、修复后双复验和上线前门禁，并继续遵循多租户服务器范围与 Token 授权边界。（#49 #51）
+
+### 🐛 问题修复与稳定性提升
+- 修复业务告警被主机巡检或静默策略误清除的问题，确保 `biz_*`、`newapi_*` 和外部资产告警不会与主机告警生命周期混淆；也修正了纯外部资产空 `ServerID` 的告警统计。（#50）
+- 修复快路径、SSH 短暂断线或站点不可达时慢路径巡检快照丢失问题，保留网关审计、主动变异、CMS/隧道、弱 TLS、HTTP 80 和 NewAPI 业务快照，并仅清除本轮实际评估过的规则告警。（#50）
+- 加强巡检调度并发保护、定向发现合并、指定服务器巡检主机基线联动以及业务 Webhook 测试；同时收紧 MCP 作用域隔离并修正前端表单和状态交互。（#50）
+- 补齐 NewAPI 规则启用校验、慢路径 TLS/HTTP 棧检测、额度告警基线、站点不可达降载和业务告警缓存等边界处理，减少误报、漏报和重复告警。（#50）
+
+---
+
+## English Release Notes
+
+> This release evolves NewAPI monitoring into a unified business defense-in-depth platform and adds real-world vulnerability filtering, remediation verification, backup resilience, pre-flight gating, and certificate-transparency monitoring.
+
+### ✨ New Features & Highlights
+- Added a dedicated NewAPI Monitor with automatic discovery and onboarding, read-only Docker inspection, dual external/loopback `/api/status` probing, TLS and certificate monitoring, and 19 configurable attack-detection rules covering credential brute force, API abuse, admin probing, exposed sensitive ports, traffic floods, and optional business-level quota monitoring. Findings integrate with the Alert Center, Webhooks, and QQBot. (#47)
+- Elevated NewAPI monitoring into a unified Business Monitor workspace with 7 asset templates: NewAPI, public Web/API, private admin panels, CMS/edge sites, tunnels/networking, databases/internal infrastructure, and retired assets. It supports primary-server and multi-peer bindings, sensitivity isolation, and lossless migration of existing NewAPI settings and runtime state. (#49)
+- Added three monitoring layers: host boundary and privilege posture, application-level inside/outside testing, and cross-layer attack-chain synthesis. The engine connects SSRF-to-internal networks, privilege reversals, gateway bypass, origin exposure, and Docker firewall bypass scenarios, with blast-radius and choke-point recommendations. (#49)
+- Added real-world vulnerability exploitability assessment, reusing OS, package, Nginx-module, and WordPress-component facts collected during host and business inspections. It distinguishes `exploitable_now`, `mitigated_internal`, `scheduled_upgrade`, `not_affected`, and `unknown`, with distro-aware Debian/Ubuntu range matching and optional notifications only for affected advisories. (#51)
+- Added positive-and-negative remediation verification and a read-only pre-flight security gate. Operators can verify assets, hosts, events, attack chains, or approvals in standard or strict mode, and automatically resolve linked events and alerts only after all checks pass. (#51)
+- Added backup resilience monitoring for host or independent backup servers, covering directory presence, backup age, size anomalies, archive integrity, restore-drill schedules, and read-only database backup permissions, with drill recording and Alert Center synchronization. (#51)
+- Extended Phase 2 host and virtual-network auditing with cloud IMDSv1 exposure, egress restrictions, WireGuard `AllowedIPs`, Linux policy-routing anomalies, finer Traefik/Caddy gateway parsing, and `TRUSTED_PROXIES` alignment with reverse proxies and Docker bridge CIDRs. (#51)
+- Added optional, default-off Certificate Transparency monitoring through `crt.sh`, reusing the global HTTP proxy to discover unregistered shadow subdomains and recently issued certificates, with configurable legitimate-subdomain allowlists. (#51)
+
+### 🔒 Security & Hardening
+- NewAPI and business inspections use bounded, low-priority, read-only remote collection with SSH reuse and explicit timeouts; active probes are restricted to registered assets, optional allowlists and QPS limits, and never automatically block IP addresses. (#47 #49)
+- Strengthened evidence sanitization to mask `sk-...`, `Bearer ...`, and `password=...` secrets, with global and per-instance IP/CIDR allowlists and internal/CDN-aware false-positive protection. (#47)
+- Vulnerability notifications and remediation actions now prioritize `[real exploitable]` findings, while business, backup, and vulnerable-component alerts remain scoped to authorized servers and synchronize with the Alert Center, Webhooks, and QQBot. (#51)
+- Added MCP tools and resources for business overview/detail, attack-chain listing, inspection, dual verification, and pre-flight gates, with strict server-scope and token authorization boundaries. (#49 #51)
+
+### 🐛 Bug Fixes & Reliability
+- Prevented business alerts from being cleared by host-monitor sweeps or silence-policy updates, preserving `biz_*`, `newapi_*`, and external-domain alerts with no misleading server ID. (#50)
+- Preserved slow-tier snapshots during fast-only sweeps, transient SSH outages, and unreachable sites, retaining gateway, mutation, CMS/tunnel, weak-TLS, HTTP-80, and NewAPI findings instead of invalidating them. (#50)
+- Added scheduler re-entry protection, server-scoped discovery merging, linked host-baseline inspection for targeted assets, business Webhook testing, and stricter MCP tenant isolation; also corrected affected frontend forms and state transitions. (#50)
+- Completed NewAPI rule gating and slow-tier TLS/HTTP validation, improved quota baselines and unreachable-site handling, and reduced duplicate business alerts and false state transitions. (#50)
+
+---
+
+### Included Changes / 包含的变更
+
+- #47 feat(newapi): 新增 NewAPI 安全监控与攻击检测专属页面 (@icaruszezen)
+- #49 feat(business): upgrade NewAPI Monitor into unified Business & Defense-in-Depth Security Monitor (@icaruszezen)
+- #50 fix(business): harden business & NewAPI security monitoring after PR #47/#49 review (@icaruszezen)
+- #51 feat(business): 业务安全纵深监控第二期（漏洞实态去噪、正负向双复验、备份韧性与纵深补强） (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.12.1...v2.13.0
+
 ## v2.12.1 (2026-12-09)
 
 ## 中文更新说明
