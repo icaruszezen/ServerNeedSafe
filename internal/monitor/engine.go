@@ -1226,6 +1226,52 @@ func (e *Engine) TestNewAPIWebhook(
 	reuseAIPatrol bool,
 	clientIP string,
 ) error {
+	return e.testDomainWebhook(
+		ctx,
+		customWebhookURL,
+		reuseMonitorWebhook,
+		reuseAIPatrol,
+		clientIP,
+		"newapi_test",
+		"NewAPI 安全监控连通性测试",
+		"[NewAPI] 安全攻击监控 Webhook 连通性测试",
+		"如果您收到此消息，说明 NewAPI 攻击告警与站点异常通知链路已就绪",
+		"ServerNeedSafe · NewAPI 安全监控测试推送",
+		"newapi.webhook_test",
+	)
+}
+
+// TestBusinessWebhook sends a synthetic test notification across Business Security Monitor's configured webhook targets.
+func (e *Engine) TestBusinessWebhook(
+	ctx context.Context,
+	customWebhookURL string,
+	reuseMonitorWebhook bool,
+	reuseAIPatrol bool,
+	clientIP string,
+) error {
+	return e.testDomainWebhook(
+		ctx,
+		customWebhookURL,
+		reuseMonitorWebhook,
+		reuseAIPatrol,
+		clientIP,
+		"biz_test",
+		"业务安全纵深监控连通性测试",
+		"[业务监控] 业务与纵深安全监控 Webhook 连通性测试",
+		"如果您收到此消息，说明业务安全事件、主机纵深边界与跨层攻击链通知链路已就绪",
+		"ServerNeedSafe · 业务安全纵深监控测试推送",
+		"business.webhook_test",
+	)
+}
+
+func (e *Engine) testDomainWebhook(
+	ctx context.Context,
+	customWebhookURL string,
+	reuseMonitorWebhook bool,
+	reuseAIPatrol bool,
+	clientIP string,
+	ruleKind, ruleName, alertTitle, alertDetail, pushTitle, auditAction string,
+) error {
 	var urls []string
 	if u := strings.TrimSpace(customWebhookURL); u != "" {
 		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
@@ -1250,17 +1296,17 @@ func (e *Engine) TestNewAPIWebhook(
 
 	sample := []vault.MonitorAlert{
 		{
-			RuleKind:   "newapi_test",
-			RuleName:   "NewAPI 安全监控连通性测试",
+			RuleKind:   ruleKind,
+			RuleName:   ruleName,
 			Severity:   vault.SeverityInfo,
 			Status:     vault.AlertStatusFiring,
-			Title:      "[NewAPI] 安全攻击监控 Webhook 连通性测试",
-			Detail:     "如果您收到此消息，说明 NewAPI 攻击告警与站点异常通知链路已就绪",
+			Title:      alertTitle,
+			Detail:     alertDetail,
 			MetricText: "OK",
 		},
 	}
-	title, summaryText, markdownText, _ := formatAlertNotificationBodies(sample, nil)
-	title = "ServerNeedSafe · NewAPI 安全监控测试推送"
+	_, summaryText, markdownText, _ := formatAlertNotificationBodies(sample, nil)
+	title := pushTitle
 
 	var errs []string
 	for _, u := range urls {
@@ -1282,12 +1328,12 @@ func (e *Engine) TestNewAPIWebhook(
 	if len(errs) > 0 {
 		errMsg := strings.Join(errs, "；")
 		if e.store != nil {
-			e.store.RecordAudit("newapi.webhook_test", "webhook", "测试推送失败: "+errMsg, clientIP, false)
+			e.store.RecordAudit(auditAction, "webhook", "测试推送失败: "+errMsg, clientIP, false)
 		}
 		return errors.New(errMsg)
 	}
 	if e.store != nil {
-		e.store.RecordAudit("newapi.webhook_test", "webhook", "NewAPI 安全监控 Webhook 测试推送成功", clientIP, true)
+		e.store.RecordAudit(auditAction, "webhook", ruleName+"推送成功", clientIP, true)
 	}
 	return nil
 }

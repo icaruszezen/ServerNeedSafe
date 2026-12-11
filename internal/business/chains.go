@@ -2,6 +2,7 @@ package business
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,6 +42,11 @@ func SynthesizeAttackChains(
 	for sid, hsnap := range hostSnaps {
 		if hsnap == nil || !hsnap.Reachable {
 			continue
+		}
+		if len(srvByID) > 0 {
+			if _, exists := srvByID[sid]; !exists {
+				continue
+			}
 		}
 		hasOSINTLeak := hsnap.Blackhole443.Status == "leaked"
 		osintEvidence := hsnap.Blackhole443.Detail
@@ -133,6 +139,11 @@ func SynthesizeAttackChains(
 		if hsnap == nil || !hsnap.Reachable || len(hsnap.PrivilegeInversions) == 0 {
 			continue
 		}
+		if len(srvByID) > 0 {
+			if _, exists := srvByID[sid]; !exists {
+				continue
+			}
+		}
 		if !hsnap.SSRFRisk.HasPublicWebExposure && len(assetsByServer[sid]) == 0 {
 			continue
 		}
@@ -144,12 +155,28 @@ func SynthesizeAttackChains(
 			}
 		}
 		topPI := hsnap.PrivilegeInversions[0]
+		hasCriticalPI := false
+		for _, pi := range hsnap.PrivilegeInversions {
+			if pi.Severity == "critical" || pi.WritableByNonRoot {
+				topPI = pi
+				hasCriticalPI = true
+				break
+			}
+		}
+		chainSev := vault.SeverityWarning
+		chainConf := "medium"
+		chainTitle := fmt.Sprintf("[%s] 公网 Web 低权 → 敏感配置权限倒挂泄露链", hsnap.ServerName)
+		if hasCriticalPI {
+			chainSev = vault.SeverityCritical
+			chainConf = "high"
+			chainTitle = fmt.Sprintf("[%s] 公网 Web 低权 → 权限倒挂秒提 Root 攻击链", hsnap.ServerName)
+		}
 		chains = append(chains, vault.AttackChainFinding{
 			ID:          "chain-web-privinv-" + sid,
 			ChainType:   "web_priv_inversion_root",
-			Title:       fmt.Sprintf("[%s] 公网 Web 低权 → 权限倒挂秒提 Root 攻击链", hsnap.ServerName),
-			Severity:    vault.SeverityCritical,
-			Confidence:  "high",
+			Title:       chainTitle,
+			Severity:    chainSev,
+			Confidence:  chainConf,
 			BlastRadius: "整台宿主机 Root 失陷并横向波及同集群其他节点",
 			ChokePoint:  "立即消除权限倒挂（程序与配置归属 root:root 0640 + 非特权守护进程降权独立账号 + systemd 沙箱）",
 			RemediationSteps: []string{
@@ -344,6 +371,11 @@ func SynthesizeAttackChains(
 		if hsnap == nil || !hsnap.Reachable {
 			continue
 		}
+		if len(srvByID) > 0 {
+			if _, exists := srvByID[sid]; !exists {
+				continue
+			}
+		}
 		var bypassedDBs []string
 		var ports []int
 		for _, nb := range hsnap.NetworkBoundary {
@@ -391,6 +423,13 @@ func SynthesizeAttackChains(
 			UpdatedAt:  now,
 		})
 	}
+
+	sort.Slice(chains, func(i, j int) bool {
+		if chains[i].Severity != chains[j].Severity {
+			return chains[i].Severity == vault.SeverityCritical
+		}
+		return chains[i].ID < chains[j].ID
+	})
 
 	// Convert synthesized chains into BusinessSecurityEvents so they sync to AlertCenter + Webhook + QQBot!
 	var chainEvents []vault.BusinessSecurityEvent

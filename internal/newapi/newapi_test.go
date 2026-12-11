@@ -419,3 +419,48 @@ LP=tcp|127.0.0.1:3000|users:(("new-api",pid=100))
 		t.Fatalf("expected ResolveMonitorAlert to mirror resolved status back into NewAPI events")
 	}
 }
+
+func TestRegression_NewAPIPrivateBind_SSHUnavailableFault_SingleTopup(t *testing.T) {
+	// 1. Private/Docker/Tailscale bind addresses must NOT be classified as public exposure
+	for _, priv := range []string{"127.0.0.1", "172.17.0.1", "10.0.0.8", "192.168.1.50", "100.100.5.6", "127.0.0.53%lo"} {
+		if isPublicBindAddr(priv) {
+			t.Fatalf("expected %s to NOT be classified as public bind addr", priv)
+		}
+	}
+	for _, pub := range []string{"0.0.0.0", "::", "*", "203.0.113.10"} {
+		if !isPublicBindAddr(pub) {
+			t.Fatalf("expected %s to be classified as public bind addr", pub)
+		}
+	}
+
+	// 2. SSH failure (hostRes == nil) must NOT classify a healthy external site as container_down
+	inst := vault.NewAPIInstance{
+		ID:            "na-ssh-err",
+		Name:          "NewAPI",
+		ServerID:      "srv-1",
+		Enabled:       true,
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		SiteURL:       "https://ai.example.com",
+	}
+	cfg := vault.DefaultNewAPISettings()
+	now := time.Now().UTC()
+	siteOK := vault.NewAPISiteProbeStatus{Configured: true, Reachable: true, StatusCode: 200, APIStatusOK: true, HomepageOK: true, LatencyMs: 45}
+	snap, pt, _ := EvaluateInspection(inst, vault.ServerConfig{ID: "srv-1", Name: "S1"}, cfg, nil, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 10, 50, now)
+	if snap.FaultDomain == vault.NewAPIFaultContainerDown || !pt.ContainerOK {
+		t.Fatalf("SSH failure (hostRes==nil) must not falsely report container_down, got fault=%s ctrOK=%v", snap.FaultDomain, pt.ContainerOK)
+	}
+
+	// 3. Single normal HTTP 200 POST /api/user/topup must NOT mark user as attacker or increment WindowAttackHits
+	hostRes := &HostInspectionResult{
+		Complete: true,
+		Container: vault.NewAPIContainerStatus{Found: true, Running: true, State: "running"},
+		AccessLogLines: []string{
+			`198.51.100.9 - - [11/Dec/2026:05:00:00 +0000] "POST /api/user/topup HTTP/1.1" 200 42 "-" "Mozilla/5.0"`,
+		},
+	}
+	snapTopup, _, _ := EvaluateInspection(inst, vault.ServerConfig{ID: "srv-1", Name: "S1"}, cfg, hostRes, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 10, 50, now)
+	if snapTopup.WindowAttackHits != 0 || len(snapTopup.TopAttackers) != 0 {
+		t.Fatalf("single legitimate HTTP 200 topup must not flag attacker, got hits=%d attackers=%+v", snapTopup.WindowAttackHits, snapTopup.TopAttackers)
+	}
+}

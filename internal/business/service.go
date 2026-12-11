@@ -55,6 +55,7 @@ type OverviewKPI struct {
 	AttackChainCount    int `json:"attack_chain_count"`
 	CriticalChainCount  int `json:"critical_chain_count"`
 	ActiveEvents        int `json:"active_events"`
+	FiringEvents        int `json:"firing_events"`
 	CriticalEvents      int `json:"critical_events"`
 	UndiscoveredCount   int `json:"undiscovered_count"`
 	UniqueAttackerIPs   int `json:"unique_attacker_ips"`
@@ -127,6 +128,7 @@ type Service struct {
 	started          bool
 	closed           bool
 	discovering      bool
+	sweepRunning     bool
 	stopCh           chan struct{}
 	wakeCh           chan struct{}
 	svcCtx           context.Context
@@ -313,6 +315,10 @@ func (s *Service) tickOnce() {
 	servers, _ := s.store.ListServers()
 
 	s.mu.Lock()
+	if s.sweepRunning {
+		s.mu.Unlock()
+		return
+	}
 	for _, a := range cfg.Assets {
 		if !a.Enabled {
 			continue
@@ -348,14 +354,20 @@ func (s *Service) tickOnce() {
 			dueHosts = append(dueHosts, srv)
 		}
 	}
-	s.mu.Unlock()
-
 	if len(dueAssets) == 0 && len(dueHosts) == 0 {
+		s.mu.Unlock()
 		return
 	}
+	s.sweepRunning = true
+	s.mu.Unlock()
 
 	// Bounded concurrency so we stay polite on SSH pools and remote hosts
 	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.sweepRunning = false
+			s.mu.Unlock()
+		}()
 		var wg sync.WaitGroup
 		sem := make(chan struct{}, 3)
 		postureRan := false
@@ -480,6 +492,15 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]va
 	now := time.Now().UTC()
 	snaps := s.store.GetLatestMonitorSnapshots()
 	candidates := DiscoverPassiveFromMonitorSnapshots(targets, snaps, now)
+	// When serverIDs is scoped, preserve existing discovered candidates from unaffected servers.
+	if len(filter) > 0 {
+		prevRT := s.store.GetBusinessRuntimeState()
+		for _, prev := range prevRT.Discoveries {
+			if !filter[prev.ServerID] {
+				candidates = append(candidates, prev)
+			}
+		}
+	}
 	var errMsgs []string
 
 	if s.scriptRunner != nil && len(targets) > 0 {
@@ -538,7 +559,7 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 	servers, _ := s.store.ListServers()
 	res := &InspectResult{}
 
-	// 1. Specific host audit
+	// 1. Specific host audit (also inspects enabled business assets hosted on this server)
 	if sid := strings.TrimSpace(opts.ServerID); sid != "" {
 		var target *vault.ServerView
 		for i := range servers {
@@ -550,12 +571,23 @@ func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*Inspect
 		if target == nil {
 			return nil, vault.ErrNotFound
 		}
-		hsnap, hErr := s.inspectHostInternal(ctx, *target)
-		if hErr != nil {
-			return nil, hErr
+		if opts.IncludeHostPosture {
+			hsnap, hErr := s.inspectHostInternal(ctx, *target)
+			if hErr != nil {
+				return nil, hErr
+			}
+			if hsnap != nil {
+				res.HostSnapshots = append(res.HostSnapshots, hsnap)
+			}
 		}
-		if hsnap != nil {
-			res.HostSnapshots = append(res.HostSnapshots, hsnap)
+		for _, a := range cfg.Assets {
+			if !a.Enabled || a.ServerID != sid {
+				continue
+			}
+			doActive := opts.IncludeActiveMutation && a.ActiveMutationProbe
+			if asnap, _ := s.inspectAssetInternal(ctx, a, opts.IncludeHostPosture, doActive, opts.ForceAdminAPI); asnap != nil {
+				res.AssetSnapshots = append(res.AssetSnapshots, asnap)
+			}
 		}
 		res.AttackChains = s.recomputeAndDispatchAttackChains()
 		return res, nil
@@ -787,6 +819,14 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 	snap, hostEvents := BuildHostDefenseSnapshot(srv, raw, blackhole, pubReach, pubVantage, hostedAssets, durationMs, now)
 	snap.SkippedHeavy = skipHeavy
 
+	// Preserve previous webroot IOC findings when heavy filesystem scan was shed due to host CPU overload.
+	if skipHeavy {
+		prevRT := s.store.GetBusinessRuntimeState()
+		if prevHost := prevRT.HostSnapshots[srv.ID]; prevHost != nil && len(prevHost.WebrootFindings) > 0 {
+			snap.WebrootFindings = slices.Clone(prevHost.WebrootFindings)
+		}
+	}
+
 	// Filter events by rule enablement
 	enabledRules := make(map[string]bool, len(cfg.Rules))
 	for _, r := range cfg.Rules {
@@ -800,7 +840,6 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 	}
 
 	statefulHostRules := map[string]bool{
-		"biz_443_blackhole_missing":       true,
 		"biz_docker_bypass_firewall":      true,
 		"biz_internal_port_public":        true,
 		"biz_fourway_boundary_drift":      true,
@@ -810,7 +849,12 @@ func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView)
 		"biz_container_security_baseline": true,
 		"biz_systemd_sandbox_missing":     true,
 		"biz_mesh_route_drift":            true,
-		"biz_webroot_ioc_or_backup":       true,
+	}
+	if blackhole.Checked && blackhole.Status != "unchecked" && blackhole.Status != "error" {
+		statefulHostRules["biz_443_blackhole_missing"] = true
+	}
+	if !skipHeavy {
+		statefulHostRules["biz_webroot_ioc_or_backup"] = true
 	}
 	triggered, resolved, _ := s.store.RecordHostDefenseSweep(snap, activeEvents, statefulHostRules)
 	s.dispatchAlerts(cfg, triggered, resolved)
@@ -862,9 +906,11 @@ func (s *Service) inspectAssetInternal(
 		}
 	}
 
+	prevSnap := s.store.GetBusinessRuntimeState().AssetSnapshots[asset.ID]
+
 	// Specialist path for kind == "newapi" (100% legacy NewAPI parity + defense-in-depth posture!)
 	if asset.Kind == vault.BusinessKindNewAPI {
-		snap, err := s.inspectNewAPIAsset(ctx, asset, primarySrv, cfg, allowedHosts, prevCursor, includePosture, includeActiveMutation, forceAdminAPI, skipHeavy, hostCPU, start, now)
+		snap, err := s.inspectNewAPIAsset(ctx, asset, primarySrv, cfg, allowedHosts, prevCursor, prevSnap, includePosture, includeActiveMutation, forceAdminAPI, skipHeavy, hostCPU, start, now)
 		if err == nil {
 			s.markAssetPolled(asset.ID, now, includePosture, includeActiveMutation)
 		}
@@ -900,16 +946,22 @@ func (s *Service) inspectAssetInternal(
 	}
 
 	var stdout string
+	var sshErr error
+	sshRan := false
 	if asset.ServerID != "" && s.scriptRunner != nil && asset.Kind != vault.BusinessKindRetired {
+		sshRan = true
 		script := BuildGenericAssetInspectionScript(asset, prevCursor, cfg.MaxLogLinesPerSweep, includePosture, skipHeavy)
 		out, _, _, runErr := s.scriptRunner(ctx, asset.ServerID, script, 20*time.Second)
-		if runErr == nil {
+		if runErr != nil {
+			sshErr = runErr
+		} else {
 			stdout = out
 		}
 	}
 
 	// Cross-node Peer Client inspection for Tunnel/Mesh assets (e.g. OpenWrt frpc)
 	var peerOutputs map[string]string
+	peerAllOK := true
 	if asset.Kind == vault.BusinessKindTunnelMesh && len(asset.PeerServerIDs) > 0 && s.scriptRunner != nil {
 		peerOutputs = make(map[string]string, len(asset.PeerServerIDs))
 		peerScript := BuildPeerTunnelClientScript(asset.TunnelClientConfigPath)
@@ -920,6 +972,8 @@ func (s *Service) inspectAssetInternal(
 			}
 			if pout, _, _, pErr := s.scriptRunner(ctx, pid, peerScript, 15*time.Second); pErr == nil {
 				peerOutputs[peerSrv.Name] = pout
+			} else {
+				peerAllOK = false
 			}
 		}
 	}
@@ -930,14 +984,33 @@ func (s *Service) inspectAssetInternal(
 		stdout, peerOutputs, prevCursor, includePosture, durationMs, now,
 	)
 	snap.HostCPUPercent = hostCPU
+	if sshErr != nil {
+		snap.Error = "远端主机采集受限: " + sshErr.Error()
+	}
 	if skipHeavy {
 		snap.LoadSheddingActive = true
 		snap.LoadSheddingReason = fmt.Sprintf("宿主机 CPU %.1f%% >= 过载阈值 %.0f%%，已跳过重型日志扫描", hostCPU, cfg.OverloadCPUThreshold)
 	}
 
+	// Carry forward slow-tier posture & active-mutation results on fast ticks (or transient SSH errors)
+	// so UI posture panels, DefenseScore, and AttackChains never disappear between slow sweeps!
+	if prevSnap != nil {
+		carrySlowTierSnapshot(snap, prevSnap, asset, includePosture, includeActiveMutation, sshErr != nil)
+	}
+	// If PrivateAdmin fast tick had no fresh GatewayAudit but carried one forward, re-sync AdminAudit rate-limit detection.
+	if asset.Kind == vault.BusinessKindPrivateAdmin && !includePosture && snap.GatewayAudit != nil && snap.AdminAudit != nil && snap.GatewayAudit.RateLimitDetected && !snap.AdminAudit.RateLimitConfigured {
+		snap.AdminAudit = analyzePrivateAdminPosture(asset, snap.Site, snap.GatewayAudit)
+		// Drop false biz_private_admin_exposed if carrying forward GatewayAudit satisfied all hardening controls
+		if len(snap.AdminAudit.MissingHardening) == 0 {
+			events = slices.DeleteFunc(events, func(ev vault.BusinessSecurityEvent) bool {
+				return ev.RuleKind == "biz_private_admin_exposed"
+			})
+		}
+	}
+
 	pt := &vault.BusinessSamplePoint{
 		Timestamp:     now,
-		SiteOK:        !site.Configured || (site.Reachable && site.APIStatusOK),
+		SiteOK:        !site.Configured || (site.Reachable && site.APIStatusOK && (!asset.CheckHomepage || site.HomepageOK)),
 		RuntimeOK:     snap.FaultDomain != vault.BusinessFaultContainerDown && snap.FaultDomain != vault.BusinessFaultServiceDown,
 		SiteLatencyMs: site.LatencyMs,
 		LoopLatencyMs: snap.Loopback.LatencyMs,
@@ -951,29 +1024,62 @@ func (s *Service) inspectAssetInternal(
 		DefenseScore:  snap.DefenseScore,
 	}
 
-	statefulAssetRules := map[string]bool{
-		"biz_site_down":               true,
-		"biz_site_slow":               true,
-		"biz_tls_expiring":            true,
-		"biz_runtime_down":            true,
-		"biz_cert_san_cross_group":    true,
-		"biz_cdn_origin_bypass":       true,
-		"biz_retired_resurrected":     true,
-		"biz_tls_weak_or_0rtt":        true,
-		"biz_http_cleartext_open":     true,
-		"biz_gateway_bypass_risk":     true,
-		"biz_gateway_xff_spoof":       true,
-		"biz_private_admin_exposed":   true,
-		"biz_cms_hardening_risk":      true,
-		"biz_error_stacktrace_leak":   true,
-		"biz_tunnel_crypto_missing":   true,
-		"biz_tunnel_policy_or_zombie": true,
-		"biz_mesh_route_drift":        true,
-		"biz_webroot_ioc_or_backup":   true,
+	// Only auto-resolve stateful rules that were ACTUALLY evaluated on this sweep!
+	statefulAssetRules := map[string]bool{}
+	if site.Configured {
+		statefulAssetRules["biz_site_down"] = true
+		if site.Reachable {
+			statefulAssetRules["biz_site_slow"] = true
+			statefulAssetRules["biz_error_stacktrace_leak"] = true
+			if site.TLSEnabled && site.TLSExpiryAt != nil {
+				statefulAssetRules["biz_tls_expiring"] = true
+			}
+			if len(site.CertSANs) > 0 {
+				statefulAssetRules["biz_cert_san_cross_group"] = true
+			}
+		}
 	}
+	if asset.Kind == vault.BusinessKindRetired && retiredAud != nil && retiredAud.Checked {
+		statefulAssetRules["biz_retired_resurrected"] = true
+	}
+	if sshRan && sshErr == nil {
+		statefulAssetRules["biz_runtime_down"] = true
+	}
+	if includePosture {
+		if site.Configured && site.Reachable {
+			statefulAssetRules["biz_cdn_origin_bypass"] = true
+			statefulAssetRules["biz_http_cleartext_open"] = true
+			if !sshRan || sshErr == nil {
+				statefulAssetRules["biz_tls_weak_or_0rtt"] = true
+			}
+		}
+		if !sshRan || sshErr == nil {
+			statefulAssetRules["biz_cms_hardening_risk"] = true
+			statefulAssetRules["biz_webroot_ioc_or_backup"] = true
+			hasCarriedMutationBypass := !includeActiveMutation && snap.GatewayAudit != nil && hasAnyMutationBypass(snap.GatewayAudit.ActiveMutationResults)
+			if !hasCarriedMutationBypass {
+				statefulAssetRules["biz_gateway_bypass_risk"] = true
+			}
+			hasCarriedXFFMutation := !includeActiveMutation && snap.GatewayAudit != nil && hasMutationBypassKind(snap.GatewayAudit.ActiveMutationResults, "xff_spoof")
+			if !hasCarriedXFFMutation {
+				statefulAssetRules["biz_gateway_xff_spoof"] = true
+			}
+		}
+	}
+	if asset.Kind == vault.BusinessKindPrivateAdmin && site.Configured && (includePosture || !sshRan || prevSnap == nil || prevSnap.GatewayAudit == nil) {
+		statefulAssetRules["biz_private_admin_exposed"] = true
+	}
+	if asset.Kind == vault.BusinessKindTunnelMesh && sshRan && sshErr == nil {
+		statefulAssetRules["biz_mesh_route_drift"] = true
+		if peerAllOK {
+			statefulAssetRules["biz_tunnel_crypto_missing"] = true
+			statefulAssetRules["biz_tunnel_policy_or_zombie"] = true
+		}
+	}
+
 	triggered, resolved, _ := s.store.RecordBusinessAssetSweep(snap, pt, nextCursor, events, statefulAssetRules)
 	s.dispatchAlerts(cfg, triggered, resolved)
-	s.markAssetPolled(asset.ID, now, includePosture, includeActiveMutation)
+	s.markAssetPolled(asset.ID, now, includePosture && sshErr == nil, includeActiveMutation)
 	return snap, nil
 }
 
@@ -984,6 +1090,7 @@ func (s *Service) inspectNewAPIAsset(
 	cfg vault.BusinessSettings,
 	allowedHosts map[string]bool,
 	prevCursor vault.NewAPILogCursor,
+	prevSnap *vault.BusinessAssetSnapshot,
 	includePosture bool,
 	includeActiveMutation bool,
 	forceAdminAPI bool,
@@ -993,6 +1100,15 @@ func (s *Service) inspectNewAPIAsset(
 	now time.Time,
 ) (*vault.BusinessAssetSnapshot, error) {
 	legacyInst := asset.ToLegacyNewAPIInstance(cfg.GlobalHTTPProxyURL)
+
+	ruleEnabled := func(kind string) bool {
+		for _, r := range cfg.Rules {
+			if r.Kind == kind {
+				return r.Enabled
+			}
+		}
+		return true
+	}
 
 	// Convert BusinessSettings -> legacy NewAPISettings for NewAPI specialist evaluation
 	legacyRules := make([]vault.NewAPIRule, 0, 20)
@@ -1064,8 +1180,25 @@ func (s *Service) inspectNewAPIAsset(
 		CheckedAt:   bizSite.CheckedAt,
 	}
 
-	// 3. Optional NewAPI Admin Business Telemetry (quota burn, user register surge, channels)
-	bizTel, nextCursor, _ := newapi.PollBusinessTelemetry(ctx, s.httpClient, legacyInst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
+	// 3. Optional NewAPI Admin Business Telemetry (quota burn, user register surge, channels) — skipped under overload!
+	var bizTel vault.NewAPIBusinessTelemetry
+	adminPolled := false
+	if skipHeavy {
+		if prevSnap != nil && prevSnap.NewAPIBusiness.Enabled {
+			bizTel = prevSnap.NewAPIBusiness
+		} else {
+			bizTel = vault.NewAPIBusinessTelemetry{
+				Enabled:       strings.TrimSpace(legacyInst.AdminToken) != "",
+				PolledAt:      prevCursor.LastAdminPollAt,
+				BaselineQuota: prevCursor.BaselineQuotaAvg,
+			}
+		}
+	} else {
+		bizTel, nextCursor, adminPolled = newapi.PollBusinessTelemetry(ctx, s.httpClient, legacyInst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
+		if !adminPolled && prevSnap != nil && prevSnap.NewAPIBusiness.Enabled {
+			bizTel = prevSnap.NewAPIBusiness
+		}
+	}
 
 	// 4. Evaluate all 19 NewAPI specialist rules via existing proven detector
 	durationMs := max(1, time.Since(start).Milliseconds())
@@ -1119,6 +1252,10 @@ func (s *Service) inspectNewAPIAsset(
 		LoadSheddingReason: naSnap.LoadSheddingReason,
 		HostCPUPercent:     hostCPU,
 	}
+	if includePosture {
+		t := now
+		snap.PostureCollectedAt = &t
+	}
 	if sshErr != nil {
 		snap.Error = sshErr.Error()
 	}
@@ -1156,8 +1293,8 @@ func (s *Service) inspectNewAPIAsset(
 		})
 	}
 
-	// 5. Layer additional defense-in-depth findings (SAN cross-group, CDN origin direct bypass, Weak TLS, HTTP 80, Active mutation)
-	if len(bizSite.CertSANCrossGroup) > 0 {
+	// 5. Layer additional defense-in-depth findings (respecting cfg.Rules enablement!)
+	if len(bizSite.CertSANCrossGroup) > 0 && ruleEnabled("biz_cert_san_cross_group") {
 		events = append(events, vault.BusinessSecurityEvent{
 			DedupKey:         fmt.Sprintf("biz|%s|biz_cert_san_cross_group", asset.ID),
 			Scope:            "business",
@@ -1182,8 +1319,9 @@ func (s *Service) inspectNewAPIAsset(
 			FirstSeenAt:      now,
 			LastSeenAt:       now,
 		})
+		snap.DefenseScore = max(0, snap.DefenseScore-12)
 	}
-	if bizSite.OriginDirect != nil && bizSite.OriginDirect.DirectBypass {
+	if bizSite.OriginDirect != nil && bizSite.OriginDirect.DirectBypass && ruleEnabled("biz_cdn_origin_bypass") {
 		events = append(events, vault.BusinessSecurityEvent{
 			DedupKey:         fmt.Sprintf("biz|%s|biz_cdn_origin_bypass", asset.ID),
 			Scope:            "business",
@@ -1210,6 +1348,86 @@ func (s *Service) inspectNewAPIAsset(
 		})
 		snap.DefenseScore = max(0, snap.DefenseScore-25)
 	}
+	if bizSite.WeakTLSDetected && ruleEnabled("biz_tls_weak_or_0rtt") {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|biz_tls_weak_or_0rtt", asset.ID),
+			Scope:            "business",
+			Layer:            "outside_in",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         "gateway_tls",
+			RuleKind:         "biz_tls_weak_or_0rtt",
+			RuleName:         "弱 TLS 协议/套件告警",
+			Severity:         vault.SeverityWarning,
+			Status:           vault.AlertStatusFiring,
+			Title:            "NewAPI 站点检测到过时弱 TLS 协议或弱加密套件",
+			Summary:          bizSite.WeakTLSDetail,
+			DataSource:       "site_probe",
+			ChokePoint:       "在反代禁用 TLSv1/TLSv1.1 与 3DES/RC4/CBC 弱套件，仅保留 TLSv1.2 TLSv1.3",
+			HitCount:         1,
+			EvidenceSamples:  []string{bizSite.WeakTLSDetail},
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		})
+		snap.DefenseScore = max(0, snap.DefenseScore-12)
+	}
+	if bizSite.HTTP80CleartextOpen && ruleEnabled("biz_http_cleartext_open") {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|biz_http_cleartext_open", asset.ID),
+			Scope:            "business",
+			Layer:            "outside_in",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         "gateway_tls",
+			RuleKind:         "biz_http_cleartext_open",
+			RuleName:         "明文 HTTP :80 未强制跳转/拒绝",
+			Severity:         vault.SeverityWarning,
+			Status:           vault.AlertStatusFiring,
+			Title:            "NewAPI 明文 HTTP :80 直接返回内容未跳转 HTTPS",
+			Summary:          fmt.Sprintf("访问 http://%s 直接返回 HTTP 2xx，存在 API Key 明文窃听风险", firstOrEmpty(asset.Domains)),
+			DataSource:       "site_probe",
+			ChokePoint:       "将 :80 301 跳转至 HTTPS 或直接返回 444",
+			TargetPorts:      []int{80},
+			HitCount:         1,
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		})
+		snap.DefenseScore = max(0, snap.DefenseScore-12)
+	}
+	if bizSite.StackTraceLeaked && ruleEnabled("biz_error_stacktrace_leak") {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|biz_error_stacktrace_leak", asset.ID),
+			Scope:            "business",
+			Layer:            "outside_in",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         "app_admin",
+			RuleKind:         "biz_error_stacktrace_leak",
+			RuleName:         "应用响应泄露内部堆栈/调试信息",
+			Severity:         vault.SeverityWarning,
+			Status:           vault.AlertStatusFiring,
+			Title:            "NewAPI 响应泄露内部异常堆栈或调试指纹",
+			Summary:          "外部拨测响应体包含后端框架堆栈或调试页特征",
+			DataSource:       "site_probe",
+			ChokePoint:       "关闭 Debug 输出并在反代统一拦截异常页",
+			HitCount:         1,
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		})
+		snap.DefenseScore = max(0, snap.DefenseScore-12)
+	}
 	if includeActiveMutation && asset.SiteURL != "" {
 		muts := RunActiveMutationProbes(ctx, s.httpClient, asset, allowedHosts, cfg, s.limiter)
 		t := now
@@ -1219,7 +1437,7 @@ func (s *Service) inspectNewAPIAsset(
 			ProxyType:             asset.ReverseProxyType,
 			ActiveMutationResults: muts,
 		}
-		if hasAnyMutationBypass(muts) {
+		if hasAnyMutationBypass(muts) && ruleEnabled("biz_gateway_bypass_risk") {
 			var samples []string
 			for _, m := range muts {
 				if m.Bypassed {
@@ -1254,10 +1472,15 @@ func (s *Service) inspectNewAPIAsset(
 		}
 	}
 
+	// Carry forward slow-tier posture & active mutation results on fast ticks so they aren't wiped!
+	if prevSnap != nil {
+		carrySlowTierSnapshot(snap, prevSnap, asset, includePosture, includeActiveMutation, sshErr != nil)
+	}
+
 	pt := &vault.BusinessSamplePoint{
 		Timestamp:     now,
-		SiteOK:        !bizSite.Configured || (bizSite.Reachable && bizSite.APIStatusOK),
-		RuntimeOK:     snap.Container.Running,
+		SiteOK:        !bizSite.Configured || (bizSite.Reachable && bizSite.APIStatusOK && (!asset.CheckHomepage || bizSite.HomepageOK)),
+		RuntimeOK:     hostRes == nil || snap.Container.Running,
 		SiteLatencyMs: bizSite.LatencyMs,
 		LoopLatencyMs: snap.Loopback.LatencyMs,
 		Requests:      snap.WindowRequests,
@@ -1270,21 +1493,176 @@ func (s *Service) inspectNewAPIAsset(
 		DefenseScore:  snap.DefenseScore,
 	}
 
-	statefulNewAPIRules := map[string]bool{
-		"newapi_container_down":       true,
-		"newapi_container_restarting": true,
-		"newapi_container_resource":   true,
-		"newapi_site_down":            true,
-		"newapi_site_slow":            true,
-		"newapi_tls_expiring":         true,
-		"newapi_port_public_exposure": true,
-		"biz_cert_san_cross_group":    true,
-		"biz_cdn_origin_bypass":       true,
-		"biz_gateway_bypass_risk":     true,
+	// Only auto-resolve stateful rules that were actually evaluated on this sweep!
+	statefulNewAPIRules := map[string]bool{}
+	if hostRes != nil && hostRes.Complete {
+		statefulNewAPIRules["newapi_container_down"] = true
+		statefulNewAPIRules["newapi_container_restarting"] = true
+		statefulNewAPIRules["newapi_port_public_exposure"] = true
+		if !skipHeavy {
+			statefulNewAPIRules["newapi_container_resource"] = true
+		}
 	}
+	if bizSite.Configured {
+		statefulNewAPIRules["newapi_site_down"] = true
+		if bizSite.Reachable {
+			statefulNewAPIRules["newapi_site_slow"] = true
+			statefulNewAPIRules["biz_error_stacktrace_leak"] = true
+			if bizSite.TLSEnabled && bizSite.TLSExpiryAt != nil {
+				statefulNewAPIRules["newapi_tls_expiring"] = true
+			}
+			if len(bizSite.CertSANs) > 0 {
+				statefulNewAPIRules["biz_cert_san_cross_group"] = true
+			}
+			if includePosture {
+				statefulNewAPIRules["biz_cdn_origin_bypass"] = true
+				statefulNewAPIRules["biz_tls_weak_or_0rtt"] = true
+				statefulNewAPIRules["biz_http_cleartext_open"] = true
+			}
+		}
+	}
+	if includeActiveMutation {
+		statefulNewAPIRules["biz_gateway_bypass_risk"] = true
+	}
+	if adminPolled && bizTel.Enabled && bizTel.Error == "" {
+		statefulNewAPIRules["newapi_channel_abnormal"] = true
+	}
+
 	triggered, resolved, _ := s.store.RecordBusinessAssetSweep(snap, pt, nextCursor, events, statefulNewAPIRules)
 	s.dispatchAlerts(cfg, triggered, resolved)
 	return snap, nil
+}
+
+// carrySlowTierSnapshot preserves slow-tier posture and active-mutation audit fields across fast-tier sweeps
+// (or transient SSH errors) so UI cards, DefenseScore, and AttackChains stay consistent between slow sweeps.
+func carrySlowTierSnapshot(
+	snap *vault.BusinessAssetSnapshot,
+	prev *vault.BusinessAssetSnapshot,
+	asset vault.BusinessAsset,
+	includePosture bool,
+	includeActiveMutation bool,
+	sshFailed bool,
+) {
+	if snap == nil || prev == nil {
+		return
+	}
+	if !includePosture {
+		if prev.PostureCollectedAt != nil {
+			t := *prev.PostureCollectedAt
+			snap.PostureCollectedAt = &t
+		}
+		if snap.Site.Configured {
+			if snap.Site.OriginDirect == nil && prev.Site.OriginDirect != nil && asset.BehindCDN {
+				od := *prev.Site.OriginDirect
+				snap.Site.OriginDirect = &od
+				if od.DirectBypass {
+					snap.DefenseScore = max(0, snap.DefenseScore-24)
+				}
+			}
+			if !snap.Site.WeakTLSDetected && prev.Site.WeakTLSDetected {
+				snap.Site.WeakTLSDetected = true
+				snap.Site.WeakTLSDetail = prev.Site.WeakTLSDetail
+				snap.DefenseScore = max(0, snap.DefenseScore-12)
+			}
+			if !snap.Site.HTTP80CleartextOpen && prev.Site.HTTP80CleartextOpen {
+				snap.Site.HTTP80CleartextOpen = true
+				snap.DefenseScore = max(0, snap.DefenseScore-12)
+			}
+			if !snap.Site.EarlyData0RTT && prev.Site.EarlyData0RTT {
+				snap.Site.EarlyData0RTT = true
+				snap.DefenseScore = max(0, snap.DefenseScore-12)
+			}
+		}
+	}
+
+	// Preserve GatewayAudit white-box & active-mutation slices across partial sweeps
+	if !includePosture && !includeActiveMutation {
+		if snap.GatewayAudit == nil && prev.GatewayAudit != nil {
+			ga := *prev.GatewayAudit
+			ga.WeakTLSConfig = slices.Clone(prev.GatewayAudit.WeakTLSConfig)
+			ga.SensitivePathsUnblocked = slices.Clone(prev.GatewayAudit.SensitivePathsUnblocked)
+			ga.CaseInsensitiveBypassRisk = slices.Clone(prev.GatewayAudit.CaseInsensitiveBypassRisk)
+			ga.BaotaOverwriteRisk = slices.Clone(prev.GatewayAudit.BaotaOverwriteRisk)
+			ga.ActiveMutationResults = slices.Clone(prev.GatewayAudit.ActiveMutationResults)
+			ga.Issues = slices.Clone(prev.GatewayAudit.Issues)
+			snap.GatewayAudit = &ga
+			if ga.XFFAppendRisk || ga.UploadExecRisk || hasAnyMutationBypass(ga.ActiveMutationResults) {
+				snap.DefenseScore = max(0, snap.DefenseScore-24)
+			} else if len(ga.Issues) > 0 || len(ga.SensitivePathsUnblocked) > 0 {
+				snap.DefenseScore = max(0, snap.DefenseScore-12)
+			}
+		}
+		if snap.ActiveProbeAt == nil && prev.ActiveProbeAt != nil {
+			t := *prev.ActiveProbeAt
+			snap.ActiveProbeAt = &t
+		}
+	} else if !includePosture && includeActiveMutation && prev.GatewayAudit != nil && snap.GatewayAudit != nil {
+		// Merge previous white-box fields into new active-mutation GatewayAudit
+		snap.GatewayAudit.ConfigParsed = prev.GatewayAudit.ConfigParsed
+		snap.GatewayAudit.Missing443Blackhole = prev.GatewayAudit.Missing443Blackhole
+		snap.GatewayAudit.WeakTLSConfig = slices.Clone(prev.GatewayAudit.WeakTLSConfig)
+		snap.GatewayAudit.EarlyDataEnabled = prev.GatewayAudit.EarlyDataEnabled
+		snap.GatewayAudit.XFFAppendRisk = prev.GatewayAudit.XFFAppendRisk
+		snap.GatewayAudit.UploadExecRisk = prev.GatewayAudit.UploadExecRisk
+		snap.GatewayAudit.SensitivePathsUnblocked = slices.Clone(prev.GatewayAudit.SensitivePathsUnblocked)
+		snap.GatewayAudit.CaseInsensitiveBypassRisk = slices.Clone(prev.GatewayAudit.CaseInsensitiveBypassRisk)
+		snap.GatewayAudit.BaotaOverwriteRisk = slices.Clone(prev.GatewayAudit.BaotaOverwriteRisk)
+		snap.GatewayAudit.RateLimitDetected = prev.GatewayAudit.RateLimitDetected
+		if len(snap.GatewayAudit.Issues) == 0 {
+			snap.GatewayAudit.Issues = slices.Clone(prev.GatewayAudit.Issues)
+			snap.GatewayAudit.Summary = prev.GatewayAudit.Summary
+		}
+	} else if includePosture && !includeActiveMutation && prev.GatewayAudit != nil && len(prev.GatewayAudit.ActiveMutationResults) > 0 {
+		if snap.GatewayAudit == nil {
+			snap.GatewayAudit = &vault.GatewayAuditResult{Checked: true, ProxyType: asset.ReverseProxyType}
+		}
+		snap.GatewayAudit.ActiveMutationResults = slices.Clone(prev.GatewayAudit.ActiveMutationResults)
+		if prev.ActiveProbeAt != nil {
+			t := *prev.ActiveProbeAt
+			snap.ActiveProbeAt = &t
+		}
+		if hasAnyMutationBypass(snap.GatewayAudit.ActiveMutationResults) {
+			snap.DefenseScore = max(0, snap.DefenseScore-24)
+		}
+	}
+
+	if (!includePosture || sshFailed) && snap.CMSAudit == nil && prev.CMSAudit != nil && asset.Kind == vault.BusinessKindCMSEdge {
+		ca := *prev.CMSAudit
+		ca.Plugins = slices.Clone(prev.CMSAudit.Plugins)
+		ca.BackupResidues = slices.Clone(prev.CMSAudit.BackupResidues)
+		ca.RecentModifiedScripts = slices.Clone(prev.CMSAudit.RecentModifiedScripts)
+		ca.Issues = slices.Clone(prev.CMSAudit.Issues)
+		snap.CMSAudit = &ca
+		if len(ca.BackupResidues) > 0 {
+			snap.DefenseScore = max(0, snap.DefenseScore-24)
+		} else if len(ca.Issues) > 0 || len(ca.RecentModifiedScripts) > 0 {
+			snap.DefenseScore = max(0, snap.DefenseScore-12)
+		}
+	}
+	if sshFailed && prev.TunnelAudit != nil && asset.Kind == vault.BusinessKindTunnelMesh {
+		ta := *prev.TunnelAudit
+		if prev.TunnelAudit.ForceTLS != nil {
+			b := *prev.TunnelAudit.ForceTLS
+			ta.ForceTLS = &b
+		}
+		if prev.TunnelAudit.PerProxyEncryption != nil {
+			b := *prev.TunnelAudit.PerProxyEncryption
+			ta.PerProxyEncryption = &b
+		}
+		ta.ActualControlPorts = slices.Clone(prev.TunnelAudit.ActualControlPorts)
+		ta.DeadTargets = slices.Clone(prev.TunnelAudit.DeadTargets)
+		ta.MeshSubnetRoutes = slices.Clone(prev.TunnelAudit.MeshSubnetRoutes)
+		ta.PeerNodesChecked = slices.Clone(prev.TunnelAudit.PeerNodesChecked)
+		ta.Issues = slices.Clone(prev.TunnelAudit.Issues)
+		snap.TunnelAudit = &ta
+	}
+
+	// Re-align ThreatLevel if carried-forward posture degraded DefenseScore
+	if snap.DefenseScore < 45 && snap.ThreatLevel != vault.BusinessThreatCritical {
+		snap.ThreatLevel = vault.BusinessThreatCritical
+	} else if snap.DefenseScore < 85 && snap.ThreatLevel == vault.BusinessThreatSafe {
+		snap.ThreatLevel = vault.BusinessThreatElevated
+	}
 }
 
 func mapNewAPICategory(cat string) string {
@@ -1479,6 +1857,9 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 	for _, ev := range rt.Events {
 		if ev.Status != vault.AlertStatusResolved {
 			kpi.ActiveEvents++
+			if ev.Status == vault.AlertStatusFiring {
+				kpi.FiringEvents++
+			}
 			if ev.Severity == vault.SeverityCritical {
 				kpi.CriticalEvents++
 			}
@@ -1590,5 +1971,5 @@ func (s *Service) TestWebhook(ctx context.Context, customWebhookURL string, reus
 			urlToUse = cfg.CustomWebhookURL
 		}
 	}
-	return s.monitor.TestNewAPIWebhook(ctx, urlToUse, reuseMonitor, reuseAIPatrol, clientIP)
+	return s.monitor.TestBusinessWebhook(ctx, urlToUse, reuseMonitor, reuseAIPatrol, clientIP)
 }

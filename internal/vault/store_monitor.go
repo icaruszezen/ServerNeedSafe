@@ -209,6 +209,10 @@ func mergeEventFingerprints(existing, incoming []string, capLimit int) ([]string
 	return out, added
 }
 
+func isExternalDomainAlertKind(ruleKind string) bool {
+	return strings.HasPrefix(ruleKind, "newapi_") || strings.HasPrefix(ruleKind, "biz_")
+}
+
 func healthBreachesFromAlerts(alerts []MonitorAlert, serverID string, ruleManualMap map[string]bool) []CandidateBreach {
 	var out []CandidateBreach
 	for _, al := range alerts {
@@ -2031,7 +2035,7 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 		// - Never auto-resolve enabled ManualResolve discrete event alerts (must be closed manually)!
 		for idx := range mon.Alerts {
 			al := &mon.Alerts[idx]
-			if al.ServerID != srvCfg.ID || al.Status == AlertStatusResolved || strings.HasPrefix(al.RuleKind, "newapi_") {
+			if al.ServerID != srvCfg.ID || al.Status == AlertStatusResolved || isExternalDomainAlertKind(al.RuleKind) {
 				continue
 			}
 			if _, stillBreached := activeBreachMap[al.DedupKey]; stillBreached {
@@ -2476,7 +2480,7 @@ func (s *Store) UpdateMonitorPolicy(settings MonitorSettings, rules []MonitorAle
 		affectedHealthServers := make(map[string]bool)
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if al.Status != AlertStatusResolved && !strings.HasPrefix(al.RuleKind, "newapi_") && !activeKinds[al.RuleKind] {
+			if al.Status != AlertStatusResolved && !isExternalDomainAlertKind(al.RuleKind) && !activeKinds[al.RuleKind] {
 				al.Status = AlertStatusResolved
 				al.ResolvedAt = &now
 				al.LastSeenAt = now

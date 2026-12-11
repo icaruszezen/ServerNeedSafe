@@ -462,6 +462,7 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 
 	// Remove adopted candidate from runtime discovery list immediately
 	discKey := strings.TrimSpace(in.DiscoveryKey)
+	shouldFlush := false
 	s.rtMu.Lock()
 	if s.businessRT != nil {
 		before := len(s.businessRT.Discoveries)
@@ -481,10 +482,11 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 		})
 		if len(s.businessRT.Discoveries) != before {
 			s.dirtyBusiness = true
+			shouldFlush = true
 		}
 	}
 	s.rtMu.Unlock()
-	if s.dirtyBusiness {
+	if shouldFlush {
 		s.triggerFlush()
 	}
 
@@ -971,9 +973,12 @@ func (s *Store) reconcileBusinessEventsLocked(
 	statefulResolveKinds map[string]bool,
 	now time.Time,
 ) (triggered []MonitorAlert, resolved []MonitorAlert) {
+	dedupedIncoming := make([]BusinessSecurityEvent, 0, len(incomingEvents))
+	incomingIdxByDedup := make(map[string]int, len(incomingEvents))
 	incomingByDedup := make(map[string]BusinessSecurityEvent, len(incomingEvents))
+	incomingRuleKinds := make(map[string]bool, len(incomingEvents))
 	for i := range incomingEvents {
-		ev := &incomingEvents[i]
+		ev := cloneBusinessSecurityEvent(incomingEvents[i])
 		if ev.Scope == "" {
 			ev.Scope = scope
 		}
@@ -992,14 +997,51 @@ func (s *Store) reconcileBusinessEventsLocked(
 		if ev.Status == "" {
 			ev.Status = AlertStatusFiring
 		}
-		incomingByDedup[ev.DedupKey] = *ev
+		if idx, exists := incomingIdxByDedup[ev.DedupKey]; exists {
+			cur := &dedupedIncoming[idx]
+			cur.HitCount += max(1, ev.HitCount)
+			if severityRank(ev.Severity) > severityRank(cur.Severity) {
+				cur.Severity = ev.Severity
+			}
+			if ev.Summary != "" && !strings.Contains(cur.Summary, ev.Summary) {
+				if cur.Summary == "" {
+					cur.Summary = ev.Summary
+				} else {
+					cur.Summary = cur.Summary + "；" + ev.Summary
+				}
+			}
+			cur.SourceIPs = mergeUniqueStringsCapped(cur.SourceIPs, ev.SourceIPs, 30)
+			cur.TargetPaths = mergeUniqueStringsCapped(cur.TargetPaths, ev.TargetPaths, 20)
+			cur.TargetPorts = mergeUniqueInts(cur.TargetPorts, ev.TargetPorts, 20)
+			cur.EvidenceSamples = mergeUniqueStringsCapped(cur.EvidenceSamples, ev.EvidenceSamples, 8)
+			incomingByDedup[ev.DedupKey] = *cur
+			continue
+		}
+		incomingIdxByDedup[ev.DedupKey] = len(dedupedIncoming)
+		dedupedIncoming = append(dedupedIncoming, ev)
+		incomingByDedup[ev.DedupKey] = ev
+		incomingRuleKinds[ev.RuleKind] = true
 	}
 
-	for _, ev := range incomingEvents {
+	legacyNAPrefix := ""
+	if scope == "business" && assetID != "" {
+		legacyNAPrefix = "newapi|" + assetID + "|"
+	}
+	matchesBusinessEventKey := func(existingDedup, incomingDedup, ruleKind string) bool {
+		if existingDedup == incomingDedup {
+			return true
+		}
+		if legacyNAPrefix != "" && existingDedup == legacyNAPrefix+ruleKind {
+			return true
+		}
+		return false
+	}
+
+	for _, ev := range dedupedIncoming {
 		matched := false
 		for i := range s.businessRT.Events {
 			ex := &s.businessRT.Events[i]
-			if ex.DedupKey == ev.DedupKey && ex.Status != AlertStatusResolved {
+			if matchesBusinessEventKey(ex.DedupKey, ev.DedupKey, ev.RuleKind) && ex.Status != AlertStatusResolved {
 				matched = true
 				prevSev := ex.Severity
 				ex.LastSeenAt = now
@@ -1044,7 +1086,11 @@ func (s *Store) reconcileBusinessEventsLocked(
 		if !statefulResolveKinds[ev.RuleKind] {
 			continue
 		}
-		if _, stillActive := incomingByDedup[ev.DedupKey]; stillActive {
+		_, stillActive := incomingByDedup[ev.DedupKey]
+		if !stillActive && legacyNAPrefix != "" && strings.HasPrefix(ev.DedupKey, legacyNAPrefix) && incomingRuleKinds[ev.RuleKind] {
+			stillActive = true
+		}
+		if stillActive {
 			continue
 		}
 		ev.Status = AlertStatusResolved
@@ -1073,12 +1119,12 @@ func (s *Store) reconcileBusinessEventsLocked(
 	// Sync to unified AlertCenter (monitorRT.Alerts)
 	if cfg.SyncToAlertCenter {
 		monChanged := false
-		for _, ev := range incomingEvents {
+		for _, ev := range dedupedIncoming {
 			al := businessSecurityEventToMonitorAlert(ev, hostAddr)
 			found := false
 			for i := range s.monitorRT.Alerts {
 				ex := &s.monitorRT.Alerts[i]
-				if ex.DedupKey == al.DedupKey && ex.Status != AlertStatusResolved {
+				if matchesBusinessEventKey(ex.DedupKey, al.DedupKey, al.RuleKind) && ex.Status != AlertStatusResolved {
 					found = true
 					ex.Occurrences++
 					ex.LastSeenAt = now
@@ -1101,13 +1147,19 @@ func (s *Store) reconcileBusinessEventsLocked(
 
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if !strings.HasPrefix(al.DedupKey, dedupPrefix) || al.Status == AlertStatusResolved {
+			matchesScopePrefix := strings.HasPrefix(al.DedupKey, dedupPrefix) ||
+				(legacyNAPrefix != "" && strings.HasPrefix(al.DedupKey, legacyNAPrefix))
+			if !matchesScopePrefix || al.Status == AlertStatusResolved {
 				continue
 			}
 			if !statefulResolveKinds[al.RuleKind] {
 				continue
 			}
-			if _, stillActive := incomingByDedup[al.DedupKey]; stillActive {
+			_, stillActive := incomingByDedup[al.DedupKey]
+			if !stillActive && legacyNAPrefix != "" && strings.HasPrefix(al.DedupKey, legacyNAPrefix) && incomingRuleKinds[al.RuleKind] {
+				stillActive = true
+			}
+			if stillActive {
 				continue
 			}
 			al.Status = AlertStatusResolved

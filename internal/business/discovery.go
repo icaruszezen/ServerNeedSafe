@@ -231,7 +231,7 @@ fi
 # Nginx / Baota / 1Panel vhosts (domain, ssl, proxy_pass, root, access_log)
 for dir in /etc/nginx/conf.d /etc/nginx/sites-enabled /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d; do
   [ -d "$dir" ] || continue
-  for f in "$dir"/*.conf "$dir"/*; do
+  for f in "$dir"/*; do
     [ -f "$f" ] && [ -r "$f" ] || continue
     awk -v f="$f" '
       /^[[:space:]]*#/ { next }
@@ -436,7 +436,37 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 				grp = vault.SensitivityPrivateAdmin
 				reasons = append(reasons, "域名特征匹配私有管理面/运维后台")
 			} else if strings.Contains(proxyPass, ":3000") && (strings.Contains(lowDom, "api.") || strings.Contains(lowDom, "ai.") || strings.Contains(lowDom, "newapi")) {
-				kind = vault.BusinessKindNewAPI
+				// If a NewAPI container was already discovered on this server, enrich it with vhost domain/URL/log instead of emitting a containerless duplicate.
+				enriched := false
+				for i := range out {
+					if out[i].Kind == vault.BusinessKindNewAPI && out[i].ServerID == srv.ID && out[i].ContainerName != "" {
+						if out[i].InferredSiteURL == "" {
+							out[i].InferredSiteURL = fmt.Sprintf("%s://%s", scheme, primaryDom)
+						}
+						if out[i].InferredProxy == "" {
+							out[i].InferredProxy = proxyType
+						}
+						if out[i].InferredLogPath == "" {
+							out[i].InferredLogPath = logPath
+						}
+						if out[i].InferredConfigPath == "" {
+							out[i].InferredConfigPath = confPath
+						}
+						for _, d := range doms {
+							if !slices.Contains(out[i].Domains, d) {
+								out[i].Domains = append(out[i].Domains, d)
+							}
+						}
+						out[i].MatchReasons = append(out[i].MatchReasons, fmt.Sprintf("关联反代域名 %s (%s)", primaryDom, confPath))
+						enriched = true
+						break
+					}
+				}
+				if enriched {
+					continue
+				}
+				// Without a confirmed NewAPI Docker container, classify as web_api so one-click adoption succeeds cleanly.
+				kind = vault.BusinessKindWebAPI
 				grp = vault.SensitivityCore
 				reasons = append(reasons, "反代转发至 :3000 且匹配 AI/API 中转特征")
 			}

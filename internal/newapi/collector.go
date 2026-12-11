@@ -2,6 +2,7 @@ package newapi
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -396,7 +397,7 @@ func ParseInspectionOutput(
 					if entry == "" {
 						continue
 					}
-					if strings.Contains(entry, "0.0.0.0:") || strings.Contains(entry, "[::]:") || strings.Contains(entry, "::: ") {
+					if strings.Contains(entry, "0.0.0.0:") || strings.Contains(entry, "[::]:") || strings.Contains(entry, ":::") {
 						res.Container.ExposedPublicly = true
 						pubBindings = append(pubBindings, entry)
 					}
@@ -609,15 +610,25 @@ func splitHostPort(raw string) (string, int) {
 
 func isPublicBindAddr(bind string) bool {
 	b := strings.TrimSpace(strings.Trim(bind, "[]"))
+	if idx := strings.IndexByte(b, '%'); idx > 0 {
+		b = b[:idx]
+	}
 	switch b {
 	case "", "0.0.0.0", "*", "::":
 		return true
 	case "127.0.0.1", "::1", "localhost":
 		return false
-	default:
-		if strings.HasPrefix(b, "127.") || strings.HasPrefix(b, "fe80:") || strings.HasPrefix(b, "100.64.") {
-			return false
-		}
-		return true
 	}
+	addr, err := netip.ParseAddr(b)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsPrivate() {
+		return false
+	}
+	if cgnat, err := netip.ParsePrefix("100.64.0.0/10"); err == nil && cgnat.Contains(addr) {
+		return false
+	}
+	return true
 }

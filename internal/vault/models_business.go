@@ -2,6 +2,7 @@ package vault
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -792,6 +793,7 @@ type BusinessRuntimeState struct {
 	LastDiscoveryAt    *time.Time                        `json:"last_discovery_at,omitempty"`
 	LastDiscoveryError string                            `json:"last_discovery_error,omitempty"`
 	LastPostureSweepAt *time.Time                        `json:"last_posture_sweep_at,omitempty"`
+	MigratedFromNewAPI bool                              `json:"migrated_from_newapi,omitempty"`
 }
 
 // DefaultBusinessRules defines the complete unified deterministic rule policy covering
@@ -1395,8 +1397,10 @@ func NormalizeBusinessAsset(in BusinessAsset) BusinessAsset {
 		if idx := strings.IndexByte(clean, '/'); idx >= 0 {
 			clean = clean[:idx]
 		}
-		if idx := strings.IndexByte(clean, ':'); idx >= 0 {
-			clean = clean[:idx]
+		if host, _, splitErr := net.SplitHostPort(clean); splitErr == nil {
+			clean = host
+		} else {
+			clean = strings.Trim(clean, "[]")
 		}
 		if clean != "" {
 			domains = append(domains, clean)
@@ -1739,7 +1743,7 @@ func MigrateNewAPISettingsIntoBusiness(cur BusinessSettings, legacy NewAPISettin
 // MigrateNewAPIRuntimeIntoBusiness copies historical snapshots, time-series, events, and cursors
 // from legacy newapi_runtime.json into business_runtime.json when business runtime is empty.
 func MigrateNewAPIRuntimeIntoBusiness(dst *BusinessRuntimeState, legacy *NewAPIRuntimeState) bool {
-	if dst == nil || legacy == nil {
+	if dst == nil || legacy == nil || dst.MigratedFromNewAPI {
 		return false
 	}
 	ensureBusinessRuntimeDefaults(dst)
@@ -1879,6 +1883,11 @@ func MigrateNewAPIRuntimeIntoBusiness(dst *BusinessRuntimeState, legacy *NewAPIR
 				ResolvedAt:       ev.ResolvedAt,
 			})
 		}
+		changed = true
+	}
+
+	if changed || len(legacy.Snapshots) > 0 || len(legacy.HistoryByInstance) > 0 || len(legacy.LogCursors) > 0 || len(legacy.Events) > 0 {
+		dst.MigratedFromNewAPI = true
 		changed = true
 	}
 
@@ -2153,6 +2162,7 @@ func cloneBusinessRuntimeState(in *BusinessRuntimeState) *BusinessRuntimeState {
 		AttackChains:       make([]AttackChainFinding, len(in.AttackChains)),
 		LogCursors:         make(map[string]NewAPILogCursor, len(in.LogCursors)),
 		LastDiscoveryError: in.LastDiscoveryError,
+		MigratedFromNewAPI: in.MigratedFromNewAPI,
 	}
 	for i, d := range in.Discoveries {
 		cp.Discoveries[i] = cloneBusinessDiscovery(d)

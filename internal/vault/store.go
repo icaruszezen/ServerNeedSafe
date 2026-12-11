@@ -2168,6 +2168,19 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 						normalizeServerJumpConfig(&sec.Servers[j])
 					}
 				}
+				// Clean references to the deleted server inside BusinessSettings
+				if sec.BusinessSettings.ProbeServerID == id {
+					sec.BusinessSettings.ProbeServerID = ""
+				}
+				for j := range sec.BusinessSettings.Assets {
+					a := &sec.BusinessSettings.Assets[j]
+					if slices.Contains(a.PeerServerIDs, id) {
+						a.PeerServerIDs = slices.DeleteFunc(a.PeerServerIDs, func(pid string) bool { return pid == id })
+					}
+					if a.ServerID == id {
+						a.ServerID = ""
+					}
+				}
 				return nil
 			}
 		}
@@ -2212,6 +2225,49 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 		})
 		if len(s.aiopsRT.PatrolBaselines) != prevBaseLen || len(s.aiopsRT.HostMemories) != prevHostMemLen {
 			s.dirtyAIOps = true
+		}
+	}
+	if s.businessRT != nil {
+		now := time.Now().UTC()
+		bizDirty := false
+		if _, hadHost := s.businessRT.HostSnapshots[id]; hadHost {
+			delete(s.businessRT.HostSnapshots, id)
+			bizDirty = true
+		}
+		prevDiscLen := len(s.businessRT.Discoveries)
+		s.businessRT.Discoveries = slices.DeleteFunc(s.businessRT.Discoveries, func(d BusinessDiscoveredCandidate) bool {
+			return d.ServerID == id
+		})
+		if len(s.businessRT.Discoveries) != prevDiscLen {
+			bizDirty = true
+		}
+		prevChainLen := len(s.businessRT.AttackChains)
+		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
+			return slices.Contains(c.ServerIDs, id)
+		})
+		if len(s.businessRT.AttackChains) != prevChainLen {
+			bizDirty = true
+		}
+		for i := range s.businessRT.Events {
+			ev := &s.businessRT.Events[i]
+			if ev.ServerID == id && ev.Status != AlertStatusResolved && (ev.Scope == "host" || ev.Scope == "attack_chain") {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
+				bizDirty = true
+			}
+		}
+		if bizDirty {
+			s.dirtyBusiness = true
+		}
+	}
+	if s.newapiRT != nil {
+		prevDiscLen := len(s.newapiRT.Discoveries)
+		s.newapiRT.Discoveries = slices.DeleteFunc(s.newapiRT.Discoveries, func(d NewAPIDiscoveredCandidate) bool {
+			return d.ServerID == id
+		})
+		if len(s.newapiRT.Discoveries) != prevDiscLen {
+			s.dirtyNewAPI = true
 		}
 	}
 	s.appendAuditRuntimeLocked("server.delete", deletedTarget, "删除服务器配置", clientIP, true)

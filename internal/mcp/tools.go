@@ -626,8 +626,8 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取业务资产详情失败: " + err.Error(), true
 		}
-		if detail.Asset.ServerID != "" && !isServerAllowed(c.token, detail.Asset.ServerID) {
-			return fmt.Sprintf("当前 MCP 令牌无权访问绑定服务器 %s 的业务资产", detail.Asset.ServerID), true
+		if !isBusinessAssetAllowedByToken(c.token, detail.Asset) {
+			return fmt.Sprintf("当前 MCP 令牌无权访问该业务资产 (%s)", aid), true
 		}
 		return mustMarshalPretty(detail), false
 
@@ -661,10 +661,16 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if sid != "" && !isServerAllowed(c.token, sid) {
 			return fmt.Sprintf("当前 MCP 令牌无权巡检服务器 %s", sid), true
 		}
+		includeActive := args.IncludeActiveMutation
 		if aid != "" {
-			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && det.Asset.ServerID != "" && !isServerAllowed(c.token, det.Asset.ServerID) {
-				return fmt.Sprintf("当前 MCP 令牌无权巡检绑定服务器 %s 的业务资产", det.Asset.ServerID), true
+			det, dErr := s.business.BuildAssetDetail(aid)
+			if dErr != nil {
+				return "获取目标业务资产失败: " + dErr.Error(), true
 			}
+			if !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+				return fmt.Sprintf("当前 MCP 令牌无权巡检该业务资产 (%s)", aid), true
+			}
+			includeActive = args.IncludeActiveMutation && det.Asset.ActiveMutationProbe
 		}
 		incHost := true
 		if args.IncludeHostPosture != nil {
@@ -673,15 +679,17 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if c.token != nil && len(c.token.AllowedServers) > 0 && sid == "" && aid == "" {
 			var allChains []vault.AttackChainFinding
 			totalHosts := 0
+			totalAssets := 0
 			for _, allowedSID := range c.token.AllowedServers {
 				r, rErr := s.business.InspectNow(c.reqCtx, business.InspectOptions{
 					ServerID:              allowedSID,
 					IncludeHostPosture:    incHost,
-					IncludeActiveMutation: args.IncludeActiveMutation,
+					IncludeActiveMutation: includeActive,
 					ForceAdminAPI:         true,
 				})
 				if rErr == nil && r != nil {
 					totalHosts += len(r.HostSnapshots)
+					totalAssets += len(r.AssetSnapshots)
 					allChains = r.AttackChains
 				}
 			}
@@ -691,17 +699,18 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 				allChains = filtered.AttackChains
 			}
 			return mustMarshalPretty(map[string]any{
-				"ok":                  true,
-				"audited_hosts_count": totalHosts,
-				"attack_chains_count": len(allChains),
-				"attack_chains":       allChains,
+				"ok":                   true,
+				"audited_assets_count": totalAssets,
+				"audited_hosts_count":  totalHosts,
+				"attack_chains_count":  len(allChains),
+				"attack_chains":        allChains,
 			}), false
 		}
 		res, err := s.business.InspectNow(c.reqCtx, business.InspectOptions{
 			AssetID:               aid,
 			ServerID:              sid,
 			IncludeHostPosture:    incHost,
-			IncludeActiveMutation: args.IncludeActiveMutation,
+			IncludeActiveMutation: includeActive,
 			ForceAdminAPI:         true,
 		})
 		if err != nil {
@@ -1536,14 +1545,41 @@ func filterApprovalsByToken(tok *vault.MCPToken, aps []vault.ExternalApproval) [
 	return out
 }
 
+func isBusinessAssetAllowedByToken(tok *vault.MCPToken, a vault.BusinessAssetView) bool {
+	if tok == nil || len(tok.AllowedServers) == 0 {
+		return true
+	}
+	if a.ServerID != "" && !isServerAllowed(tok, a.ServerID) {
+		return false
+	}
+	for _, pid := range a.PeerServerIDs {
+		if pid != "" && !isServerAllowed(tok, pid) {
+			return false
+		}
+	}
+	return true
+}
+
 func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewResponse) *business.OverviewResponse {
 	if ov == nil || tok == nil || len(tok.AllowedServers) == 0 {
 		return ov
 	}
 	cp := *ov
+	cp.Settings = ov.Settings
+	if cp.Settings.ProbeServerID != "" && !isServerAllowed(tok, cp.Settings.ProbeServerID) {
+		cp.Settings.ProbeServerID = ""
+	}
+	filteredSettingsAssets := make([]vault.BusinessAssetView, 0, len(ov.Settings.Assets))
+	for _, av := range ov.Settings.Assets {
+		if isBusinessAssetAllowedByToken(tok, av) {
+			filteredSettingsAssets = append(filteredSettingsAssets, av)
+		}
+	}
+	cp.Settings.Assets = filteredSettingsAssets
+
 	cp.Assets = make([]business.AssetCardItem, 0, len(ov.Assets))
 	for _, item := range ov.Assets {
-		if item.Asset.ServerID == "" || isServerAllowed(tok, item.Asset.ServerID) {
+		if isBusinessAssetAllowedByToken(tok, item.Asset) {
 			cp.Assets = append(cp.Assets, item)
 		}
 	}
@@ -1567,10 +1603,10 @@ func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewRes
 	}
 	cp.AttackChains = make([]vault.AttackChainFinding, 0, len(ov.AttackChains))
 	for _, ch := range ov.AttackChains {
-		allowed := len(ch.ServerIDs) == 0
+		allowed := true
 		for _, sid := range ch.ServerIDs {
-			if isServerAllowed(tok, sid) {
-				allowed = true
+			if !isServerAllowed(tok, sid) {
+				allowed = false
 				break
 			}
 		}
@@ -1578,6 +1614,89 @@ func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewRes
 			cp.AttackChains = append(cp.AttackChains, ch)
 		}
 	}
+
+	// Recompute KPI & TopAttackers strictly from token-authorized scope so unauthorized servers never leak via counters.
+	kpi := business.OverviewKPI{
+		TotalAssets:       len(cp.Assets),
+		UndiscoveredCount: len(cp.Discoveries),
+		AttackChainCount:  len(cp.AttackChains),
+	}
+	for _, ch := range cp.AttackChains {
+		if ch.Severity == vault.SeverityCritical {
+			kpi.CriticalChainCount++
+		}
+	}
+	scoreSum := 0
+	scoreCnt := 0
+	attackerAgg := make(map[string]*vault.NewAPIAttackerStat)
+	for _, item := range cp.Assets {
+		if item.Asset.Enabled {
+			kpi.EnabledAssets++
+		}
+		if snap := item.Snapshot; snap != nil {
+			scoreSum += snap.DefenseScore
+			scoreCnt++
+			kpi.WindowRequests += snap.WindowRequests
+			kpi.WindowAttackHits += snap.WindowAttackHits
+			if snap.FaultDomain == vault.BusinessFaultHealthy && snap.ThreatLevel != vault.BusinessThreatCritical && snap.ThreatLevel != vault.BusinessThreatUnderAttack {
+				kpi.HealthyAssets++
+			} else {
+				kpi.AbnormalAssets++
+			}
+			if snap.Site.TLSEnabled && snap.Site.TLSExpiryAt != nil && (!snap.Site.TLSValid || snap.Site.TLSDaysLeft <= 14) {
+				kpi.ExpiringTLSCount++
+			}
+			for _, a := range snap.TopAttackers {
+				cur, exists := attackerAgg[a.IP]
+				if !exists {
+					ac := a
+					attackerAgg[a.IP] = &ac
+				} else {
+					cur.TotalHits += a.TotalHits
+					cur.AttackHits += a.AttackHits
+					cur.LoginFails += a.LoginFails
+					cur.APIKeyFails += a.APIKeyFails
+					cur.ScanHits += a.ScanHits
+					cur.PortAttempts += a.PortAttempts
+					cur.RateLimited429 += a.RateLimited429
+					if a.MaxSeverity == vault.SeverityCritical {
+						cur.MaxSeverity = vault.SeverityCritical
+					}
+				}
+			}
+		}
+	}
+	for _, hs := range cp.HostSnapshots {
+		if hs.Reachable {
+			kpi.AuditedHosts++
+			scoreSum += hs.DefenseScore
+			scoreCnt++
+			kpi.HostRedlineFindings += hs.ActiveIssueCount
+		}
+	}
+	if scoreCnt > 0 {
+		kpi.AvgDefenseScore = scoreSum / scoreCnt
+	} else {
+		kpi.AvgDefenseScore = 100
+	}
+	for _, ev := range cp.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			kpi.ActiveEvents++
+			if ev.Status == vault.AlertStatusFiring {
+				kpi.FiringEvents++
+			}
+			if ev.Severity == vault.SeverityCritical {
+				kpi.CriticalEvents++
+			}
+		}
+	}
+	topAttackers := make([]vault.NewAPIAttackerStat, 0, len(attackerAgg))
+	for _, a := range attackerAgg {
+		topAttackers = append(topAttackers, *a)
+	}
+	kpi.UniqueAttackerIPs = len(topAttackers)
+	cp.TopAttackers = topAttackers
+	cp.KPI = kpi
 	return &cp
 }
 

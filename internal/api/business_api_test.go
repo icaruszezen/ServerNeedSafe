@@ -249,4 +249,49 @@ GW_LINE=proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 	if mcpDet.Code != http.StatusOK || !strings.Contains(mcpDet.Body.String(), "内部管理台") {
 		t.Fatalf("MCP get_business_detail failed (%d): %s", mcpDet.Code, mcpDet.Body.String())
 	}
+
+	// 7. Verify MCP token isolation does NOT leak unauthorized server's assets via Settings.Assets, KPI, or PeerServerIDs
+	otherSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "Secret-VPS", Host: "10.9.9.9", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer other: %v", err)
+	}
+	secretAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:     "机密内部库",
+		Kind:     vault.BusinessKindDataInternal,
+		ServerID: otherSrv.ID,
+		Domains:  []string{"secret-db.internal"},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset secret: %v", err)
+	}
+	peerAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:          "跨端穿透",
+		Kind:          vault.BusinessKindTunnelMesh,
+		ServerID:      createdSrv.ID,
+		PeerServerIDs: []string{otherSrv.ID},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset peer: %v", err)
+	}
+	mcpOv := mcpCall("get_business_overview", map[string]any{})
+	if mcpOv.Code != http.StatusOK {
+		t.Fatalf("MCP get_business_overview failed: %d", mcpOv.Code)
+	}
+	if strings.Contains(mcpOv.Body.String(), "机密内部库") || strings.Contains(mcpOv.Body.String(), "secret-db.internal") || strings.Contains(mcpOv.Body.String(), "跨端穿透") {
+		t.Fatalf("MCP get_business_overview leaked unauthorized server asset: %s", mcpOv.Body.String())
+	}
+	mcpPeerDet := mcpCall("get_business_detail", map[string]any{"asset_id": peerAsset.ID})
+	if !strings.Contains(mcpPeerDet.Body.String(), "无权访问") {
+		t.Fatalf("expected MCP get_business_detail to deny asset with unauthorized PeerServerID, got: %s", mcpPeerDet.Body.String())
+	}
+	mcpSecDet := mcpCall("get_business_detail", map[string]any{"asset_id": secretAsset.ID})
+	if !strings.Contains(mcpSecDet.Body.String(), "无权访问") {
+		t.Fatalf("expected MCP get_business_detail to deny unauthorized asset, got: %s", mcpSecDet.Body.String())
+	}
+	mcpInsp := mcpCall("run_business_inspection", map[string]any{})
+	if mcpInsp.Code != http.StatusOK || !strings.Contains(mcpInsp.Body.String(), "audited_assets_count") {
+		t.Fatalf("expected scoped MCP run_business_inspection to inspect allowed server assets as well, got: %s", mcpInsp.Body.String())
+	}
 }

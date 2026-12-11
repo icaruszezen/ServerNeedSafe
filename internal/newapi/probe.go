@@ -91,6 +91,9 @@ func ProbeExternalSite(
 
 	client := buildProbeHTTPClient(baseClient, inst, 8*time.Second)
 	statusEndpoint := siteURL + "/api/status"
+	if strings.HasSuffix(strings.ToLower(siteURL), "/api/status") {
+		statusEndpoint = siteURL
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusEndpoint, nil)
 	if err != nil {

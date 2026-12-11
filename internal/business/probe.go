@@ -424,24 +424,38 @@ func probeBlackhole443ViaSSH(
 	if safeIP == "" {
 		return vault.HostBlackhole443Result{}, false
 	}
+	connectHost := safeIP
+	urlHost := safeIP
+	if strings.Contains(safeIP, ":") {
+		connectHost = "[" + safeIP + "]"
+		urlHost = "[" + safeIP + "]"
+	}
 	randSNI := randomProbeSNI()
 	script := fmt.Sprintf(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 IP='%s'
+CONN_HOST='%s'
+URL_HOST='%s'
 RSNI='%s'
 echo "===SNS_BH443==="
 if command -v timeout >/dev/null 2>&1; then TO="timeout 4"; else TO=""; fi
+TCP_OPEN=0
+if command -v nc >/dev/null 2>&1; then
+  nc -z -w 3 "$IP" 443 >/dev/null 2>&1 && TCP_OPEN=1
+elif command -v timeout >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then
+  timeout 3 bash -c "</dev/tcp/${IP}/443" >/dev/null 2>&1 && TCP_OPEN=1
+fi
+printf "TCP443=%%s\n" "$TCP_OPEN"
 if command -v openssl >/dev/null 2>&1; then
-  OUT_NO=$($TO sh -c "echo | openssl s_client -connect ${IP}:443 -noservername 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName 2>/dev/null" || true)
-  OUT_RD=$($TO sh -c "echo | openssl s_client -connect ${IP}:443 -servername ${RSNI} 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName 2>/dev/null" || true)
+  OUT_NO=$($TO sh -c "echo | openssl s_client -connect '${CONN_HOST}:443' -noservername 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName 2>/dev/null" || true)
+  OUT_RD=$($TO sh -c "echo | openssl s_client -connect '${CONN_HOST}:443' -servername '${RSNI}' 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName 2>/dev/null" || true)
   printf "NO_SNI_CERT=%%s\n" "$(printf "%%s" "$OUT_NO" | tr '\n' ';')"
   printf "RD_SNI_CERT=%%s\n" "$(printf "%%s" "$OUT_RD" | tr '\n' ';')"
 fi
 if command -v curl >/dev/null 2>&1; then
-  HDR=$($TO curl -skI --max-time 3 "https://${IP}:443/" 2>/dev/null | head -n 20 || true)
-  printf "HTTP_HDR=%%s\n" "$(printf "%%s" "$HDR" | grep -iE '^(HTTP/|Location:|Server:)' | tr '\r\n' ';;')"
+  $TO curl -skI --max-time 3 "https://${URL_HOST}:443/" 2>/dev/null | tr -d '\r' | grep -iE '^(HTTP/|Location:|Server:)' | head -n 10 | sed 's/^/HDR_LINE=/' || true
 fi
 echo "===SNS_BH443_END==="
-`, safeIP, randSNI)
+`, safeIP, connectHost, urlHost, randSNI)
 
 	stdout, _, _, err := runner(ctx, probeServerID, script, 12*time.Second)
 	if err != nil || !strings.Contains(stdout, "===SNS_BH443_END===") {
@@ -458,14 +472,19 @@ echo "===SNS_BH443_END==="
 		CheckedAt: &now,
 	}
 	var sans []string
-	var noCert, rdCert, httpHdr string
+	var noCert, rdCert string
+	var hdrLines []string
+	tcp443Open := false
 	for _, line := range strings.Split(stdout, "\n") {
-		if strings.HasPrefix(line, "NO_SNI_CERT=") {
+		line = strings.TrimSpace(line)
+		if line == "TCP443=1" {
+			tcp443Open = true
+		} else if strings.HasPrefix(line, "NO_SNI_CERT=") {
 			noCert = strings.TrimSpace(strings.TrimPrefix(line, "NO_SNI_CERT="))
 		} else if strings.HasPrefix(line, "RD_SNI_CERT=") {
 			rdCert = strings.TrimSpace(strings.TrimPrefix(line, "RD_SNI_CERT="))
-		} else if strings.HasPrefix(line, "HTTP_HDR=") {
-			httpHdr = strings.TrimSpace(strings.TrimPrefix(line, "HTTP_HDR="))
+		} else if strings.HasPrefix(line, "HDR_LINE=") {
+			hdrLines = append(hdrLines, strings.TrimSpace(strings.TrimPrefix(line, "HDR_LINE=")))
 		}
 	}
 	extractDNS := func(raw string) []string {
@@ -488,18 +507,18 @@ echo "===SNS_BH443_END==="
 			sans = append(sans, d)
 		}
 	}
-	res.Port443Open = noCert != "" || rdCert != "" || httpHdr != ""
+	res.Port443Open = tcp443Open || noCert != "" || rdCert != "" || len(hdrLines) > 0
 	res.NoSNILeaked = len(noSAN) > 0
 	res.RandomSNILeaked = len(rdSAN) > 0
 	res.LeakedSANs = sans
-	for _, part := range strings.Split(httpHdr, ";;") {
-		p := strings.TrimSpace(part)
+	for _, p := range hdrLines {
 		low := strings.ToLower(p)
 		if strings.HasPrefix(low, "location:") && res.LeakedRedirect == "" {
 			res.LeakedRedirect = strings.TrimSpace(p[len("location:"):])
 			res.NoSNILeaked = true
 		} else if strings.HasPrefix(low, "server:") && res.LeakedServerHeader == "" {
 			res.LeakedServerHeader = strings.TrimSpace(p[len("server:"):])
+			res.NoSNILeaked = true
 		}
 	}
 	if !res.Port443Open {
@@ -679,7 +698,9 @@ func ProbeBusinessSite(
 		if !strings.HasPrefix(healthPath, "/") {
 			healthPath = "/" + healthPath
 		}
-		endpoint = siteURL + healthPath
+		if !strings.HasSuffix(strings.ToLower(siteURL), strings.ToLower(healthPath)) {
+			endpoint = siteURL + healthPath
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -870,7 +891,7 @@ func probeHTTP80Cleartext(
 	if err := limiter.Wait(ctx, host+":80", cfg.ProbeMaxQPS); err != nil {
 		return false
 	}
-	client := buildBusinessHTTPClient(baseClient, proxyRaw, true, 4*time.Second, false)
+	client := buildBusinessHTTPClient(baseClient, proxyRaw, false, 4*time.Second, false)
 	p := healthPath
 	if p == "" {
 		p = "/"
@@ -1061,13 +1082,13 @@ func RunActiveMutationProbes(
 
 	proxyRaw := effectiveProxyURL(asset, cfg)
 	client := buildBusinessHTTPClient(baseClient, proxyRaw, asset.SkipTLSVerify, 6*time.Second, false)
-	doProbe := func(path string, extraHeaders map[string]string) (int, string, error) {
+	doProbe := func(path string, extraHeaders map[string]string) (int, string, string, error) {
 		if wErr := limiter.Wait(ctx, u.Hostname(), cfg.ProbeMaxQPS); wErr != nil {
-			return 0, "", wErr
+			return 0, "", "", wErr
 		}
 		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+path, nil)
 		if rErr != nil {
-			return 0, "", rErr
+			return 0, "", "", rErr
 		}
 		applyBusinessProbeHeaders(req, asset, cfg, true)
 		for k, v := range extraHeaders {
@@ -1075,11 +1096,11 @@ func RunActiveMutationProbes(
 		}
 		resp, dErr := client.Do(req)
 		if dErr != nil {
-			return 0, "", dErr
+			return 0, "", "", dErr
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return resp.StatusCode, string(b), nil
+		return resp.StatusCode, strings.ToLower(resp.Header.Get("Content-Type")), string(b), nil
 	}
 
 	var results []vault.ActiveMutationProbeResult
@@ -1115,7 +1136,7 @@ func RunActiveMutationProbes(
 	}
 
 	for _, sc := range sensChecks {
-		code, body, pErr := doProbe(sc.path, nil)
+		code, _, body, pErr := doProbe(sc.path, nil)
 		if pErr != nil {
 			continue
 		}
@@ -1137,6 +1158,14 @@ func RunActiveMutationProbes(
 				Bypassed:   true,
 				Detail:     fmt.Sprintf("%s (HTTP %d)", sc.desc, code),
 			})
+		} else if sc.kind == "xmlrpc" && (code == 403 || code == 404 || code == 410 || code == 444) {
+			results = append(results, vault.ActiveMutationProbeResult{
+				Kind:       sc.kind,
+				Target:     sc.path,
+				StatusCode: code,
+				Bypassed:   false,
+				Detail:     fmt.Sprintf("xmlrpc.php 已在反代侧有效阻断 (HTTP %d)", code),
+			})
 		}
 	}
 
@@ -1153,6 +1182,42 @@ func RunActiveMutationProbes(
 		protected = protected[:3]
 	}
 
+	// Probe one nonexistent canary path so SPA catch-all 200 index.html responses are never flagged as gateway bypasses.
+	var canaryCode int
+	var canaryCT, canaryBody string
+	if len(protected) > 0 {
+		var rnd [4]byte
+		_, _ = rand.Read(rnd[:])
+		cPath := "/sns-nonexistent-" + hex.EncodeToString(rnd[:])
+		if cc, cct, cb, cErr := doProbe(cPath, nil); cErr == nil {
+			canaryCode, canaryCT, canaryBody = cc, cct, strings.TrimSpace(cb)
+		}
+	}
+	isSPAFallback := func(bp string, code int, ct, body string) bool {
+		if code < 200 || code >= 300 {
+			return false
+		}
+		trimmed := strings.TrimSpace(body)
+		if canaryCode >= 200 && canaryCode < 300 {
+			if trimmed == canaryBody {
+				return true
+			}
+			// Same HTML SPA shell served on both nonexistent canary and mutated API route
+			lowCanary := strings.ToLower(canaryBody)
+			lowBody := strings.ToLower(trimmed)
+			if (strings.Contains(canaryCT, "text/html") || strings.Contains(lowCanary, "<!doctype html") || strings.Contains(lowCanary, "<html")) &&
+				(strings.Contains(ct, "text/html") || strings.Contains(lowBody, "<!doctype html") || strings.Contains(lowBody, "<html")) {
+				return true
+			}
+		}
+		// API route returning HTML index.html on mutated path is a classic SPA fallback, not an API bypass
+		if strings.HasPrefix(strings.ToLower(bp), "/api/") &&
+			(strings.Contains(ct, "text/html") || strings.Contains(strings.ToLower(trimmed), "<!doctype html")) {
+			return true
+		}
+		return false
+	}
+
 	for _, basePath := range protected {
 		bp := strings.TrimSpace(basePath)
 		if bp == "" || bp == "/" {
@@ -1161,7 +1226,7 @@ func RunActiveMutationProbes(
 		if !strings.HasPrefix(bp, "/") {
 			bp = "/" + bp
 		}
-		baseCode, _, bErr := doProbe(bp, nil)
+		baseCode, _, _, bErr := doProbe(bp, nil)
 		if bErr != nil || (baseCode != 401 && baseCode != 403 && baseCode != 404 && baseCode != 429) {
 			continue
 		}
@@ -1188,11 +1253,11 @@ func RunActiveMutationProbes(
 			if v.path == bp {
 				continue
 			}
-			vCode, _, vErr := doProbe(v.path, nil)
+			vCode, vCT, vBody, vErr := doProbe(v.path, nil)
 			if vErr != nil {
 				continue
 			}
-			bypassed := vCode >= 200 && vCode < 300
+			bypassed := vCode >= 200 && vCode < 300 && !isSPAFallback(bp, vCode, vCT, vBody)
 			if bypassed {
 				results = append(results, vault.ActiveMutationProbeResult{
 					Kind:       v.kind,
@@ -1205,11 +1270,11 @@ func RunActiveMutationProbes(
 		}
 
 		// XFF spoof comparison on restricted route
-		xffCode, _, xErr := doProbe(bp, map[string]string{
+		xffCode, xCT, xBody, xErr := doProbe(bp, map[string]string{
 			"X-Forwarded-For": "127.0.0.1",
 			"X-Real-IP":       "127.0.0.1",
 		})
-		if xErr == nil && xffCode >= 200 && xffCode < 300 && (baseCode == 401 || baseCode == 403 || baseCode == 429) {
+		if xErr == nil && xffCode >= 200 && xffCode < 300 && !isSPAFallback(bp, xffCode, xCT, xBody) && (baseCode == 401 || baseCode == 403 || baseCode == 429) {
 			results = append(results, vault.ActiveMutationProbeResult{
 				Kind:       "xff_spoof",
 				Target:     bp,
@@ -1234,14 +1299,30 @@ func ProbeRetiredTargets(
 	cfg vault.BusinessSettings,
 	limiter *targetRateLimiter,
 ) vault.RetiredAssetAuditResult {
-	targets := slices.Clone(asset.RetiredTargets)
-	for _, d := range asset.Domains {
-		if !slices.Contains(targets, d) {
-			targets = append(targets, d)
+	seenRetired := make(map[string]bool)
+	var targets []string
+	addRetired := func(raw string) {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			return
 		}
+		canon := strings.ToLower(strings.TrimRight(t, "/"))
+		canon = strings.TrimPrefix(canon, "https://")
+		canon = strings.TrimPrefix(canon, "http://")
+		if seenRetired[canon] {
+			return
+		}
+		seenRetired[canon] = true
+		targets = append(targets, t)
 	}
-	if asset.SiteURL != "" && !slices.Contains(targets, asset.SiteURL) {
-		targets = append(targets, asset.SiteURL)
+	for _, rt := range asset.RetiredTargets {
+		addRetired(rt)
+	}
+	if asset.SiteURL != "" {
+		addRetired(asset.SiteURL)
+	}
+	for _, d := range asset.Domains {
+		addRetired(d)
 	}
 	res := vault.RetiredAssetAuditResult{
 		Checked: true,

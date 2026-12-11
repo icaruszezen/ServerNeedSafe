@@ -496,7 +496,7 @@ func EvaluateInspection(
 	}
 
 	// Classify dual-perspective Fault Domain
-	classifyFaultDomain(snap, inst)
+	classifyFaultDomain(snap, inst, hostRes != nil)
 
 	var events []vault.NewAPISecurityEvent
 	addEvent := func(ev vault.NewAPISecurityEvent) {
@@ -822,12 +822,15 @@ func EvaluateInspection(
 		// 1c. Redemption Code Brute-force
 		if strings.HasPrefix(lowerPath, "/api/user/topup") && (r.StatusCode >= 400 || r.Method == "POST") {
 			recordBucket(bRedeem, r, cleanPath)
-			snap.WindowAttackHits++
 			tr := getTracker(r.ClientIP)
-			tr.stat.AttackHits++
-			tr.ruleSet["兑换码爆破"] = true
+			tr.stat.TotalHits++
 			tr.pathSet[cleanPath] = true
 			recordTarget(cleanPath, "path", "credential_bruteforce", r.ClientIP)
+			if r.StatusCode >= 400 {
+				snap.WindowAttackHits++
+				tr.stat.AttackHits++
+				tr.ruleSet["兑换码爆破"] = true
+			}
 			continue
 		}
 
@@ -1269,7 +1272,7 @@ func EvaluateInspection(
 	}
 
 	siteOK := !siteStatus.Configured || (siteStatus.Reachable && siteStatus.APIStatusOK && (!inst.CheckHomepage || siteStatus.HomepageOK))
-	ctrOK := inst.ContainerName == "" || (snap.Container.Found && snap.Container.Running && !snap.Container.OOMKilled && snap.Container.Health != "unhealthy")
+	ctrOK := inst.ContainerName == "" || hostRes == nil || (snap.Container.Found && snap.Container.Running && !snap.Container.OOMKilled && snap.Container.Health != "unhealthy")
 
 	sample := vault.NewAPISamplePoint{
 		Timestamp:     now,
@@ -1289,8 +1292,8 @@ func EvaluateInspection(
 	return snap, sample, events
 }
 
-func classifyFaultDomain(snap *vault.NewAPIInstanceSnapshot, inst vault.NewAPIInstance) {
-	ctrDown := inst.ContainerName != "" && (!snap.Container.Found || !snap.Container.Running || snap.Container.OOMKilled)
+func classifyFaultDomain(snap *vault.NewAPIInstanceSnapshot, inst vault.NewAPIInstance, hasHostTelemetry bool) {
+	ctrDown := hasHostTelemetry && inst.ContainerName != "" && (!snap.Container.Found || !snap.Container.Running || snap.Container.OOMKilled)
 	extDown := snap.Site.Configured && (!snap.Site.Reachable || !snap.Site.APIStatusOK || (inst.CheckHomepage && !snap.Site.HomepageOK))
 	loopOK := snap.Loopback.Checked && snap.Loopback.Reachable && snap.Loopback.APIStatusOK
 	loopFail := snap.Loopback.Checked && (!snap.Loopback.Reachable || !snap.Loopback.APIStatusOK)
