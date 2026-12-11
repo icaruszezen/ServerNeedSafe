@@ -160,26 +160,56 @@ fi
 
 echo "===BIZ_HOST:PRIV_INV==="
 if [ "$SNS_OS" != "Darwin" ] && [ -d /proc ]; then
-  sns_low 4 ps -eo pid=,uid=,comm=,args= | awk '$2 == 0 && $1 ~ /^[0-9]+$/ {print $0}' | head -n 120 | while read -r pid uid comm args; do
-    [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ] || continue
-    exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || readlink "/proc/$pid/exe" 2>/dev/null || true)
-    case "$exe" in
-      ""|/usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/lib/*|/usr/lib/*|/usr/libexec/*) ;;
-      /*)
-        st=$(stat -c '%U|%G|%a' "$exe" 2>/dev/null || true)
-        [ -n "$st" ] && printf "PI=exe|%s|%s|%s|%s\n" "$pid" "$comm" "$exe" "$st"
-        pdir=$(dirname "$exe")
-        dst=$(stat -c '%U|%G|%a' "$pdir" 2>/dev/null || true)
-        [ -n "$dst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$pdir" "$dst"
-        ;;
-    esac
+  HOST_ROOT_ID=$(stat -L -c '%d:%i' /proc/1/root 2>/dev/null || true)
+  HOST_PID_NS=$(readlink /proc/1/ns/pid 2>/dev/null || true)
+  sns_low 4 ps -eo pid=,ppid=,uid=,comm=,args= | awk '$3 == 0 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 != 2 && $2 != 2 {print $0}' | head -n 200 | while read -r pid ppid uid comm args; do
+    [ -r "/proc/$pid/cmdline" ] || continue
+    _cmd=$(head -c 256 "/proc/$pid/cmdline" 2>/dev/null | tr -d '\0' || true)
+    [ -n "$_cmd" ] || continue
+    if [ -n "$HOST_ROOT_ID" ]; then
+      proot=$(stat -L -c '%d:%i' "/proc/$pid/root" 2>/dev/null || true)
+      [ -n "$proot" ] && [ "$proot" != "$HOST_ROOT_ID" ] && continue
+    fi
+    if [ -n "$HOST_PID_NS" ]; then
+      pns=$(readlink "/proc/$pid/ns/pid" 2>/dev/null || true)
+      [ -n "$pns" ] && [ "$pns" != "$HOST_PID_NS" ] && continue
+    fi
+    if [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ]; then
+      exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+      case "$exe" in
+        ""|/proc|/proc/*|/sys|/sys/*|*" (deleted)"|/usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/lib/*|/usr/lib/*|/usr/libexec/*) ;;
+        /*)
+          if [ -e "$exe" ]; then
+            st=$(stat -L -c '%U|%G|%a' "$exe" 2>/dev/null || true)
+            [ -n "$st" ] && printf "PI=exe|%s|%s|%s|%s\n" "$pid" "$comm" "$exe" "$st"
+            pdir=$(dirname "$exe")
+            dst=$(stat -L -c '%U|%G|%a' "$pdir" 2>/dev/null || true)
+            [ -n "$dst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$pdir" "$dst"
+          fi
+          ;;
+      esac
+    fi
     cfg=$(printf "%s\n" "$args" | awk '{for(i=1;i<=NF;i++){if(($i=="-c"||$i=="--config"||$i=="-f") && $(i+1) ~ /^\//){print $(i+1); exit} else if($i ~ /^--config=\//){sub(/^--config=/,"",$i); print $i; exit}}}')
+    case "$cfg" in /proc|/proc/*|/sys|/sys/*) cfg="" ;; esac
     if [ -n "$cfg" ] && [ -e "$cfg" ]; then
-      cst=$(stat -c '%U|%G|%a' "$cfg" 2>/dev/null || true)
+      cst=$(stat -L -c '%U|%G|%a' "$cfg" 2>/dev/null || true)
       [ -n "$cst" ] && printf "PI=config|%s|%s|%s|%s\n" "$pid" "$comm" "$cfg" "$cst"
       cdir=$(dirname "$cfg")
-      cdst=$(stat -c '%U|%G|%a' "$cdir" 2>/dev/null || true)
+      cdst=$(stat -L -c '%U|%G|%a' "$cdir" 2>/dev/null || true)
       [ -n "$cdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$cdir" "$cdst"
+      rcfg=$(readlink -f "$cfg" 2>/dev/null || true)
+      case "$rcfg" in
+        ""|/proc|/proc/*|/sys|/sys/*) ;;
+        /*)
+          if [ -e "$rcfg" ]; then
+            rcdir=$(dirname "$rcfg")
+            if [ "$rcdir" != "$cdir" ]; then
+              rcdst=$(stat -L -c '%U|%G|%a' "$rcdir" 2>/dev/null || true)
+              [ -n "$rcdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$rcdir" "$rcdst"
+            fi
+          fi
+          ;;
+      esac
     fi
   done | head -n 80
 fi
@@ -374,6 +404,7 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 	distroPkgSrc := ""
 	var ipRules []string
 	var ipRoutes []string
+	seenPI := make(map[string]bool)
 
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -605,7 +636,11 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 		case "PRIV_INV":
 			if strings.HasPrefix(line, "PI=") {
 				if f, ok := parsePrivilegeInversionLine(strings.TrimPrefix(line, "PI=")); ok {
-					res.PrivilegeInversions = append(res.PrivilegeInversions, f)
+					dedupKey := f.PathKind + "\x00" + f.Path
+					if !seenPI[dedupKey] {
+						seenPI[dedupKey] = true
+						res.PrivilegeInversions = append(res.PrivilegeInversions, f)
+					}
 				}
 			}
 
@@ -936,8 +971,13 @@ func parsePrivilegeInversionLine(raw string) (vault.PrivilegeInversionFinding, b
 	group := strings.TrimSpace(parts[5])
 	modeStr := strings.TrimSpace(parts[6])
 
-	// Ignore harmless system temp or root-only safe files
-	if targetPath == "" || targetPath == "/" || targetPath == "/etc" || targetPath == "/var" || targetPath == "/usr" {
+	// Ignore harmless system temp/root-only dirs and defense-in-depth reject kernel thread PID 2,
+	// procfs/sysfs pseudo-paths (e.g. /proc/<pid>/exe 0777 symlink), and unlinked (deleted) binaries.
+	if pid == 2 ||
+		targetPath == "" || targetPath == "/" || targetPath == "/etc" || targetPath == "/var" || targetPath == "/usr" ||
+		targetPath == "/proc" || strings.HasPrefix(targetPath, "/proc/") ||
+		targetPath == "/sys" || strings.HasPrefix(targetPath, "/sys/") ||
+		strings.HasSuffix(targetPath, " (deleted)") {
 		return vault.PrivilegeInversionFinding{}, false
 	}
 	modeVal, err := strconv.ParseUint(modeStr, 8, 32)
