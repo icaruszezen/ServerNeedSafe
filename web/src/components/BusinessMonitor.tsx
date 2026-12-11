@@ -584,6 +584,10 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   }, [servers]);
 
   const policyHydratedRef = useRef(false);
+  const onBadgeChangeRef = useRef(onBadgeChange);
+  const onNotifyRef = useRef(onNotify);
+  onBadgeChangeRef.current = onBadgeChange;
+  onNotifyRef.current = onNotify;
 
   const hydratePolicy = useCallback((settings: BusinessSettingsView) => {
     policyHydratedRef.current = true;
@@ -610,37 +614,34 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         const firingCount =
           res.kpi.firing_events ??
           (res.events || []).filter((ev) => ev.status === 'firing').length;
-        onBadgeChange?.(
+        onBadgeChangeRef.current?.(
           firingCount,
           res.kpi.undiscovered_count || 0,
           res.kpi.attack_chain_count || 0
         );
       } catch (err) {
         if (!silent) {
-          onNotify(err instanceof Error ? err.message : '加载业务监控数据失败');
+          onNotifyRef.current(err instanceof Error ? err.message : '加载业务监控数据失败');
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [hydratePolicy, onBadgeChange, onNotify]
+    [hydratePolicy]
   );
 
-  const loadAssetDetail = useCallback(
-    async (id: string) => {
-      if (!id) return;
-      setDetailLoading(true);
-      try {
-        const det = await api.getBusinessAssetDetail(id);
-        setAssetDetail(det);
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : '加载业务详情失败');
-      } finally {
-        setDetailLoading(false);
-      }
-    },
-    [onNotify]
-  );
+  const loadAssetDetail = useCallback(async (id: string) => {
+    if (!id) return;
+    setDetailLoading(true);
+    try {
+      const det = await api.getBusinessAssetDetail(id);
+      setAssetDetail(det);
+    } catch (err) {
+      onNotifyRef.current(err instanceof Error ? err.message : '加载业务详情失败');
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadOverview(false);
@@ -856,7 +857,12 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   const handleAddWhitelist = async (ip: string, assetId = '') => {
     try {
-      await api.addBusinessWhitelist(ip, assetId);
+      const res = await api.addBusinessWhitelist(ip, assetId);
+      if (!assetId && res?.settings) {
+        const nextTrusted = res.settings.trusted_ips || [];
+        setPolicyTrustedText(nextTrusted.join('\n'));
+        setPolicyDraft((prev) => (prev ? { ...prev, trusted_ips: nextTrusted } : res.settings));
+      }
       onNotify(`已将 ${ip} 加入${assetId ? '该业务' : '全局'}可信白名单`);
       await loadOverview(true);
     } catch (err) {
@@ -1523,7 +1529,9 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           <span className="biz-kv-label">TLS 协议与有效期</span>
                           <strong>
                             {assetDetail.snapshot.site.tls_enabled
-                              ? `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 剩 ${assetDetail.snapshot.site.tls_days_left} 天`
+                              ? assetDetail.snapshot.site.tls_expiry_at
+                                ? `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 剩 ${assetDetail.snapshot.site.tls_days_left} 天`
+                                : `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 证书未获取`
                               : '未启用 HTTPS'}
                             {assetDetail.snapshot.site.weak_tls_detected && (
                               <span className="pill pill-danger" style={{ marginLeft: 6 }}>弱 TLS</span>
@@ -2957,6 +2965,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       />
                     </div>
                     <div className="field">
+                      <label>反代配置文件路径（可选，留空自动执行 nginx -T / Caddyfile）</label>
+                      <input
+                        className="input"
+                        value={form.proxy_config_path}
+                        onChange={(e) => setForm({ ...form, proxy_config_path: e.target.value })}
+                        placeholder="/etc/nginx/sites-enabled/site.conf"
+                      />
+                    </div>
+                    <div className="field">
                       <label>受保护敏感路由（逗号分隔，用于主动变异绕过测试）</label>
                       <input
                         className="input"
@@ -2983,7 +3000,50 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       />
                       <span>允许对该业务执行主动无害变异探测（大小写 / 双斜杠 / 编码 / XFF / .git/.env）</span>
                     </label>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.check_homepage}
+                        onChange={(e) => setForm({ ...form, check_homepage: e.target.checked })}
+                      />
+                      <span>同时拨测站点首页根路径（/）可用性</span>
+                    </label>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.skip_tls_verify}
+                        onChange={(e) => setForm({ ...form, skip_tls_verify: e.target.checked })}
+                      />
+                      <span>跳过自签 TLS 证书链校验（仅内网自签场景勾选）</span>
+                    </label>
                   </div>
+                  {form.behind_cdn && (
+                    <div className="na-form-grid" style={{ marginTop: 8 }}>
+                      <div className="field">
+                        <label>源站真实 IP（可选，留空自动使用主绑定服务器 IP）</label>
+                        <input
+                          className="input"
+                          value={form.origin_ip}
+                          onChange={(e) => setForm({ ...form, origin_ip: e.target.value })}
+                          placeholder="203.0.113.10"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>CDN / WAF 提供商</label>
+                        <select
+                          className="input"
+                          value={form.cdn_provider}
+                          onChange={(e) => setForm({ ...form, cdn_provider: e.target.value })}
+                        >
+                          <option value="">自动 / 其他</option>
+                          <option value="cloudflare">Cloudflare</option>
+                          <option value="aliyun">阿里云 CDN / ESA</option>
+                          <option value="tencent">腾讯云 EdgeOne / CDN</option>
+                          <option value="custom">自定义反代 / WAF</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
 
@@ -3253,14 +3313,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                 </div>
               </div>
-              <label className="field-check" style={{ marginTop: 8 }}>
-                <input
-                  type="checkbox"
-                  checked={form.inspect_now}
-                  onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
-                />
-                <span>保存后立即执行一次纵深安全巡检</span>
-              </label>
+              <div className="na-check-list" style={{ marginTop: 8 }}>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={form.enabled}
+                    onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                  />
+                  <span>启用该业务的 7×24 自动巡检与告警</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={form.inspect_now}
+                    onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
+                  />
+                  <span>保存后立即执行一次纵深安全巡检</span>
+                </label>
+              </div>
 
               <div className="modal-footer" style={{ marginTop: 14 }}>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
@@ -3312,20 +3382,21 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               )}
               <div className="na-cmd-list">
                 {(() => {
-                  const isIPv6 = blockModal.ip.includes(':');
+                  const safeIP = blockModal.ip.replace(/[^0-9a-fA-F:./]/g, '');
+                  const isIPv6 = safeIP.includes(':');
                   const iptBin = isIPv6 ? 'ip6tables' : 'iptables';
                   return [
                     {
                       label: 'UFW 置顶拒绝（推荐）',
-                      cmd: `sudo ufw insert 1 deny from ${blockModal.ip} to any comment 'sns-business-block'`,
+                      cmd: `sudo ufw insert 1 deny from ${safeIP} to any comment 'sns-business-block'`,
                     },
                     {
                       label: `${iptBin} / DOCKER-USER 阻断（含容器流量）`,
-                      cmd: `sudo ${iptBin} -I INPUT 1 -s ${blockModal.ip} -j DROP && sudo ${iptBin} -I DOCKER-USER 1 -s ${blockModal.ip} -j DROP 2>/dev/null || true`,
+                      cmd: `sudo ${iptBin} -I INPUT 1 -s ${safeIP} -j DROP && sudo ${iptBin} -I DOCKER-USER 1 -s ${safeIP} -j DROP 2>/dev/null || true`,
                     },
                     {
                       label: '只读核查该 IP 近期反代访问记录',
-                      cmd: `grep -F -- '${blockModal.ip}' /var/log/nginx/access.log /www/wwwlogs/*.log 2>/dev/null | tail -n 30`,
+                      cmd: `grep -F -- '${safeIP}' /var/log/nginx/access.log /www/wwwlogs/*.log 2>/dev/null | tail -n 30`,
                     },
                   ];
                 })().map((item) => (

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +49,8 @@ func TestBusinessMonitorAPI_AndMCP_EndToEnd(t *testing.T) {
 	}))
 	defer mockSite.Close()
 
+	var sshCalledServers []string
+	var sshCalledMu sync.Mutex
 	sshMgr := sshmanager.NewManager(store)
 	monEng := monitor.NewEngine(store, sshMgr)
 	bizSvc := business.NewService(business.ServiceConfig{
@@ -56,6 +59,9 @@ func TestBusinessMonitorAPI_AndMCP_EndToEnd(t *testing.T) {
 		HTTPClient:      mockSite.Client(),
 		DisableAutoLoop: true,
 		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			sshCalledMu.Lock()
+			sshCalledServers = append(sshCalledServers, serverID)
+			sshCalledMu.Unlock()
 			if strings.Contains(script, "BIZ_DISC_START") {
 				return `===BIZ_DISC_START===
 CTR=aa11bb22|new-api|calciumion/new-api:latest|running|Up 2d|127.0.0.1:3000->3000/tcp
@@ -275,13 +281,66 @@ GW_LINE=proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 	if err != nil {
 		t.Fatalf("UpsertBusinessAsset peer: %v", err)
 	}
+	// Inject an event for peerAsset (hosted on createdSrv, but references unauthorized otherSrv via PeerServerIDs)
+	// and a cross-server attack chain linking createdSrv + otherSrv + ProbeServerID=otherSrv.
+	_, _ = store.UpdateBusinessSettings(vault.BusinessSettingsUpdateInput{ProbeServerID: &otherSrv.ID}, "127.0.0.1")
+	_, _, _ = store.RecordBusinessAssetSweep(&vault.BusinessAssetSnapshot{
+		AssetID: peerAsset.ID, AssetName: peerAsset.Name, ServerID: createdSrv.ID, CollectedAt: time.Now().UTC(),
+	}, nil, vault.NewAPILogCursor{}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:   "biz|" + peerAsset.ID + "|biz_tunnel_crypto_missing",
+			Scope:      "business",
+			AssetID:    peerAsset.ID,
+			AssetName:  peerAsset.Name,
+			ServerID:   createdSrv.ID,
+			RuleKind:   "biz_tunnel_crypto_missing",
+			Severity:   vault.SeverityCritical,
+			Status:     vault.AlertStatusFiring,
+			Title:      "SECRET_PEER_TUNNEL_EVENT",
+		},
+	}, nil)
+	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
+		{
+			ID:          "chain-cross-secret",
+			ChainType:   "tunnel_plain_mesh_pivot",
+			Title:       "SECRET_CROSS_SERVER_CHAIN",
+			Severity:    vault.SeverityCritical,
+			ServerIDs:   []string{createdSrv.ID, otherSrv.ID},
+			ServerNames: []string{createdSrv.Name, otherSrv.Name},
+			AssetIDs:    []string{upsertResp.Asset.ID},
+		},
+	}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey: "bizchain|chain-cross-secret",
+			Scope:    "attack_chain",
+			ServerID: "",
+			RuleKind: "biz_attack_chain_detected",
+			Severity: vault.SeverityCritical,
+			Status:   vault.AlertStatusFiring,
+			Title:    "SECRET_CROSS_SERVER_CHAIN_EVENT",
+		},
+	}, time.Now().UTC())
+
 	mcpOv := mcpCall("get_business_overview", map[string]any{})
 	if mcpOv.Code != http.StatusOK {
 		t.Fatalf("MCP get_business_overview failed: %d", mcpOv.Code)
 	}
-	if strings.Contains(mcpOv.Body.String(), "机密内部库") || strings.Contains(mcpOv.Body.String(), "secret-db.internal") || strings.Contains(mcpOv.Body.String(), "跨端穿透") {
-		t.Fatalf("MCP get_business_overview leaked unauthorized server asset: %s", mcpOv.Body.String())
+	ovBody := mcpOv.Body.String()
+	for _, forbidden := range []string{
+		"机密内部库", "secret-db.internal", "跨端穿透",
+		"SECRET_PEER_TUNNEL_EVENT", "SECRET_CROSS_SERVER_CHAIN", otherSrv.ID,
+	} {
+		if strings.Contains(ovBody, forbidden) {
+			t.Fatalf("MCP get_business_overview leaked unauthorized marker %q: %s", forbidden, ovBody)
+		}
 	}
+
+	// Allowed asset detail MUST still filter out cross-server attack chains referencing otherSrv!
+	mcpAllowedDet := mcpCall("get_business_detail", map[string]any{"asset_id": upsertResp.Asset.ID})
+	if mcpAllowedDet.Code != http.StatusOK || strings.Contains(mcpAllowedDet.Body.String(), "SECRET_CROSS_SERVER_CHAIN") {
+		t.Fatalf("MCP get_business_detail leaked cross-server chain referencing unauthorized server: %s", mcpAllowedDet.Body.String())
+	}
+
 	mcpPeerDet := mcpCall("get_business_detail", map[string]any{"asset_id": peerAsset.ID})
 	if !strings.Contains(mcpPeerDet.Body.String(), "无权访问") {
 		t.Fatalf("expected MCP get_business_detail to deny asset with unauthorized PeerServerID, got: %s", mcpPeerDet.Body.String())
@@ -290,8 +349,21 @@ GW_LINE=proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 	if !strings.Contains(mcpSecDet.Body.String(), "无权访问") {
 		t.Fatalf("expected MCP get_business_detail to deny unauthorized asset, got: %s", mcpSecDet.Body.String())
 	}
+
+	// Reset SSH call tracker and verify scoped run_business_inspection NEVER runs SSH on unauthorized otherSrv (even via peerAsset.PeerServerIDs!)
+	sshCalledMu.Lock()
+	sshCalledServers = nil
+	sshCalledMu.Unlock()
 	mcpInsp := mcpCall("run_business_inspection", map[string]any{})
 	if mcpInsp.Code != http.StatusOK || !strings.Contains(mcpInsp.Body.String(), "audited_assets_count") {
 		t.Fatalf("expected scoped MCP run_business_inspection to inspect allowed server assets as well, got: %s", mcpInsp.Body.String())
+	}
+	sshCalledMu.Lock()
+	calledCopy := append([]string(nil), sshCalledServers...)
+	sshCalledMu.Unlock()
+	for _, sid := range calledCopy {
+		if sid == otherSrv.ID {
+			t.Fatalf("scoped MCP run_business_inspection executed SSH on unauthorized peer server %s! calls=%v", otherSrv.ID, calledCopy)
+		}
 	}
 }

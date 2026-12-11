@@ -2230,6 +2230,7 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 	if s.businessRT != nil {
 		now := time.Now().UTC()
 		bizDirty := false
+		removedChainKeys := make(map[string]bool)
 		if _, hadHost := s.businessRT.HostSnapshots[id]; hadHost {
 			delete(s.businessRT.HostSnapshots, id)
 			bizDirty = true
@@ -2243,18 +2244,48 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 		}
 		prevChainLen := len(s.businessRT.AttackChains)
 		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
-			return slices.Contains(c.ServerIDs, id)
+			if slices.Contains(c.ServerIDs, id) {
+				removedChainKeys["bizchain|"+c.ID] = true
+				return true
+			}
+			return false
 		})
 		if len(s.businessRT.AttackChains) != prevChainLen {
 			bizDirty = true
 		}
+		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
-			if ev.ServerID == id && ev.Status != AlertStatusResolved && (ev.Scope == "host" || ev.Scope == "attack_chain") {
+			if (ev.ServerID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
+				if ev.AssetID != "" {
+					touchedAssets[ev.AssetID] = true
+				}
 				bizDirty = true
+			}
+		}
+		for aid := range touchedAssets {
+			if snap := s.businessRT.AssetSnapshots[aid]; snap != nil {
+				cnt := 0
+				for _, ev := range s.businessRT.Events {
+					if ev.AssetID == aid && ev.Status != AlertStatusResolved {
+						cnt++
+					}
+				}
+				snap.ActiveEventCount = cnt
+			}
+		}
+		if len(removedChainKeys) > 0 && s.monitorRT != nil {
+			for i := range s.monitorRT.Alerts {
+				al := &s.monitorRT.Alerts[i]
+				if removedChainKeys[al.DedupKey] && al.Status != AlertStatusResolved {
+					t := now
+					al.Status = AlertStatusResolved
+					al.ResolvedAt = &t
+					s.dirtyMonitor = true
+				}
 			}
 		}
 		if bizDirty {

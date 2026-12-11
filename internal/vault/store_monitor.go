@@ -2154,7 +2154,7 @@ func (s *Store) SilenceServerMonitorAlerts(serverID string) {
 		}
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if al.ServerID == serverID && al.Status != AlertStatusResolved {
+			if al.ServerID == serverID && al.Status != AlertStatusResolved && !isExternalDomainAlertKind(al.RuleKind) {
 				al.Status = AlertStatusResolved
 				al.ResolvedAt = &now
 				al.LastSeenAt = now

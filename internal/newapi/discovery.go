@@ -207,7 +207,7 @@ echo "===NEWAPI_DISC_PROXY==="
 # Read-only bounded reverse proxy config scan (Nginx / OpenResty / 1Panel / BaoTa / Caddy)
 for dir in /etc/nginx/sites-enabled /etc/nginx/conf.d /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d /usr/local/openresty/nginx/conf/vhost; do
   [ -d "$dir" ] || continue
-  for f in "$dir"/*.conf "$dir"/*; do
+  for f in "$dir"/*; do
     [ -f "$f" ] || continue
     grep -q 'proxy_pass' "$f" 2>/dev/null || continue
     awk -v fname="$f" '

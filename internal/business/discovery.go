@@ -2,6 +2,7 @@ package business
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -401,7 +402,8 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			var doms []string
 			for _, tok := range strings.Fields(namesRaw) {
 				clean := strings.ToLower(strings.TrimSpace(tok))
-				if clean != "" && clean != "_" && clean != "localhost" && strings.Contains(clean, ".") && !strings.HasPrefix(clean, "~") {
+				if clean != "" && clean != "_" && clean != "localhost" && strings.Contains(clean, ".") &&
+					!strings.HasPrefix(clean, "~") && !strings.HasPrefix(clean, ".") && !strings.Contains(clean, "*") {
 					if !slices.Contains(doms, clean) {
 						doms = append(doms, clean)
 					}
@@ -472,9 +474,16 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			}
 
 			var detectedPort int
-			if idx := strings.LastIndex(proxyPass, ":"); idx > 0 {
-				rest := strings.TrimRight(proxyPass[idx+1:], "/")
-				if p, err := strconv.Atoi(rest); err == nil && p > 0 {
+			if pu, pErr := url.Parse(strings.TrimSpace(proxyPass)); pErr == nil && pu.Port() != "" {
+				if p, err := strconv.Atoi(pu.Port()); err == nil && p > 0 {
+					detectedPort = p
+				}
+			} else if idx := strings.LastIndex(proxyPass, ":"); idx > 0 {
+				rest := proxyPass[idx+1:]
+				if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+					rest = rest[:slash]
+				}
+				if p, err := strconv.Atoi(strings.TrimSpace(rest)); err == nil && p > 0 {
 					detectedPort = p
 				}
 			}
@@ -501,7 +510,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 
 		case strings.HasPrefix(line, "CADDY_DOM="):
 			dom := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "CADDY_DOM=")))
-			if dom == "" || !strings.Contains(dom, ".") {
+			if dom == "" || !strings.Contains(dom, ".") || strings.Contains(dom, "*") || strings.HasPrefix(dom, ".") {
 				continue
 			}
 			add(vault.BusinessDiscoveredCandidate{

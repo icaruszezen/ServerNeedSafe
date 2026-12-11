@@ -265,6 +265,67 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 	if err != nil {
 		return BusinessSettingsView{}, err
 	}
+	// Resolve active alerts/events for rules explicitly disabled by the operator (consistent with UpdateMonitorPolicy/UpdateNewAPISettings)
+	if in.Rules != nil {
+		disabledKinds := make(map[string]bool)
+		for _, r := range out.Rules {
+			if !r.Enabled {
+				disabledKinds[r.Kind] = true
+			}
+		}
+		if len(disabledKinds) > 0 {
+			now := time.Now().UTC()
+			s.rtMu.Lock()
+			if s.businessRT != nil {
+				touchedAssets := make(map[string]bool)
+				bizChanged := false
+				for i := range s.businessRT.Events {
+					ev := &s.businessRT.Events[i]
+					if disabledKinds[ev.RuleKind] && ev.Status != AlertStatusResolved {
+						t := now
+						ev.Status = AlertStatusResolved
+						ev.ResolvedAt = &t
+						if ev.AssetID != "" {
+							touchedAssets[ev.AssetID] = true
+						}
+						bizChanged = true
+					}
+				}
+				if bizChanged {
+					for aid := range touchedAssets {
+						if snap := s.businessRT.AssetSnapshots[aid]; snap != nil {
+							cnt := 0
+							for _, ev := range s.businessRT.Events {
+								if ev.AssetID == aid && ev.Status != AlertStatusResolved {
+									cnt++
+								}
+							}
+							snap.ActiveEventCount = cnt
+						}
+					}
+					s.dirtyBusiness = true
+				}
+			}
+			if s.monitorRT != nil {
+				monChanged := false
+				for i := range s.monitorRT.Alerts {
+					al := &s.monitorRT.Alerts[i]
+					if disabledKinds[al.RuleKind] && al.Status != AlertStatusResolved {
+						t := now
+						al.Status = AlertStatusResolved
+						al.ResolvedAt = &t
+						al.LastSeenAt = now
+						monChanged = true
+					}
+				}
+				if monChanged {
+					s.dirtyMonitor = true
+				}
+			}
+			s.rtMu.Unlock()
+			s.triggerFlush()
+		}
+	}
 	s.RecordAudit("business.policy.update", "business-monitor", "更新业务安全纵深监控策略与规则阈值", clientIP, true)
 	return out.ToView(), nil
 }
@@ -285,7 +346,7 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 	if kind == BusinessKindNewAPI && strings.TrimSpace(in.ContainerName) == "" {
 		return BusinessAssetView{}, BusinessSettingsView{}, fmt.Errorf("%w: NewAPI 业务请填写容器名称", ErrInvalidInput)
 	}
-	if kind == BusinessKindRetired && len(in.RetiredTargets) == 0 && len(in.Domains) == 0 && siteURL == "" {
+	if kind == BusinessKindRetired && !hasNonEmptyTrimmed(in.RetiredTargets) && !hasNonEmptyTrimmed(in.Domains) && siteURL == "" {
 		return BusinessAssetView{}, BusinessSettingsView{}, fmt.Errorf("%w: 退役禁复活清单请至少填写一个旧域名、URL 或 IP:端口", ErrInvalidInput)
 	}
 	if siteURL != "" {
@@ -532,15 +593,25 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 	}
 
 	now := time.Now().UTC()
+	removedChainKeys := make(map[string]bool)
 	s.rtMu.Lock()
 	if s.businessRT != nil {
 		delete(s.businessRT.AssetSnapshots, id)
 		delete(s.businessRT.HistoryByAsset, id)
 		delete(s.businessRT.LogCursors, id)
+		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
+			if slices.Contains(c.AssetIDs, id) {
+				removedChainKeys["bizchain|"+c.ID] = true
+				return true
+			}
+			return false
+		})
 		for i := range s.businessRT.Events {
-			if s.businessRT.Events[i].AssetID == id && s.businessRT.Events[i].Status != AlertStatusResolved {
-				s.businessRT.Events[i].Status = AlertStatusResolved
-				s.businessRT.Events[i].ResolvedAt = &now
+			ev := &s.businessRT.Events[i]
+			if (ev.AssetID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
 			}
 		}
 		s.dirtyBusiness = true
@@ -551,10 +622,11 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		changed := false
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA)) &&
+			if (strings.HasPrefix(al.DedupKey, prefixBiz) || strings.HasPrefix(al.DedupKey, prefixNA) || removedChainKeys[al.DedupKey]) &&
 				al.Status != AlertStatusResolved {
+				t := now
 				al.Status = AlertStatusResolved
-				al.ResolvedAt = &now
+				al.ResolvedAt = &t
 				changed = true
 			}
 		}
@@ -1235,7 +1307,7 @@ func (s *Store) UpdateBusinessEventStatus(eventID string, status AlertStatus, cl
 	if found && dedupKey != "" && s.monitorRT != nil {
 		for i := range s.monitorRT.Alerts {
 			al := &s.monitorRT.Alerts[i]
-			if al.DedupKey == dedupKey && al.Status != AlertStatusResolved {
+			if businessDedupKeysEquivalent(al.DedupKey, dedupKey) && al.Status != AlertStatusResolved {
 				al.Status = status
 				if status == AlertStatusAcknowledged {
 					al.AcknowledgedAt = &now
@@ -1316,7 +1388,7 @@ func (s *Store) mirrorAlertStatusToBusinessLocked(dedupKey string, status AlertS
 	changed := false
 	for i := range s.businessRT.Events {
 		ev := &s.businessRT.Events[i]
-		if ev.DedupKey == dedupKey && ev.Status != AlertStatusResolved {
+		if businessDedupKeysEquivalent(ev.DedupKey, dedupKey) && ev.Status != AlertStatusResolved {
 			ev.Status = status
 			if status == AlertStatusAcknowledged {
 				t := now
@@ -1419,4 +1491,29 @@ func businessSecurityEventToMonitorAlert(ev BusinessSecurityEvent, host string) 
 		AcknowledgedAt: ev.AcknowledgedAt,
 		ResolvedAt:     ev.ResolvedAt,
 	}
+}
+
+func hasNonEmptyTrimmed(list []string) bool {
+	for _, s := range list {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// businessDedupKeysEquivalent matches exact keys and equivalent unified/legacy NewAPI keys
+// (e.g. "biz|<assetID>|<rule>" <-> "newapi|<assetID>|<rule>") so AlertCenter and Business
+// Security Monitor stay in sync across legacy migrations.
+func businessDedupKeysEquivalent(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if strings.HasPrefix(a, "biz|") && strings.HasPrefix(b, "newapi|") {
+		return strings.TrimPrefix(a, "biz|") == strings.TrimPrefix(b, "newapi|")
+	}
+	if strings.HasPrefix(a, "newapi|") && strings.HasPrefix(b, "biz|") {
+		return strings.TrimPrefix(a, "newapi|") == strings.TrimPrefix(b, "biz|")
+	}
+	return false
 }

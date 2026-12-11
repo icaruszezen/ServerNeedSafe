@@ -2,6 +2,7 @@ package business
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -379,10 +380,13 @@ func SynthesizeAttackChains(
 		var bypassedDBs []string
 		var ports []int
 		for _, nb := range hsnap.NetworkBoundary {
-			_, isHigh := highRiskInternalPorts[nb.Port]
-			if nb.BypassFirewall && (isHigh || nb.PublicReachable == "open") {
-				bypassedDBs = append(bypassedDBs, fmt.Sprintf(":%d %s (%s)", nb.Port, nb.ServiceLabel, nb.DockerContainer))
-				ports = append(ports, nb.Port)
+			hrInfo, isHigh := highRiskInternalPorts[nb.Port]
+			treatAsHigh := isHigh && !(nb.ExpectedAllowed && hrInfo.category == "tunnel")
+			if nb.BypassFirewall && (treatAsHigh || (nb.PublicReachable == "open" && !nb.ExpectedAllowed)) {
+				if !slices.Contains(ports, nb.Port) {
+					bypassedDBs = append(bypassedDBs, fmt.Sprintf(":%d %s (%s)", nb.Port, nb.ServiceLabel, nb.DockerContainer))
+					ports = append(ports, nb.Port)
+				}
 			}
 		}
 		if len(bypassedDBs) == 0 {

@@ -62,6 +62,42 @@ func applyProbeHeaders(req *http.Request, inst vault.NewAPIInstance) {
 	}
 }
 
+// splitNewAPIBaseAndStatusURL derives a clean base URL (without trailing /api/status)
+// and the /api/status endpoint URL, avoiding double-concatenation like /api/status/api/status
+// or /api/status/api/log/.
+func splitNewAPIBaseAndStatusURL(raw string) (baseURL string, statusEndpoint string) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		lower := strings.ToLower(trimmed)
+		if strings.HasSuffix(lower, "/api/status") {
+			base := strings.TrimRight(trimmed[:len(trimmed)-len("/api/status")], "/")
+			return base, trimmed
+		}
+		return trimmed, trimmed + "/api/status"
+	}
+	cleanPath := strings.TrimRight(u.Path, "/")
+	if strings.HasSuffix(strings.ToLower(cleanPath), "/api/status") {
+		baseU := *u
+		baseU.Path = strings.TrimRight(cleanPath[:len(cleanPath)-len("/api/status")], "/")
+		baseU.RawQuery = ""
+		baseU.Fragment = ""
+		return strings.TrimRight(baseU.String(), "/"), trimmed
+	}
+	baseU := *u
+	baseU.Path = cleanPath
+	baseU.RawQuery = ""
+	baseU.Fragment = ""
+	base := strings.TrimRight(baseU.String(), "/")
+	statusU := baseU
+	statusU.Path = cleanPath + "/api/status"
+	statusU.RawQuery = u.RawQuery
+	return base, statusU.String()
+}
+
 // ProbeExternalSite performs a lightweight external HTTP/HTTPS check against a NewAPI site's /api/status
 // (plus optional homepage probe and TLS certificate expiry inspection).
 func ProbeExternalSite(
@@ -79,6 +115,7 @@ func ProbeExternalSite(
 			Configured: false,
 		}
 	}
+	baseSiteURL, statusEndpoint := splitNewAPIBaseAndStatusURL(siteURL)
 
 	st := vault.NewAPISiteProbeStatus{
 		Configured: true,
@@ -90,10 +127,6 @@ func ProbeExternalSite(
 	}
 
 	client := buildProbeHTTPClient(baseClient, inst, 8*time.Second)
-	statusEndpoint := siteURL + "/api/status"
-	if strings.HasSuffix(strings.ToLower(siteURL), "/api/status") {
-		statusEndpoint = siteURL
-	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, statusEndpoint, nil)
 	if err != nil {
@@ -156,7 +189,7 @@ func ProbeExternalSite(
 	}
 
 	if inst.CheckHomepage && st.Reachable {
-		homeReq, hErr := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+"/", nil)
+		homeReq, hErr := http.NewRequestWithContext(ctx, http.MethodGet, baseSiteURL+"/", nil)
 		if hErr == nil {
 			applyProbeHeaders(homeReq, inst)
 			homeResp, doErr := client.Do(homeReq)
@@ -196,9 +229,9 @@ func PollBusinessTelemetry(
 		return vault.NewAPIBusinessTelemetry{Enabled: false}, prevCursor, false
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(inst.AdminAPIEndpoint), "/")
+	baseURL, _ := splitNewAPIBaseAndStatusURL(inst.AdminAPIEndpoint)
 	if baseURL == "" {
-		baseURL = strings.TrimRight(strings.TrimSpace(inst.SiteURL), "/")
+		baseURL, _ = splitNewAPIBaseAndStatusURL(inst.SiteURL)
 	}
 	if baseURL == "" {
 		return vault.NewAPIBusinessTelemetry{
@@ -278,13 +311,22 @@ func PollBusinessTelemetry(
 		out.WindowQuotaUsed = windowQuota
 		if windowQuota > 0 {
 			if nextCursor.QuotaSampleCount == 0 {
+				// First sample establishes baseline without triggering ratio-based spike rules on itself.
+				out.BaselineQuota = 0
 				nextCursor.BaselineQuotaAvg = windowQuota
 			} else {
-				// Smooth EWMA baseline so spikes stand out against normal usage
-				nextCursor.BaselineQuotaAvg = (nextCursor.BaselineQuotaAvg*4 + windowQuota) / 5
+				// Report prior baseline so detector compares current window against historical baseline
+				// (computing EWMA before comparison makes >=8x mathematically impossible since 5W/(4B+W) < 5).
+				out.BaselineQuota = prevCursor.BaselineQuotaAvg
+				// Damp extreme spikes before updating EWMA so sudden attacks don't immediately hide themselves,
+				// while sustained legitimate growth still adapts over time.
+				sampleForEWMA := windowQuota
+				if prevCursor.BaselineQuotaAvg > 0 && sampleForEWMA > prevCursor.BaselineQuotaAvg*2 {
+					sampleForEWMA = prevCursor.BaselineQuotaAvg * 2
+				}
+				nextCursor.BaselineQuotaAvg = (prevCursor.BaselineQuotaAvg*4 + sampleForEWMA) / 5
 			}
 			nextCursor.QuotaSampleCount++
-			out.BaselineQuota = nextCursor.BaselineQuotaAvg
 		}
 	}
 

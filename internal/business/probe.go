@@ -452,7 +452,10 @@ if command -v openssl >/dev/null 2>&1; then
   printf "RD_SNI_CERT=%%s\n" "$(printf "%%s" "$OUT_RD" | tr '\n' ';')"
 fi
 if command -v curl >/dev/null 2>&1; then
-  $TO curl -skI --max-time 3 "https://${URL_HOST}:443/" 2>/dev/null | tr -d '\r' | grep -iE '^(HTTP/|Location:|Server:)' | head -n 10 | sed 's/^/HDR_LINE=/' || true
+  HDR_OUT=$($TO curl -skI --max-time 3 "https://${URL_HOST}:443/" 2>/dev/null)
+  CURL_RC=$?
+  printf "CURL_RC=%%d\n" "$CURL_RC"
+  printf "%%s\n" "$HDR_OUT" | tr -d '\r' | grep -iE '^(HTTP/|Location:|Server:)' | head -n 10 | sed 's/^/HDR_LINE=/' || true
 fi
 echo "===SNS_BH443_END==="
 `, safeIP, connectHost, urlHost, randSNI)
@@ -475,10 +478,15 @@ echo "===SNS_BH443_END==="
 	var noCert, rdCert string
 	var hdrLines []string
 	tcp443Open := false
+	curlRC := -1
 	for _, line := range strings.Split(stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "TCP443=1" {
 			tcp443Open = true
+		} else if strings.HasPrefix(line, "CURL_RC=") {
+			if rc, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "CURL_RC="))); err == nil {
+				curlRC = rc
+			}
 		} else if strings.HasPrefix(line, "NO_SNI_CERT=") {
 			noCert = strings.TrimSpace(strings.TrimPrefix(line, "NO_SNI_CERT="))
 		} else if strings.HasPrefix(line, "RD_SNI_CERT=") {
@@ -498,6 +506,25 @@ echo "===SNS_BH443_END==="
 				}
 			}
 		}
+		if len(out) == 0 && raw != "" {
+			for _, seg := range strings.Split(raw, ";") {
+				low := strings.ToLower(strings.TrimSpace(seg))
+				if !strings.HasPrefix(low, "subject=") {
+					continue
+				}
+				for _, field := range strings.FieldsFunc(seg, func(r rune) bool { return r == ',' || r == '/' }) {
+					f := strings.TrimSpace(field)
+					if len(f) >= 3 && strings.EqualFold(f[:2], "cn") {
+						if eq := strings.IndexByte(f, '='); eq > 0 {
+							cn := strings.TrimSpace(f[eq+1:])
+							if cn != "" && strings.Contains(cn, ".") && !strings.HasSuffix(strings.ToLower(cn), ".invalid") && !slices.Contains(out, cn) {
+								out = append(out, cn)
+							}
+						}
+					}
+				}
+			}
+		}
 		return out
 	}
 	noSAN := extractDNS(noCert)
@@ -507,7 +534,10 @@ echo "===SNS_BH443_END==="
 			sans = append(sans, d)
 		}
 	}
-	res.Port443Open = tcp443Open || noCert != "" || rdCert != "" || len(hdrLines) > 0
+	// curl exit code 35 (TLS handshake rejected, e.g. ssl_reject_handshake on), 52 (empty reply), 56 (connection reset / return 444)
+	// also confirm TCP :443 is listening even on minimal hosts without nc/bash.
+	curlProvedOpen := curlRC == 0 || curlRC == 35 || curlRC == 52 || curlRC == 56
+	res.Port443Open = tcp443Open || curlProvedOpen || noCert != "" || rdCert != "" || len(hdrLines) > 0
 	res.NoSNILeaked = len(noSAN) > 0
 	res.RandomSNILeaked = len(rdSAN) > 0
 	res.LeakedSANs = sans
@@ -692,14 +722,18 @@ func ProbeBusinessSite(
 	proxyRaw := effectiveProxyURL(asset, cfg)
 	client := buildBusinessHTTPClient(baseClient, proxyRaw, asset.SkipTLSVerify, 8*time.Second, true)
 
+	originBase := parsedURL.Scheme + "://" + parsedURL.Host
 	endpoint := siteURL
 	healthPath := strings.TrimSpace(asset.HealthPath)
 	if healthPath != "" {
 		if !strings.HasPrefix(healthPath, "/") {
 			healthPath = "/" + healthPath
 		}
-		if !strings.HasSuffix(strings.ToLower(siteURL), strings.ToLower(healthPath)) {
-			endpoint = siteURL + healthPath
+		curPath := strings.TrimRight(parsedURL.Path, "/")
+		if !strings.HasSuffix(strings.ToLower(curPath), strings.ToLower(strings.TrimRight(healthPath, "/"))) {
+			uCopy := *parsedURL
+			uCopy.Path = curPath + healthPath
+			endpoint = uCopy.String()
 		}
 	}
 
@@ -795,13 +829,14 @@ func ProbeBusinessSite(
 	}
 
 	if asset.CheckHomepage && st.Reachable && healthPath != "" && healthPath != "/" {
-		homeReq, hErr := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+"/", nil)
+		homeReq, hErr := http.NewRequestWithContext(ctx, http.MethodGet, originBase+"/", nil)
 		if hErr == nil {
 			applyBusinessProbeHeaders(homeReq, asset, cfg, false)
 			if homeResp, doErr := client.Do(homeReq); doErr == nil {
 				_, _ = io.Copy(io.Discard, io.LimitReader(homeResp.Body, 8*1024))
 				_ = homeResp.Body.Close()
-				st.HomepageOK = homeResp.StatusCode >= 200 && homeResp.StatusCode < 400
+				st.HomepageOK = (homeResp.StatusCode >= 200 && homeResp.StatusCode < 400) ||
+					(asset.Kind == vault.BusinessKindPrivateAdmin && (homeResp.StatusCode == 401 || homeResp.StatusCode == 403))
 				if !st.HomepageOK && st.Error == "" {
 					st.Error = fmt.Sprintf("网站首页返回 HTTP %d", homeResp.StatusCode)
 				}
@@ -896,7 +931,7 @@ func probeHTTP80Cleartext(
 	if p == "" {
 		p = "/"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+p, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+formatURLHost(host)+p, nil)
 	if err != nil {
 		return false
 	}
@@ -952,7 +987,7 @@ func probeCDNOriginDirectBypass(
 			return http.ErrUseLastResponse
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+domain+p, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+formatURLHost(domain)+p, nil)
 	if err != nil {
 		res.Detail = err.Error()
 		return res
@@ -1080,13 +1115,14 @@ func RunActiveMutationProbes(
 		return nil
 	}
 
+	originBase := u.Scheme + "://" + u.Host
 	proxyRaw := effectiveProxyURL(asset, cfg)
 	client := buildBusinessHTTPClient(baseClient, proxyRaw, asset.SkipTLSVerify, 6*time.Second, false)
 	doProbe := func(path string, extraHeaders map[string]string) (int, string, string, error) {
 		if wErr := limiter.Wait(ctx, u.Hostname(), cfg.ProbeMaxQPS); wErr != nil {
 			return 0, "", "", wErr
 		}
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, siteURL+path, nil)
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, originBase+path, nil)
 		if rErr != nil {
 			return 0, "", "", rErr
 		}
@@ -1353,8 +1389,8 @@ func ProbeRetiredTargets(
 			host = h
 			port, _ = strconv.Atoi(pStr)
 		} else {
-			host = t
-			httpURL = "https://" + t
+			host = strings.Trim(t, "[]")
+			httpURL = "https://" + formatURLHost(host)
 		}
 
 		if host == "" || !isAllowedProbeHost(host, allowedHosts) {
@@ -1428,6 +1464,14 @@ func ProbeRetiredTargets(
 		res.Targets = append(res.Targets, chk)
 	}
 	return res
+}
+
+func formatURLHost(host string) string {
+	h := strings.TrimSpace(host)
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		return "[" + h + "]"
+	}
+	return h
 }
 
 func sanitizeShellArg(s string) string {

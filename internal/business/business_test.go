@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 )
 
@@ -744,5 +745,571 @@ GW_LINE=proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 	}
 	if len(rtAfterDel.AttackChains) != 0 {
 		t.Fatalf("DeleteServer did not purge attack chains referencing deleted server: %+v", rtAfterDel.AttackChains)
+	}
+}
+
+func TestRegression_NginxDotfileRegex_CipherNegation_FRPTOMLSubtables(t *testing.T) {
+	// 1. Real sh -c execution of the Nginx grep pipeline from BuildGenericAssetInspectionScript
+	asset := vault.NormalizeBusinessAsset(vault.BusinessAsset{
+		ID:               "biz-gw-hardened",
+		Name:             "Hardened Web",
+		Kind:             vault.BusinessKindWebAPI,
+		SensitivityGroup: vault.SensitivityCore,
+		Domains:          []string{"api.example.com"},
+	})
+	script := BuildGenericAssetInspectionScript(asset, vault.NewAPILogCursor{}, 300, true, false)
+	grepIdx := strings.Index(script, "grep -v '^[[:space:]]*#'")
+	if grepIdx < 0 {
+		t.Fatalf("expected comment-stripping grep pipeline in BuildGenericAssetInspectionScript")
+	}
+	lineEnd := strings.IndexByte(script[grepIdx:], '\n')
+	pipeCmd := script[grepIdx : grepIdx+lineEnd]
+	nginxSample := `# configuration file /etc/nginx/sites-enabled/rc4-demo.conf:
+# ssl_protocols TLSv1 TLSv1.1;
+# ssl_early_data on;
+server {
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+server {
+    listen 443 ssl;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers 'ECDHE-ECDSA-AES128-GCM-SHA256:HIGH:!aNULL:!MD5:!RC4:!3DES';
+    set_real_ip_from 173.245.48.0/20;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    limit_req zone=api burst=20;
+    location ~ /\. { deny all; }
+}
+`
+	if _, err := exec.LookPath("sh"); err == nil {
+		cmd := exec.Command("sh", "-c", pipeCmd)
+		cmd.Stdin = strings.NewReader(nginxSample)
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("nginx grep pipeline failed: %v\n%s", err, string(outBytes))
+		}
+		var gwLines []string
+		for _, l := range strings.Split(string(outBytes), "\n") {
+			if strings.HasPrefix(l, "GW_LINE=") {
+				gwLines = append(gwLines, strings.TrimPrefix(l, "GW_LINE="))
+			}
+		}
+		gw := analyzeGatewayConfig(asset, "nginx", true, gwLines, nil, nil)
+		if gw == nil {
+			t.Fatalf("expected non-nil GatewayAuditResult")
+		}
+		if len(gw.WeakTLSConfig) != 0 {
+			t.Fatalf("negated !RC4/!3DES and commented TLSv1 must NOT trigger WeakTLSConfig, got %+v (lines=%v)", gw.WeakTLSConfig, gwLines)
+		}
+		if gw.EarlyDataEnabled {
+			t.Fatalf("commented # ssl_early_data on must NOT trigger EarlyDataEnabled")
+		}
+		if len(gw.SensitivePathsUnblocked) != 0 {
+			t.Fatalf("expected `location ~ /\\.` matched by shell grep and accepted as dotfile block, got unblocked=%+v (lines=%v)", gw.SensitivePathsUnblocked, gwLines)
+		}
+		if gw.Missing443Blackhole || gw.XFFAppendRisk {
+			t.Fatalf("unexpected blackhole/XFF false positive on hardened nginx config: %+v", gw)
+		}
+	}
+
+	// Verify real weak cipher (non-negated RC4) IS detected
+	weakGW := analyzeGatewayConfig(asset, "nginx", true, []string{
+		"ssl_protocols TLSv1.2;",
+		"ssl_ciphers HIGH:RC4-SHA:!aNULL;",
+	}, nil, nil)
+	if weakGW == nil || len(weakGW.WeakTLSConfig) == 0 {
+		t.Fatalf("expected real non-negated RC4-SHA cipher to be flagged in WeakTLSConfig")
+	}
+
+	// 2. Official FRP v0.52+ TOML with [transport.tls], [webServer], [[allowPorts]], and [proxies.transport] sub-table
+	tunnelAsset := vault.NormalizeBusinessAsset(vault.BusinessAsset{
+		ID:               "biz-frp-toml",
+		Name:             "FRP v0.52+",
+		Kind:             vault.BusinessKindTunnelMesh,
+		SensitivityGroup: vault.SensitivityTunnel,
+		TunnelTech:       "frp",
+	})
+	frpStdout := `===BIZ_SEC:TUNNEL===
+FRP_CFG_PATH=/etc/frp/frps.toml
+FRP_CFG=bindPort = 7000
+FRP_CFG=[transport.tls]
+FRP_CFG=force  =  true
+FRP_CFG=[webServer]
+FRP_CFG=addr = "0.0.0.0"
+FRP_CFG=port = 7500
+FRP_CFG=[[allowPorts]]
+FRP_CFG=start = 6000
+FRP_CFG=end = 7000
+FRP_LISTEN=0.0.0.0:7000
+FRP_NONTLS_HITS=0
+===SNS_BIZ_ASSET_END===`
+	peerOutputs := map[string]string{
+		"Edge-OpenWrt": `===BIZ_PEER_FRP===
+PEER_FRP_CFG=/etc/frp/frpc.toml
+PEER_LINE=[[proxies]]
+PEER_LINE=name = "web-ssh"
+PEER_LINE=localIP = "127.0.0.1"
+PEER_LINE=localPort = 22
+PEER_LINE=[proxies.transport]
+PEER_LINE=useEncryption = true
+PEER_LP=127.0.0.1:22
+===BIZ_PEER_FRP_END===`,
+	}
+	snap, _, events := EvaluateGenericAsset(
+		tunnelAsset, "Jump", "198.51.100.2", vault.DefaultBusinessSettings(),
+		vault.BusinessSiteProbeStatus{}, nil, nil,
+		frpStdout, peerOutputs, vault.NewAPILogCursor{}, true, 20, time.Now().UTC(),
+	)
+	if snap.TunnelAudit == nil || snap.TunnelAudit.ForceTLS == nil || !*snap.TunnelAudit.ForceTLS {
+		t.Fatalf("expected ForceTLS=true from [transport.tls] with spaces, got %+v", snap.TunnelAudit)
+	}
+	if !snap.TunnelAudit.AllowPortsConfigured || !snap.TunnelAudit.DashboardExposed {
+		t.Fatalf("expected [[allowPorts]] and [webServer] exposure detected, got %+v", snap.TunnelAudit)
+	}
+	if snap.TunnelAudit.PerProxyEncryption == nil || !*snap.TunnelAudit.PerProxyEncryption {
+		t.Fatalf("expected [proxies.transport] useEncryption=true to stay in proxy block, got %+v", snap.TunnelAudit)
+	}
+	for _, ev := range events {
+		if ev.RuleKind == "biz_tunnel_crypto_missing" {
+			if strings.Contains(ev.Summary, "useEncryption") || strings.Contains(ev.Summary, "force") || strings.Contains(ev.Summary, "TLS") {
+				t.Fatalf("unexpected false TLS/useEncryption complaint on encrypted FRP TOML: %+v", ev)
+			}
+		}
+	}
+	// Hardened non-default port + loopback webServer must yield ZERO biz_tunnel_crypto_missing events
+	frpHardenedStdout := strings.ReplaceAll(strings.ReplaceAll(frpStdout, "7000", "17443"), `addr = "0.0.0.0"`, `addr = "127.0.0.1"`)
+	snapHardened, _, eventsHardened := EvaluateGenericAsset(
+		tunnelAsset, "Jump", "198.51.100.2", vault.DefaultBusinessSettings(),
+		vault.BusinessSiteProbeStatus{}, nil, nil,
+		frpHardenedStdout, peerOutputs, vault.NewAPILogCursor{}, true, 20, time.Now().UTC(),
+	)
+	if snapHardened.TunnelAudit == nil || snapHardened.TunnelAudit.DashboardExposed {
+		t.Fatalf("expected 127.0.0.1 [webServer] not exposed, got %+v", snapHardened.TunnelAudit)
+	}
+	for _, ev := range eventsHardened {
+		if ev.RuleKind == "biz_tunnel_crypto_missing" {
+			t.Fatalf("expected zero biz_tunnel_crypto_missing on fully hardened FRP TOML, got %+v", ev)
+		}
+	}
+}
+
+func TestRegression_UFWLimit_NFTChainSaddr_ShadowedCritical_DualStackDedup_UserlandProxyFalse(t *testing.T) {
+	now := time.Now().UTC()
+	srv := vault.ServerView{
+		ID:             "srv-edge-fw",
+		Name:           "Edge-FW",
+		Host:           "203.0.113.30",
+		Port:           22,
+		MonitorEnabled: true,
+	}
+
+	// 1. UFW LIMIT rule + dual-stack 3306 + non-high-risk unexpected port 8080 denied by FW but open + Docker NAT 6379 without ss listener (userland-proxy=false) + expected FRP 7000
+	rawHost := `===BIZ_HOST:LISTEN===
+LP=tcp|0.0.0.0:22|users:(("sshd",pid=10,fd=3))
+LP=tcp|0.0.0.0:3306|users:(("mysqld",pid=20,fd=4))
+LP=tcp|[::]:3306|users:(("mysqld",pid=20,fd=5))
+LP=tcp|0.0.0.0:8080|users:(("custom-app",pid=30,fd=6))
+LP=tcp|0.0.0.0:7000|users:(("docker-proxy",pid=40,fd=7))
+===BIZ_HOST:FIREWALL===
+FW_BACKEND=ufw
+FW_RULE=22/tcp                     LIMIT       Anywhere
+FW_RULE=OpenSSH (v6)               LIMIT IN    Anywhere (v6)
+DOCKER_NAT=-A DOCKER ! -i docker0 -p tcp -m tcp --dport 6379 -j DNAT --to-destination 172.17.0.3:6379
+DOCKER_NAT=-A DOCKER ! -i docker0 -p tcp -m tcp --dport 7000 -j DNAT --to-destination 172.17.0.4:7000
+===BIZ_HOST:DOCKER===
+DOCKER_BIN=1
+DPS=aaa111|redis-nat|redis:7|0.0.0.0:6379->6379/tcp
+DPS=bbb222|frps-nat|fatedier/frps|0.0.0.0:7000->7000/tcp
+===BIZ_HOST:SSHD===
+SSHD=passwordauthentication=no
+SSHD=kbdinteractiveauthentication=no
+SSHD=permitrootlogin=prohibit-password
+SSHD=permitemptypasswords=no
+===SNS_BIZ_HOST_END===`
+	parsed := ParseHostDefenseOutput(rawHost)
+	if !parsed.FirewallAllowsPorts[22] {
+		t.Fatalf("expected UFW LIMIT rule to mark port 22 allowed, got %+v", parsed.FirewallAllowsPorts)
+	}
+
+	hostedAssets := []vault.BusinessAsset{
+		{
+			ID:                  "frp-expected",
+			Kind:                vault.BusinessKindTunnelMesh,
+			ServerID:            srv.ID,
+			ExpectedPublicPorts: []int{7000},
+		},
+	}
+	hsnap, hostEvents := BuildHostDefenseSnapshot(
+		srv, parsed,
+		vault.HostBlackhole443Result{Checked: true, Status: "closed"},
+		map[int]string{22: "open", 3306: "open", 6379: "open", 7000: "open", 8080: "open"},
+		"local", hostedAssets, 40, now,
+	)
+
+	// Dual-stack 3306 must be deduplicated in SSRF LocalHighRiskListeners
+	cnt3306SSRF := 0
+	for _, li := range hsnap.SSRFRisk.LocalHighRiskListeners {
+		if li.Port == 3306 {
+			cnt3306SSRF++
+		}
+	}
+	if cnt3306SSRF != 1 {
+		t.Fatalf("expected deduplicated 3306 in LocalHighRiskListeners, got %d (%+v)", cnt3306SSRF, hsnap.SSRFRisk.LocalHighRiskListeners)
+	}
+
+	// Port 8080 (open + fwAllows=deny + !expAllowed) MUST be critical (not shadowed by !expAllowed warning)
+	// Port 6379 (userland-proxy=false Docker NAT absent from ss) MUST be synthesized into NetworkBoundary
+	saw8080Crit := false
+	saw6379NAT := false
+	for _, nb := range hsnap.NetworkBoundary {
+		if nb.Port == 8080 && nb.RiskLevel == "critical" {
+			saw8080Crit = true
+		}
+		if nb.Port == 6379 && nb.DockerNATExposed && nb.BypassFirewall && nb.RiskLevel == "critical" {
+			saw6379NAT = true
+		}
+	}
+	if !saw8080Crit {
+		t.Fatalf("expected port 8080 (open + fwAllows=deny) to be critical, boundary=%+v", hsnap.NetworkBoundary)
+	}
+	if !saw6379NAT {
+		t.Fatalf("expected --userland-proxy=false Docker NAT port 6379 synthesized in NetworkBoundary, boundary=%+v", hsnap.NetworkBoundary)
+	}
+
+	// biz_internal_port_public must contain 3306 ONCE and 6379, and must NOT include expected tunnel port 7000
+	for _, ev := range hostEvents {
+		if ev.RuleKind == "biz_internal_port_public" {
+			c3306 := 0
+			has6379 := false
+			has7000 := false
+			for _, p := range ev.TargetPorts {
+				if p == 3306 {
+					c3306++
+				}
+				if p == 6379 {
+					has6379 = true
+				}
+				if p == 7000 {
+					has7000 = true
+				}
+			}
+			if c3306 != 1 || !has6379 || has7000 {
+				t.Fatalf("unexpected biz_internal_port_public ports: %v", ev.TargetPorts)
+			}
+		}
+	}
+
+	// Chain 5 must NOT fire if ONLY expected tunnel port 7000 bypassed FW
+	onlyTunnelSnap := &vault.HostDefenseSnapshot{
+		ServerID:   srv.ID,
+		ServerName: srv.Name,
+		Reachable:  true,
+		NetworkBoundary: []vault.NetworkBoundaryEntry{
+			{Port: 7000, ServiceLabel: "FRP", DockerContainer: "frps", BypassFirewall: true, ExpectedAllowed: true, PublicReachable: "open"},
+		},
+	}
+	chains, _ := SynthesizeAttackChains([]vault.ServerView{srv}, hostedAssets, map[string]*vault.HostDefenseSnapshot{srv.ID: onlyTunnelSnap}, nil, now)
+	for _, ch := range chains {
+		if ch.ChainType == "docker_bypass_db_exposure" {
+			t.Fatalf("expected tunnel port 7000 must NOT trigger docker_bypass_db_exposure chain: %+v", ch)
+		}
+	}
+
+	// 2. nftables: forward-chain policy drop must NOT set NFTDefaultDrop, and ip saddr 10.0.0.0/8 accept must NOT allow public port 3306
+	nftRaw := `===BIZ_HOST:FIREWALL===
+FW_BACKEND=nftables
+NFT=chain forward {
+NFT=  type filter hook forward priority 0; policy drop;
+NFT=  tcp dport 9999 accept
+NFT=}
+NFT=chain input {
+NFT=  type filter hook input priority 0; policy accept;
+NFT=  ip saddr 10.0.0.0/8 tcp dport 3306 accept
+NFT=  iifname "tailscale0" tcp dport 6379 accept
+NFT=  tcp dport 8000-8002 accept
+NFT=}
+===SNS_BIZ_HOST_END===`
+	nftParsed := ParseHostDefenseOutput(nftRaw)
+	if nftParsed.NFTDefaultDrop {
+		t.Fatalf("forward chain policy drop must NOT set NFTDefaultDrop")
+	}
+	if nftParsed.FirewallAllowsPorts[9999] || nftParsed.FirewallAllowsPorts[3306] || nftParsed.FirewallAllowsPorts[6379] {
+		t.Fatalf("forward/saddr/tailscale nft rules must NOT mark ports public-allowed: %+v", nftParsed.FirewallAllowsPorts)
+	}
+	if !nftParsed.FirewallAllowsPorts[8000] || !nftParsed.FirewallAllowsPorts[8001] || !nftParsed.FirewallAllowsPorts[8002] {
+		t.Fatalf("expected nftables dport range 8000-8002 parsed, got %+v", nftParsed.FirewallAllowsPorts)
+	}
+}
+
+func TestRegression_CarryOverSSHFail_StoreSync_ProbePaths_DiscoveryWildcard(t *testing.T) {
+	now := time.Now().UTC()
+
+	// 1. carrySlowTierSnapshot MUST preserve white-box GatewayAudit when includePosture=true && sshFailed=true
+	asset := vault.BusinessAsset{ID: "a1", Kind: vault.BusinessKindWebAPI}
+	prevSnap := &vault.BusinessAssetSnapshot{
+		DefenseScore: 70,
+		GatewayAudit: &vault.GatewayAuditResult{
+			Checked:        true,
+			ConfigParsed:   true,
+			XFFAppendRisk:  true,
+			Issues:         []string{"XFF risk"},
+			ActiveMutationResults: []vault.ActiveMutationProbeResult{
+				{Kind: "case_bypass", Bypassed: true, Detail: "bypass"},
+			},
+		},
+	}
+	curSnap := &vault.BusinessAssetSnapshot{DefenseScore: 100, Site: vault.BusinessSiteProbeStatus{Configured: true, Reachable: false}}
+	carrySlowTierSnapshot(curSnap, prevSnap, asset, true, true, true)
+	if curSnap.GatewayAudit == nil || !curSnap.GatewayAudit.ConfigParsed || !curSnap.GatewayAudit.XFFAppendRisk {
+		t.Fatalf("expected white-box GatewayAudit preserved on includePosture&&sshFailed, got %+v", curSnap.GatewayAudit)
+	}
+	if len(curSnap.GatewayAudit.ActiveMutationResults) != 1 {
+		t.Fatalf("expected ActiveMutationResults preserved when site unreachable, got %+v", curSnap.GatewayAudit.ActiveMutationResults)
+	}
+
+	// 2. Store sync: disabling rule resolves events+alerts; DeleteBusinessAsset cleans chains+bizchain alerts;
+	// SilenceServerMonitorAlerts exempts biz_*; legacy newapi| <-> biz| event status mirroring; whitespace RetiredTargets rejected; BuildAlertSummary skips empty ServerID.
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	pw := "x"
+	monOn := true
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "S1", Host: "198.51.100.5", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw, MonitorEnabled: &monOn,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+
+	// Whitespace-only RetiredTargets must be rejected
+	if _, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:           "Empty Retired",
+		Kind:           vault.BusinessKindRetired,
+		RetiredTargets: []string{"   ", "\t"},
+	}, "127.0.0.1"); err == nil {
+		t.Fatalf("expected whitespace-only RetiredTargets to fail validation")
+	}
+
+	av, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:     "External Biz",
+		Kind:     vault.BusinessKindWebAPI,
+		ServerID: srv.ID,
+		SiteURL:  "https://app.example.com",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset: %v", err)
+	}
+	evSnap := &vault.BusinessAssetSnapshot{AssetID: av.ID, AssetName: av.Name, ServerID: srv.ID, ServerName: srv.Name, CollectedAt: now}
+	_, _, _ = store.RecordBusinessAssetSweep(evSnap, nil, vault.NewAPILogCursor{}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:   "biz|" + av.ID + "|biz_tls_weak_or_0rtt",
+			Scope:      "business",
+			AssetID:    av.ID,
+			AssetName:  av.Name,
+			ServerID:   srv.ID,
+			ServerName: srv.Name,
+			RuleKind:   "biz_tls_weak_or_0rtt",
+			RuleName:   "Weak TLS",
+			Severity:   vault.SeverityWarning,
+			Status:     vault.AlertStatusFiring,
+			Title:      "Weak TLS",
+		},
+		{
+			DedupKey:   "biz|" + av.ID + "|biz_site_down",
+			Scope:      "business",
+			AssetID:    av.ID,
+			AssetName:  av.Name,
+			ServerID:   "", // pure external event to test BuildAlertSummary
+			RuleKind:   "biz_site_down",
+			RuleName:   "Site Down",
+			Severity:   vault.SeverityCritical,
+			Status:     vault.AlertStatusFiring,
+			Title:      "Site Down",
+		},
+	}, nil)
+	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
+		{
+			ID:          "chain-test-1",
+			ChainType:   "gateway_bypass_admin",
+			Title:       "Test Chain",
+			Severity:    vault.SeverityCritical,
+			ServerIDs:   []string{srv.ID},
+			ServerNames: []string{srv.Name},
+			AssetIDs:    []string{av.ID},
+		},
+	}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:   "bizchain|chain-test-1",
+			Scope:      "attack_chain",
+			AssetID:    av.ID,
+			ServerID:   srv.ID,
+			ServerName: srv.Name,
+			RuleKind:   "biz_attack_chain_detected",
+			RuleName:   "Attack Chain",
+			Severity:   vault.SeverityCritical,
+			Status:     vault.AlertStatusFiring,
+			Title:      "Test Chain",
+		},
+	}, now)
+
+	// BuildAlertSummary must not count empty ServerID as an affected server
+	allAlerts, _ := store.ListMonitorAlerts("all", "", 100)
+	summary := monitor.BuildAlertSummary(allAlerts, "")
+	if _, hasEmpty := summary.ActiveByServer[""]; hasEmpty || summary.AffectedServers != 1 {
+		t.Fatalf("BuildAlertSummary must skip empty ServerID, got AffectedServers=%d ActiveByServer=%+v", summary.AffectedServers, summary.ActiveByServer)
+	}
+
+	// Verify equivalent legacy newapi|<id>|<rule> <-> biz|<id>|<rule> event status mirroring
+	_, _, _ = store.RecordNewAPIInspection(
+		&vault.NewAPIInstanceSnapshot{InstanceID: av.ID, InstanceName: av.Name, ServerID: srv.ID, CollectedAt: now},
+		vault.NewAPISamplePoint{Timestamp: now},
+		vault.NewAPILogCursor{},
+		[]vault.NewAPISecurityEvent{
+			{
+				DedupKey:     "newapi|" + av.ID + "|newapi_site_down",
+				InstanceID:   av.ID,
+				InstanceName: av.Name,
+				ServerID:     srv.ID,
+				ServerName:   srv.Name,
+				RuleKind:     "newapi_site_down",
+				RuleName:     "Legacy NewAPI Down",
+				Severity:     vault.SeverityCritical,
+				Status:       vault.AlertStatusFiring,
+				Title:        "Legacy NewAPI Down",
+			},
+		},
+		nil,
+	)
+	_, _, _ = store.RecordBusinessAssetSweep(evSnap, nil, vault.NewAPILogCursor{}, []vault.BusinessSecurityEvent{
+		{
+			DedupKey:   "biz|" + av.ID + "|newapi_site_down",
+			Scope:      "business",
+			AssetID:    av.ID,
+			AssetName:  av.Name,
+			ServerID:   srv.ID,
+			ServerName: srv.Name,
+			RuleKind:   "newapi_site_down",
+			RuleName:   "Legacy NewAPI Down",
+			Severity:   vault.SeverityCritical,
+			Status:     vault.AlertStatusFiring,
+			Title:      "Legacy NewAPI Down",
+		},
+	}, nil)
+	var bizLegEvID string
+	for _, ev := range store.GetBusinessRuntimeState().Events {
+		if ev.DedupKey == "biz|"+av.ID+"|newapi_site_down" && ev.Status == vault.AlertStatusFiring {
+			bizLegEvID = ev.ID
+			break
+		}
+	}
+	if bizLegEvID == "" {
+		t.Fatalf("expected firing biz|%s|newapi_site_down event", av.ID)
+	}
+	if err := store.UpdateBusinessEventStatus(bizLegEvID, vault.AlertStatusResolved, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateBusinessEventStatus legacy mirror: %v", err)
+	}
+	for _, al := range func() []vault.MonitorAlert { a, _ := store.ListMonitorAlerts("firing", "", 100); return a }() {
+		if al.DedupKey == "newapi|"+av.ID+"|newapi_site_down" {
+			t.Fatalf("UpdateBusinessEventStatus failed to mirror resolve onto legacy newapi| AlertCenter alert: %+v", al)
+		}
+	}
+
+	// SilenceServerMonitorAlerts must NOT resolve biz_* alerts
+	store.SilenceServerMonitorAlerts(srv.ID)
+	firingAfterSilence, _ := store.ListMonitorAlerts("firing", "", 100)
+	if len(firingAfterSilence) < 3 {
+		t.Fatalf("SilenceServerMonitorAlerts must exempt biz_* alerts, got %d firing", len(firingAfterSilence))
+	}
+
+	// Disabling biz_tls_weak_or_0rtt via UpdateBusinessSettings must resolve both business event and AlertCenter alert
+	cfgNow, _ := store.GetBusinessSettings()
+	for i := range cfgNow.Rules {
+		if cfgNow.Rules[i].Kind == "biz_tls_weak_or_0rtt" {
+			cfgNow.Rules[i].Enabled = false
+		}
+	}
+	if _, err := store.UpdateBusinessSettings(vault.BusinessSettingsUpdateInput{Rules: &cfgNow.Rules}, "127.0.0.1"); err != nil {
+		t.Fatalf("UpdateBusinessSettings: %v", err)
+	}
+	for _, ev := range store.GetBusinessRuntimeState().Events {
+		if ev.RuleKind == "biz_tls_weak_or_0rtt" && ev.Status != vault.AlertStatusResolved {
+			t.Fatalf("disabling rule did not resolve business event: %+v", ev)
+		}
+	}
+	for _, al := range func() []vault.MonitorAlert { a, _ := store.ListMonitorAlerts("firing", "", 100); return a }() {
+		if al.RuleKind == "biz_tls_weak_or_0rtt" {
+			t.Fatalf("disabling rule did not resolve mirrored AlertCenter alert: %+v", al)
+		}
+	}
+
+	// DeleteBusinessAsset must purge referencing AttackChains AND resolve bizchain| AlertCenter alert
+	if _, err := store.DeleteBusinessAsset(av.ID, "127.0.0.1"); err != nil {
+		t.Fatalf("DeleteBusinessAsset: %v", err)
+	}
+	if len(store.GetBusinessRuntimeState().AttackChains) != 0 {
+		t.Fatalf("DeleteBusinessAsset left orphan AttackChains: %+v", store.GetBusinessRuntimeState().AttackChains)
+	}
+	for _, al := range func() []vault.MonitorAlert { a, _ := store.ListMonitorAlerts("firing", "", 100); return a }() {
+		if al.DedupKey == "bizchain|chain-test-1" {
+			t.Fatalf("DeleteBusinessAsset left firing bizchain AlertCenter alert: %+v", al)
+		}
+	}
+
+	// 3. ProbeBusinessSite & RunActiveMutationProbes with SiteURL path (/api/status) and private_admin 401 homepage
+	var hitPaths []string
+	mockSite := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPaths = append(hitPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/":
+			w.WriteHeader(http.StatusUnauthorized) // Zero Trust / Basic Auth challenge
+		case "/health":
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/.git/HEAD":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ref: refs/heads/main\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSite.Close()
+
+	admAsset := vault.NormalizeBusinessAsset(vault.BusinessAsset{
+		ID:                  "adm-path",
+		Name:                "Admin Path",
+		Kind:                vault.BusinessKindPrivateAdmin,
+		SiteURL:             mockSite.URL + "/health",
+		HealthPath:          "/health",
+		CheckHomepage:       true,
+		ActiveMutationProbe: true,
+	})
+	allowed := buildAllowedProbeTargetSet(nil, []vault.BusinessAsset{admAsset})
+	siteRes := ProbeBusinessSite(context.Background(), mockSite.Client(), admAsset, "", allowed, vault.DefaultBusinessSettings(), false, newTargetRateLimiter(), now)
+	if !siteRes.APIStatusOK || !siteRes.HomepageOK {
+		t.Fatalf("expected private_admin 401 on /health and / to be healthy, got %+v (paths=%v)", siteRes, hitPaths)
+	}
+	mutRes := RunActiveMutationProbes(context.Background(), mockSite.Client(), admAsset, allowed, vault.DefaultBusinessSettings(), newTargetRateLimiter())
+	sawRootGit := false
+	for _, m := range mutRes {
+		if m.Target == "/.git/HEAD" && m.Bypassed {
+			sawRootGit = true
+		}
+	}
+	if !sawRootGit {
+		t.Fatalf("expected RunActiveMutationProbes to probe /.git/HEAD at origin root (not /health/.git/HEAD), got muts=%+v paths=%v", mutRes, hitPaths)
+	}
+
+	// 4. Discovery wildcard server_name rejected & proxy_pass port extracted when path suffix present
+	discOut := `===BIZ_DISC_START===
+VHOST=/etc/nginx/conf.d/wild.conf|*.example.com api.example.com|1|http://127.0.0.1:3000/api||/var/log/nginx/api.log
+CADDY_DOM=*.wildcard.example.com
+===BIZ_DISC_END===`
+	cands := ParseFullStackDiscoveryOutput(*srv, discOut, now)
+	if len(cands) != 1 || cands[0].Name != "api.example.com" || cands[0].DetectedPort != 3000 {
+		t.Fatalf("expected wildcard skipped and proxy_pass :3000/api port extracted, got %+v", cands)
 	}
 }

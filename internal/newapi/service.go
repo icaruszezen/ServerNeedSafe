@@ -548,21 +548,27 @@ func (s *Service) InspectInstanceNow(ctx context.Context, instanceID string, for
 
 	// Step 4: Optional low-frequency read-only NewAPI Admin API telemetry (skipped under overload!)
 	var bizStatus vault.NewAPIBusinessTelemetry
+	var cachedBizDisplay *vault.NewAPIBusinessTelemetry
 	adminPolled := false
 	if loadShedding {
 		if prevSnap != nil && prevSnap.Business.Enabled {
-			bizStatus = prevSnap.Business
-		} else {
-			bizStatus = vault.NewAPIBusinessTelemetry{
-				Enabled:       strings.TrimSpace(inst.AdminToken) != "",
-				PolledAt:      prevCursor.LastAdminPollAt,
-				BaselineQuota: prevCursor.BaselineQuotaAvg,
-			}
+			cp := prevSnap.Business
+			cachedBizDisplay = &cp
+		}
+		// Pass unpolled telemetry (PolledAt == nil) to EvaluateInspection so cached admin API
+		// data does NOT re-trigger already-resolved business events every 60s.
+		bizStatus = vault.NewAPIBusinessTelemetry{
+			Enabled:       strings.TrimSpace(inst.AdminToken) != "",
+			BaselineQuota: prevCursor.BaselineQuotaAvg,
 		}
 	} else {
 		bizStatus, nextCursor, adminPolled = PollBusinessTelemetry(ctx, s.httpClient, *inst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
-		if !adminPolled && prevSnap != nil && prevSnap.Business.Enabled {
-			bizStatus = prevSnap.Business
+		if !adminPolled {
+			if prevSnap != nil && prevSnap.Business.Enabled {
+				cp := prevSnap.Business
+				cachedBizDisplay = &cp
+			}
+			bizStatus.PolledAt = nil
 		}
 	}
 
@@ -572,6 +578,9 @@ func (s *Service) InspectInstanceNow(ctx context.Context, instanceID string, for
 		*inst, srv, cfg, hostRes, siteStatus, bizStatus,
 		loadShedding, loadShedReason, hostCPU, durationMs, now,
 	)
+	if !adminPolled && cachedBizDisplay != nil {
+		snap.Business = *cachedBizDisplay
+	}
 	if remoteErrMsg != "" {
 		snap.Error = "远端主机采集受限: " + remoteErrMsg
 	}

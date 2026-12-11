@@ -128,7 +128,9 @@ func BuildAlertSummary(alerts []vault.MonitorAlert, serverID string) AlertSummar
 			} else {
 				stats.WarningActive++
 			}
-			stats.ActiveByServer[al.ServerID]++
+			if al.ServerID != "" {
+				stats.ActiveByServer[al.ServerID]++
+			}
 			cat := RuleCategoryForKind(al.RuleKind)
 			stats.ActiveByCategory[cat]++
 		}

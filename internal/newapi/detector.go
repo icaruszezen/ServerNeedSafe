@@ -196,20 +196,29 @@ func parseAccessLogLine(line string) (parsedHTTPRequest, bool) {
 			} `json:"request"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj.Request.URI != "" {
+			remoteIP := normalizeClientIP(obj.Request.RemoteIP)
+			clientIP := normalizeClientIP(obj.Request.ClientIP)
 			ip := ""
-			for _, hk := range []string{"Cf-Connecting-Ip", "CF-Connecting-IP", "X-Real-Ip", "X-Real-IP", "X-Forwarded-For"} {
-				if vals := obj.Request.Headers[hk]; len(vals) > 0 {
-					if parsed := normalizeClientIP(vals[0]); parsed != "" {
-						ip = parsed
-						break
+			// Only trust forwarded headers / client_ip when direct peer is a private/local proxy or CDN IP;
+			// otherwise direct public attackers could spoof X-Forwarded-For or CF-Connecting-IP.
+			if remoteIP == "" || IsPrivateOrCDNIP(remoteIP) {
+				for _, hk := range []string{"Cf-Connecting-Ip", "CF-Connecting-IP", "X-Real-Ip", "X-Real-IP", "X-Forwarded-For"} {
+					if vals := obj.Request.Headers[hk]; len(vals) > 0 {
+						if parsed := normalizeClientIP(vals[0]); parsed != "" {
+							ip = parsed
+							break
+						}
 					}
+				}
+				if ip == "" && clientIP != "" {
+					ip = clientIP
 				}
 			}
 			if ip == "" {
-				ip = normalizeClientIP(obj.Request.ClientIP)
+				ip = remoteIP
 			}
 			if ip == "" {
-				ip = normalizeClientIP(obj.Request.RemoteIP)
+				ip = clientIP
 			}
 			return parsedHTTPRequest{
 				ClientIP:   ip,
