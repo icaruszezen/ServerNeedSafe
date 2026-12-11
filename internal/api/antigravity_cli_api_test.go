@@ -414,6 +414,14 @@ print(json.dumps({"event": "result", "result": {"conversation_id": cid, "status"
 		t.Fatalf("unexpected patrol ai_summary: %+v", finalRec["ai_summary"])
 	}
 	wsPath := srv.cfg.AI.AntigravityRunner().PatrolWorkspaceDir(patrolRecID)
+	// submit_patrol_report marks the record completed before the subprocess exits and triggers defer CleanupPatrolWorkspace.
+	cleanupDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(cleanupDeadline) {
+		if _, statErr := os.Stat(wsPath); os.IsNotExist(statErr) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if _, statErr := os.Stat(wsPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected per-record patrol workspace %s cleaned up after completion", wsPath)
 	}
