@@ -18,6 +18,7 @@ import {
   ExternalLink,
   EyeOff,
   FileWarning,
+  Flame,
   GitBranch,
   Globe,
   HardDrive,
@@ -32,12 +33,14 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scissors,
   Search,
   Server,
   Settings2,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Trash2,
@@ -331,18 +334,35 @@ const CompactSparkline: React.FC<{ points: BusinessSamplePoint[] }> = ({ points 
   }
   const w = 132;
   const h = 28;
-  const maxVal = Math.max(10, ...points.map((p) => Math.max(p.site_ms || 0, (p.atk || 0) * 50)));
+  const vals = points.map((p) => Math.max(0, p.site_ms || 0));
+  const rawMax = Math.max(...vals);
+  const rawMin = Math.min(...vals);
+  const maxVal = Math.max(10, rawMax);
+  const minVal = rawMax > rawMin ? Math.max(0, rawMin - (rawMax - rawMin) * 0.15) : 0;
+  const span = Math.max(1, maxVal - minVal);
   const stepX = w / Math.max(1, points.length - 1);
-  const latPath = points
-    .map((p, i) => {
-      const x = i * stepX;
-      const y = h - 3 - ((Math.min(maxVal, p.site_ms || 0) / maxVal) * (h - 6));
-      return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-    })
+  const coords = points.map((p, i) => {
+    const x = i * stepX;
+    const v = Math.max(0, p.site_ms || 0);
+    const y = h - 4 - ((v - minVal) / span) * (h - 8);
+    return { x, y, atk: p.atk || 0 };
+  });
+  const latPath = coords
+    .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
     .join(' ');
+  const areaPath = `${latPath} L${w.toFixed(1)},${h} L0,${h} Z`;
+  const last = coords[coords.length - 1];
   return (
-    <svg viewBox={`0 0 ${w} ${h}`} width={w} height={h} className="na-spark-svg">
-      <path d={latPath} fill="none" stroke="var(--accent-teal)" strokeWidth={1.6} />
+    <svg viewBox={`0 0 ${w} ${h}`} width={w} height={h} className="na-spark-svg" aria-hidden="true">
+      <path d={areaPath} fill="var(--accent-teal-soft)" />
+      <path d={latPath} fill="none" stroke="var(--accent-teal)" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" />
+      {coords.map(
+        (pt, i) =>
+          pt.atk > 0 && (
+            <circle key={i} cx={pt.x} cy={pt.y} r={2} fill="var(--danger-text)" />
+          )
+      )}
+      <circle cx={last.x} cy={last.y} r={2.2} fill="var(--accent-teal)" />
     </svg>
   );
 };
@@ -363,8 +383,8 @@ const DualLineChart: React.FC<{
   }
   const w = 520;
   const h = 156;
-  const padL = 38;
-  const padR = 12;
+  const padL = 42;
+  const padR = 14;
   const padT = 12;
   const padB = 22;
   const innerW = w - padL - padR;
@@ -376,19 +396,20 @@ const DualLineChart: React.FC<{
       if (v > maxVal) maxVal = v;
     }
   }
-  const buildPath = (acc: (p: BusinessSamplePoint) => number) =>
-    series
-      .map((p, i) => {
-        const x = padL + (series.length === 1 ? innerW / 2 : (i / (series.length - 1)) * innerW);
-        const y = padT + innerH - (Math.max(0, acc(p)) / maxVal) * innerH;
-        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-      })
+  const getCoords = (acc: (p: BusinessSamplePoint) => number) =>
+    series.map((p, i) => ({
+      x: padL + (series.length === 1 ? innerW / 2 : (i / (series.length - 1)) * innerW),
+      y: padT + innerH - (Math.max(0, acc(p)) / maxVal) * innerH,
+    }));
+  const buildPath = (coords: { x: number; y: number }[]) =>
+    coords
+      .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
       .join(' ');
 
   return (
     <div className="panel na-chart-card">
       <div className="panel-header-row">
-        <span className="panel-title-sm">{title}</span>
+        <span className="panel-title-sm" style={{ marginBottom: 0 }}>{title}</span>
         <div className="na-chart-legend">
           {lines.map((ln) => (
             <span key={ln.label} className="na-legend-item">
@@ -412,9 +433,20 @@ const DualLineChart: React.FC<{
             </g>
           );
         })}
-        {lines.map((ln) => (
-          <path key={ln.label} d={buildPath(ln.accessor)} fill="none" stroke={ln.color} strokeWidth={1.8} />
-        ))}
+        {lines.map((ln) => {
+          const coords = getCoords(ln.accessor);
+          return (
+            <g key={ln.label}>
+              {coords.length > 1 && (
+                <path d={buildPath(coords)} fill="none" stroke={ln.color} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+              )}
+              {(coords.length === 1 || coords.length <= 20) &&
+                coords.map((pt, idx) => (
+                  <circle key={idx} cx={pt.x} cy={pt.y} r={coords.length === 1 ? 3.5 : 2} fill={ln.color} />
+                ))}
+            </g>
+          );
+        })}
         <text x={padL} y={h - 5} fontSize="9.5" fill="var(--text-muted)">
           {formatShortTime(series[0].ts)}
         </text>
@@ -681,6 +713,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const [policyHeaderValInput, setPolicyHeaderValInput] = useState('');
   const [policyClearHeaderVal, setPolicyClearHeaderVal] = useState(false);
   const [policyRuleCat, setPolicyRuleCat] = useState('all');
+  const [policyRuleSearch, setPolicyRuleSearch] = useState('');
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [scanningCT, setScanningCT] = useState(false);
@@ -732,6 +765,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     return m;
   }, [servers]);
 
+  const pageBodyRef = useRef<HTMLDivElement | null>(null);
   const policyHydratedRef = useRef(false);
   const verifyReqSeqRef = useRef(0);
   const gateReqSeqRef = useRef(0);
@@ -739,6 +773,13 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const onNotifyRef = useRef(onNotify);
   onBadgeChangeRef.current = onBadgeChange;
   onNotifyRef.current = onNotify;
+
+  // Scroll the workspace body back to top when switching sub-tabs or asset detail
+  useEffect(() => {
+    if (pageBodyRef.current) {
+      pageBodyRef.current.scrollTop = 0;
+    }
+  }, [subTab, selectedAssetId]);
 
   // Allow Escape key to close active modals cleanly
   useEffect(() => {
@@ -825,6 +866,8 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
       setAssetDetail(det);
     } catch (err) {
       onNotifyRef.current(err instanceof Error ? err.message : '加载业务详情失败');
+      setSelectedAssetId('');
+      setAssetDetail(null);
     } finally {
       setDetailLoading(false);
     }
@@ -930,6 +973,14 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     e.preventDefault();
     if (!form.name.trim()) {
       onNotify('请填写业务名称');
+      return;
+    }
+    if (form.kind === 'newapi' && !form.container_name.trim()) {
+      onNotify('请填写 NewAPI 的 Docker 容器名');
+      return;
+    }
+    if (form.kind === 'retired' && parseCSVStrings(form.retired_targets_text).length === 0) {
+      onNotify('请至少填写一个已下线域名、URL 或 IP:端口');
       return;
     }
     setSavingAsset(true);
@@ -1422,27 +1473,132 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     });
   }, [overview, eventStatusFilter, eventScopeFilter, eventCatFilter, eventSevFilter, eventSearch]);
 
+  const policyDirty = useMemo(() => {
+    if (!policyDraft || !overview?.settings) return false;
+    const saved = overview.settings;
+    if (policyWebhookInput.trim() || policyClearWebhook || policyProxyInput.trim() || policyClearProxy || policyHeaderValInput.trim() || policyClearHeaderVal) {
+      return true;
+    }
+    if (policyTrustedText !== (saved.trusted_ips || []).join('\n')) return true;
+    if (policyCDNText !== (saved.trusted_cdn_cidrs || []).join('\n')) return true;
+    if (policyCTAllowedText !== (saved.ct_allowed_subdomains || []).join('\n')) return true;
+    const scalarKeys: (keyof BusinessSettingsView)[] = [
+      'enabled',
+      'interval_sec',
+      'posture_interval_min',
+      'active_probe_interval_min',
+      'admin_api_interval_sec',
+      'discovery_interval_min',
+      'max_log_lines_per_sweep',
+      'overload_cpu_threshold',
+      'retention_points',
+      'max_events',
+      'probe_server_id',
+      'probe_allow_header_name',
+      'active_mutation_global_enabled',
+      'probe_max_qps',
+      'ct_monitor_enabled',
+      'ct_interval_hours',
+      'sync_to_alert_center',
+      'notify_webhook',
+      'reuse_monitor_webhook',
+      'reuse_ai_patrol_webhook',
+      'notify_qqbot',
+    ];
+    for (const k of scalarKeys) {
+      if ((policyDraft[k] ?? '') !== (saved[k] ?? '')) return true;
+    }
+    if (policyDraft.rules.length !== saved.rules.length) return true;
+    for (let i = 0; i < policyDraft.rules.length; i++) {
+      const a = policyDraft.rules[i];
+      const b = saved.rules[i];
+      if (
+        !b ||
+        a.kind !== b.kind ||
+        a.enabled !== b.enabled ||
+        a.warning_threshold !== b.warning_threshold ||
+        a.critical_threshold !== b.critical_threshold
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [
+    policyDraft,
+    overview?.settings,
+    policyTrustedText,
+    policyCDNText,
+    policyCTAllowedText,
+    policyWebhookInput,
+    policyClearWebhook,
+    policyProxyInput,
+    policyClearProxy,
+    policyHeaderValInput,
+    policyClearHeaderVal,
+  ]);
+
+  const filteredPolicyRules = useMemo(() => {
+    const list = policyDraft?.rules || [];
+    const q = policyRuleSearch.trim().toLowerCase();
+    return list.filter((r) => {
+      if (policyRuleCat !== 'all' && r.category !== policyRuleCat) return false;
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        r.description.toLowerCase().includes(q) ||
+        r.kind.toLowerCase().includes(q)
+      );
+    });
+  }, [policyDraft?.rules, policyRuleCat, policyRuleSearch]);
+
+  const enabledRulesCount = useMemo(
+    () => (policyDraft?.rules || []).filter((r) => r.enabled).length,
+    [policyDraft?.rules]
+  );
+
+  const hasActiveEventFilters =
+    eventStatusFilter !== 'active' ||
+    eventScopeFilter !== 'all' ||
+    eventCatFilter !== 'all' ||
+    eventSevFilter !== 'all' ||
+    eventSearch.trim() !== '';
+
+  const resetEventFilters = () => {
+    setEventStatusFilter('active');
+    setEventScopeFilter('all');
+    setEventCatFilter('all');
+    setEventSevFilter('all');
+    setEventSearch('');
+  };
+
   const kpi = overview?.kpi;
 
   return (
-    <div className="page-shell biz-shell">
+    <div className="workspace-surface" id="business-monitor-view">
       {/* Top Hero Header */}
-      <div className="page-header biz-header">
-        <div className="page-header-left">
-          <div className="page-title-row">
-            <Radar size={20} className="accent-icon" />
-            <h1 className="page-title">业务安全纵深监控</h1>
+      <header className="page-header">
+        <div className="page-header-title">
+          <div className="biz-header-title-row">
+            <h2>
+              <Radar size={18} className="accent-icon" />
+              业务安全纵深监控
+            </h2>
             {overview?.runtime && (
-              <span className={`pill ${overview.runtime.enabled ? 'pill-green' : 'pill-muted'}`}>
-                {overview.runtime.enabled ? '7×24 纵深巡检中' : '已暂停'}
+              <span className={`tag-chip ${overview.runtime.enabled ? 'teal' : 'amber'}`}>
+                {overview.runtime.enabled && (
+                  <span className="status-dot" style={{ width: 6, height: 6 }} />
+                )}
+                {overview.runtime.enabled
+                  ? `7×24 纵深巡检中 · 快层 ${overview.settings.interval_sec}s / 慢层 ${overview.settings.posture_interval_min}m`
+                  : '后台巡检已暂停'}
               </span>
             )}
           </div>
-          <p className="page-subtitle">
+          <p>
             从主机延伸至全业务资产 · Outside-In 黑盒 × Inside-Out 白盒对账 · 跨层攻击链与最优阻断点推荐
             {overview?.runtime?.last_posture_sweep_at && (
               <span className="biz-meta-time">
-                {' '}· 最近纵深巡检：{formatDateTime(overview.runtime.last_posture_sweep_at)}
+                {' '}· 最近纵深巡检 {formatDateTime(overview.runtime.last_posture_sweep_at)}
               </span>
             )}
           </p>
@@ -1450,7 +1606,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
         <div className="page-header-actions">
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-sm"
             onClick={() => {
               setGateReport(null);
               setGateModalOpen(true);
@@ -1461,7 +1617,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           </button>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-sm"
             onClick={handleDiscover}
             disabled={discovering}
           >
@@ -1470,7 +1626,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           </button>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-sm"
             onClick={() => handleInspect({ key: '_all', include_host_posture: true })}
             disabled={inspectingKey !== ''}
           >
@@ -1479,141 +1635,222 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           </button>
           <button
             type="button"
+            id="biz-add-asset-btn"
             className="btn btn-primary btn-sm"
             onClick={() => openCreateModal('web_api')}
           >
             <Plus size={14} /> 新增业务资产
           </button>
         </div>
-      </div>
+      </header>
 
-      {/* Sub-tab Navigation */}
-      <div className="subtab-bar">
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'overview' ? 'active' : ''}`}
-          onClick={() => setSubTab('overview')}
-        >
-          <GitBranch size={14} /> 总览与攻击链
-          {(kpi?.attack_chain_count || 0) > 0 && (
-            <span className="nav-badge danger">{kpi?.attack_chain_count}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'assets' ? 'active' : ''}`}
-          onClick={() => setSubTab('assets')}
-        >
-          <Layers size={14} /> 业务资产 ({kpi?.total_assets || 0})
-        </button>
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'hosts' ? 'active' : ''}`}
-          onClick={() => setSubTab('hosts')}
-        >
-          <Server size={14} /> 主机纵深边界 ({overview?.host_snapshots?.length || 0})
-          {(kpi?.host_redline_findings || 0) > 0 && (
-            <span className="nav-badge amber">{kpi?.host_redline_findings}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'backups' ? 'active' : ''}`}
-          onClick={() => setSubTab('backups')}
-        >
-          <HardDrive size={14} /> 备份韧性 ({overview?.settings?.backup_targets?.length || 0})
-          {(kpi?.backup_unhealthy || 0) > 0 && (
-            <span className="nav-badge danger">{kpi?.backup_unhealthy}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'events' ? 'active' : ''}`}
-          onClick={() => setSubTab('events')}
-        >
-          <ShieldAlert size={14} /> 安全事件
-          {(kpi?.active_events || 0) > 0 && (
-            <span className="nav-badge danger">{kpi?.active_events}</span>
-          )}
-        </button>
-        <button
-          type="button"
-          className={`subtab-btn ${subTab === 'policy' ? 'active' : ''}`}
-          onClick={() => {
-            if (overview?.settings && !policyDraft) {
-              hydratePolicy(overview.settings);
-            }
-            setSubTab('policy');
-          }}
-        >
-          <Settings2 size={14} /> 策略与规则
-        </button>
-      </div>
-
-      {loading && !overview ? (
-        <div className="empty-state-box">
-          <RefreshCw size={22} className="spin" />
-          <span>正在加载业务监控与主机纵深态势…</span>
+      {/* Primary Sub-Navigation Bar */}
+      <div className="mon-subnav-bar biz-subnav-bar">
+        <div className="mon-subnav-tabs" role="tablist" aria-label="业务安全纵深监控导航">
+          <button
+            type="button"
+            id="biz-tab-overview"
+            role="tab"
+            aria-selected={subTab === 'overview'}
+            className={`mon-subtab-btn ${subTab === 'overview' ? 'active' : ''}`}
+            onClick={() => setSubTab('overview')}
+          >
+            <GitBranch size={14} /> 总览与攻击链
+            {(kpi?.attack_chain_count || 0) > 0 && (
+              <span className="mon-tab-count danger tabular">{kpi?.attack_chain_count}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            id="biz-tab-assets"
+            role="tab"
+            aria-selected={subTab === 'assets'}
+            className={`mon-subtab-btn ${subTab === 'assets' ? 'active' : ''}`}
+            onClick={() => setSubTab('assets')}
+          >
+            <Layers size={14} /> 业务资产
+            <span className="mon-tab-count tabular">{kpi?.total_assets || 0}</span>
+          </button>
+          <button
+            type="button"
+            id="biz-tab-hosts"
+            role="tab"
+            aria-selected={subTab === 'hosts'}
+            className={`mon-subtab-btn ${subTab === 'hosts' ? 'active' : ''}`}
+            onClick={() => setSubTab('hosts')}
+          >
+            <Server size={14} /> 主机纵深边界
+            <span className="mon-tab-count tabular">{overview?.host_snapshots?.length || 0}</span>
+            {(kpi?.host_redline_findings || 0) > 0 && (
+              <span className="mon-tab-count amber tabular">{kpi?.host_redline_findings}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            id="biz-tab-backups"
+            role="tab"
+            aria-selected={subTab === 'backups'}
+            className={`mon-subtab-btn ${subTab === 'backups' ? 'active' : ''}`}
+            onClick={() => setSubTab('backups')}
+          >
+            <HardDrive size={14} /> 备份韧性
+            <span className="mon-tab-count tabular">
+              {overview?.settings?.backup_targets?.length || 0}
+            </span>
+            {(kpi?.backup_unhealthy || 0) > 0 && (
+              <span className="mon-tab-count danger tabular">{kpi?.backup_unhealthy}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            id="biz-tab-events"
+            role="tab"
+            aria-selected={subTab === 'events'}
+            className={`mon-subtab-btn ${subTab === 'events' ? 'active' : ''}`}
+            onClick={() => setSubTab('events')}
+          >
+            <ShieldAlert size={14} /> 安全事件
+            {(kpi?.active_events || 0) > 0 && (
+              <span className="mon-tab-count danger tabular">{kpi?.active_events}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            id="biz-tab-policy"
+            role="tab"
+            aria-selected={subTab === 'policy'}
+            className={`mon-subtab-btn ${subTab === 'policy' ? 'active' : ''}`}
+            onClick={() => {
+              if (overview?.settings && !policyDraft) {
+                hydratePolicy(overview.settings);
+              }
+              setSubTab('policy');
+            }}
+          >
+            <Settings2 size={14} /> 策略与规则
+            {policyDirty && <span className="mon-tab-count amber">未保存</span>}
+          </button>
         </div>
-      ) : null}
+      </div>
 
-      {/* ================================================================
-          TAB 1: OVERVIEW & CROSS-LAYER ATTACK CHAINS
-      ================================================================ */}
-      {overview && subTab === 'overview' && (
-        <div className="biz-section-stack">
-          {/* KPI Strip */}
-          <div className="na-kpi-grid">
-            <div className="panel kpi-card">
-              <div className="kpi-label">纵深安全均分</div>
-              <div className={`kpi-value text-${scoreTone(kpi?.avg_defense_score ?? 100)}`}>
-                {kpi?.avg_defense_score ?? 100}
-                <span className="kpi-unit">/100</span>
-              </div>
-              <div className="kpi-sub">已审计主机 {kpi?.audited_hosts || 0} 台</div>
-            </div>
-            <div className="panel kpi-card">
-              <div className="kpi-label">跨层攻击链</div>
-              <div className={`kpi-value ${(kpi?.attack_chain_count || 0) > 0 ? 'text-danger' : 'text-green'}`}>
-                {kpi?.attack_chain_count || 0}
-              </div>
-              <div className="kpi-sub">高危链路 {kpi?.critical_chain_count || 0} 条</div>
-            </div>
-            <div className="panel kpi-card">
-              <div className="kpi-label">纳管业务资产</div>
-              <div className="kpi-value">
-                {kpi?.healthy_assets || 0}
-                <span className="kpi-unit">/{kpi?.total_assets || 0} 健康</span>
-              </div>
-              <div className="kpi-sub">
-                异常 {kpi?.abnormal_assets || 0} · 证书临期 {kpi?.expiring_tls_count || 0}
-              </div>
-            </div>
-            <div className="panel kpi-card">
-              <div className="kpi-label">主机红线风险</div>
-              <div className={`kpi-value ${(kpi?.host_redline_findings || 0) > 0 ? 'text-amber' : 'text-green'}`}>
-                {kpi?.host_redline_findings || 0}
-              </div>
-              <div className="kpi-sub">443黑洞 / 四方边界 / 权限倒挂</div>
-            </div>
-            <div className="panel kpi-card">
-              <div className="kpi-label">活跃安全事件</div>
-              <div className={`kpi-value ${(kpi?.active_events || 0) > 0 ? 'text-danger' : 'text-green'}`}>
-                {kpi?.active_events || 0}
-              </div>
-              <div className="kpi-sub">严重 {kpi?.critical_events || 0} · 已联动告警中心</div>
-            </div>
-            <div className="panel kpi-card">
-              <div className="kpi-label">待纳管发现 / 备份·CT</div>
-              <div className="kpi-value">
-                {kpi?.undiscovered_count || 0}
-                <span className="kpi-unit"> / {kpi?.unique_attacker_ips || 0} IP</span>
-              </div>
-              <div className="kpi-sub">
-                备份异常 {kpi?.backup_unhealthy || 0}/{kpi?.backup_targets_total || 0} · CT 影子 {kpi?.ct_shadow_count || 0}
-              </div>
-            </div>
+      {/* Scrollable Main Workspace Body */}
+      <div className="page-body biz-page-body" id="business-monitor-body" ref={pageBodyRef}>
+        {loading && !overview ? (
+          <div className="empty-state-box">
+            <RefreshCw size={22} className="spin" />
+            <span>正在加载业务监控与主机纵深态势…</span>
           </div>
+        ) : null}
+
+        {/* ================================================================
+            TAB 1: OVERVIEW & CROSS-LAYER ATTACK CHAINS
+        ================================================================ */}
+        {overview && subTab === 'overview' && (
+          <div className="biz-section-stack">
+            {/* 6-Column KPI Posture Strip */}
+            <div className="na-kpi-grid">
+              <button
+                type="button"
+                className="biz-kpi-card clickable"
+                onClick={() => setSubTab('hosts')}
+              >
+                <div className="biz-kpi-top">
+                  <span>纵深安全均分</span>
+                  <ShieldCheck size={15} className={`text-${scoreTone(kpi?.avg_defense_score ?? 100)}`} />
+                </div>
+                <div className={`biz-kpi-value tabular text-${scoreTone(kpi?.avg_defense_score ?? 100)}`}>
+                  {kpi?.avg_defense_score ?? 100}
+                  <span className="biz-kpi-unit">/100</span>
+                </div>
+                <div className="biz-kpi-sub">已审计主机 {kpi?.audited_hosts || 0} 台</div>
+              </button>
+
+              <div className={`biz-kpi-card ${(kpi?.attack_chain_count || 0) > 0 ? 'alerting' : ''}`}>
+                <div className="biz-kpi-top">
+                  <span>跨层攻击链</span>
+                  <GitBranch
+                    size={15}
+                    className={(kpi?.attack_chain_count || 0) > 0 ? 'text-danger' : 'text-green'}
+                  />
+                </div>
+                <div className={`biz-kpi-value tabular ${(kpi?.attack_chain_count || 0) > 0 ? 'text-danger' : 'text-green'}`}>
+                  {kpi?.attack_chain_count || 0}
+                </div>
+                <div className="biz-kpi-sub">高危链路 {kpi?.critical_chain_count || 0} 条</div>
+              </div>
+
+              <button
+                type="button"
+                className="biz-kpi-card clickable"
+                onClick={() => setSubTab('assets')}
+              >
+                <div className="biz-kpi-top">
+                  <span>纳管业务资产</span>
+                  <Layers size={15} className="accent-icon" />
+                </div>
+                <div className="biz-kpi-value tabular">
+                  {kpi?.healthy_assets || 0}
+                  <span className="biz-kpi-unit">/{kpi?.total_assets || 0} 健康</span>
+                </div>
+                <div className="biz-kpi-sub">
+                  异常 {kpi?.abnormal_assets || 0} · 证书临期 {kpi?.expiring_tls_count || 0}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className={`biz-kpi-card clickable ${(kpi?.host_redline_findings || 0) > 0 ? 'warning' : ''}`}
+                onClick={() => setSubTab('hosts')}
+              >
+                <div className="biz-kpi-top">
+                  <span>主机红线风险</span>
+                  <Server
+                    size={15}
+                    className={(kpi?.host_redline_findings || 0) > 0 ? 'text-amber' : 'text-green'}
+                  />
+                </div>
+                <div className={`biz-kpi-value tabular ${(kpi?.host_redline_findings || 0) > 0 ? 'text-amber' : 'text-green'}`}>
+                  {kpi?.host_redline_findings || 0}
+                </div>
+                <div className="biz-kpi-sub">443黑洞 / 四方边界 / 权限倒挂</div>
+              </button>
+
+              <button
+                type="button"
+                className={`biz-kpi-card clickable ${(kpi?.active_events || 0) > 0 ? 'alerting' : ''}`}
+                onClick={() => setSubTab('events')}
+              >
+                <div className="biz-kpi-top">
+                  <span>活跃安全事件</span>
+                  <ShieldAlert
+                    size={15}
+                    className={(kpi?.active_events || 0) > 0 ? 'text-danger' : 'text-green'}
+                  />
+                </div>
+                <div className={`biz-kpi-value tabular ${(kpi?.active_events || 0) > 0 ? 'text-danger' : 'text-green'}`}>
+                  {kpi?.active_events || 0}
+                </div>
+                <div className="biz-kpi-sub">严重 {kpi?.critical_events || 0} · 已联动告警中心</div>
+              </button>
+
+              <button
+                type="button"
+                className="biz-kpi-card clickable"
+                onClick={() => setSubTab('backups')}
+              >
+                <div className="biz-kpi-top">
+                  <span>待纳管 / 备份 · CT</span>
+                  <Sparkles size={15} className="accent-icon" />
+                </div>
+                <div className="biz-kpi-value tabular">
+                  {kpi?.undiscovered_count || 0}
+                  <span className="biz-kpi-unit"> / {kpi?.unique_attacker_ips || 0} IP</span>
+                </div>
+                <div className="biz-kpi-sub">
+                  备份异常 {kpi?.backup_unhealthy || 0}/{kpi?.backup_targets_total || 0} · CT 影子 {kpi?.ct_shadow_count || 0}
+                </div>
+              </button>
+            </div>
 
           {/* Full-Stack Discovery Banner */}
           {overview.discoveries.length > 0 && (
@@ -1749,12 +1986,16 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
 
                     {/* Blast Radius & Optimal Choke Point */}
                     <div className="biz-choke-bar">
-                      <div>
-                        <span className="biz-choke-label">💥 爆炸半径：</span>
+                      <div className="biz-choke-item">
+                        <span className="biz-choke-label">
+                          <Flame size={13} className="text-danger" /> 爆炸半径：
+                        </span>
                         <strong>{ch.blast_radius}</strong>
                       </div>
-                      <div>
-                        <span className="biz-choke-label">✂️ 最优阻断点：</span>
+                      <div className="biz-choke-item">
+                        <span className="biz-choke-label">
+                          <Scissors size={13} className="accent-icon" /> 最优阻断点：
+                        </span>
                         <strong className="text-teal">{ch.choke_point}</strong>
                       </div>
                     </div>
@@ -1896,7 +2137,27 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
       ================================================================ */}
       {overview && subTab === 'assets' && (
         <div className="biz-section-stack">
-          {selectedAssetId && assetDetail ? (
+          {selectedAssetId ? (
+            !assetDetail ? (
+              <div className="biz-detail-view">
+                <div className="panel biz-detail-top">
+                  <div className="biz-detail-top-left">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setSelectedAssetId('')}
+                    >
+                      <ArrowLeft size={14} /> 返回列表
+                    </button>
+                    <span className="muted-inline">正在加载业务纵深详情…</span>
+                  </div>
+                </div>
+                <div className="empty-state-box">
+                  <RefreshCw size={20} className="spin" />
+                  <span>正在拉取资产快照与历史趋势…</span>
+                </div>
+              </div>
+            ) : (
             <div className="biz-detail-view">
               <div className="panel biz-detail-top">
                 <div className="biz-detail-top-left">
@@ -2098,8 +2359,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             <span className="biz-kv-label">CDN 源站防直连绕过</span>
                             <strong>
                               {assetDetail.snapshot.site.origin_direct.direct_bypass ? (
-                                <span className="text-danger">
-                                  ⚠️ {assetDetail.snapshot.site.origin_direct.detail}
+                                <span className="text-danger biz-inline-icon-text">
+                                  <AlertTriangle size={13} /> {assetDetail.snapshot.site.origin_direct.detail}
                                 </span>
                               ) : (
                                 <span className="text-green">
@@ -2449,7 +2710,9 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             </div>
                             <p className="na-event-summary">{ev.summary}</p>
                             {ev.choke_point && (
-                              <div className="biz-inline-choke">✂️ 阻断点：{ev.choke_point}</div>
+                              <div className="biz-inline-choke">
+                                <Scissors size={12.5} /> 阻断点：{ev.choke_point}
+                              </div>
                             )}
                           </div>
                         ))}
@@ -2459,14 +2722,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 </>
               )}
             </div>
+            )
           ) : (
             <>
               {/* Asset Filter Bar */}
               <div className="panel biz-filter-bar">
-                <div className="biz-kind-chips">
+                <div className="group-pills biz-kind-chips">
                   <button
                     type="button"
-                    className={`chip-btn ${kindFilter === 'all' ? 'active' : ''}`}
+                    className={`group-pill ${kindFilter === 'all' ? 'active' : ''}`}
                     onClick={() => setKindFilter('all')}
                   >
                     全部 ({overview.assets.length})
@@ -2477,7 +2741,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <button
                         key={k}
                         type="button"
-                        className={`chip-btn ${kindFilter === k ? 'active' : ''}`}
+                        className={`group-pill ${kindFilter === k ? 'active' : ''}`}
                         onClick={() => setKindFilter(k)}
                       >
                         {KIND_META[k].shortLabel} ({cnt})
@@ -2487,7 +2751,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 </div>
                 <div className="biz-filter-right">
                   <select
-                    className="input input-sm"
+                    className="select biz-filter-select"
                     value={groupFilter}
                     onChange={(e) => setGroupFilter(e.target.value as 'all' | BusinessSensitivityGroup)}
                   >
@@ -2498,10 +2762,10 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       </option>
                     ))}
                   </select>
-                  <div className="na-search-wrap">
+                  <div className="na-search-wrap biz-search-wrap">
                     <Search size={14} />
                     <input
-                      className="input input-sm"
+                      className="input biz-search-input"
                       placeholder="搜索业务名、域名或服务器…"
                       value={assetSearch}
                       onChange={(e) => setAssetSearch(e.target.value)}
@@ -3079,7 +3343,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         </div>
                       </div>
 
-                      <div className="biz-kv-grid" style={{ marginTop: 8 }}>
+                      <div className="biz-backup-kv-grid" style={{ marginTop: 6 }}>
                         <div>
                           <span className="biz-kv-label">最新备份龄期</span>
                           <strong
@@ -3200,7 +3464,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         </ul>
                       )}
 
-                      <div className="biz-card-footer" style={{ marginTop: 10 }}>
+                      <div className="biz-card-footer">
                         <button
                           type="button"
                           className="btn btn-secondary btn-xs"
@@ -3255,7 +3519,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           <div className="na-events-filter-bar">
             <div className="na-events-filter-controls">
               <select
-                className="input input-sm"
+                className="select biz-filter-select"
                 value={eventStatusFilter}
                 onChange={(e) => setEventStatusFilter(e.target.value as 'all' | 'active' | 'resolved')}
               >
@@ -3264,7 +3528,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 <option value="resolved">仅已解决</option>
               </select>
               <select
-                className="input input-sm"
+                className="select biz-filter-select"
                 value={eventScopeFilter}
                 onChange={(e) =>
                   setEventScopeFilter(
@@ -3280,7 +3544,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 <option value="ct">外部 CT 日志</option>
               </select>
               <select
-                className="input input-sm"
+                className="select biz-filter-select"
                 value={eventCatFilter}
                 onChange={(e) => setEventCatFilter(e.target.value)}
               >
@@ -3291,7 +3555,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 ))}
               </select>
               <select
-                className="input input-sm"
+                className="select biz-filter-select"
                 value={eventSevFilter}
                 onChange={(e) => setEventSevFilter(e.target.value as 'all' | AlertSeverity)}
               >
@@ -3300,15 +3564,20 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 <option value="warning">预警 (Warning)</option>
                 <option value="info">提示 (Info)</option>
               </select>
-              <div className="na-search-wrap">
+              <div className="na-search-wrap biz-events-search">
                 <Search size={14} />
                 <input
-                  className="input input-sm"
+                  className="input biz-search-input"
                   placeholder="搜索事件标题、业务、主机或来源 IP…"
                   value={eventSearch}
                   onChange={(e) => setEventSearch(e.target.value)}
                 />
               </div>
+              {hasActiveEventFilters && (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={resetEventFilters}>
+                  <RotateCcw size={13} /> 重置筛选
+                </button>
+              )}
               <button type="button" className="btn btn-ghost btn-sm" onClick={handleClearResolved}>
                 <Trash2 size={13} /> 清理已解决
               </button>
@@ -3317,8 +3586,18 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
 
           {filteredEvents.length === 0 ? (
             <div className="empty-state-box">
-              <ShieldCheck size={24} />
-              <span>当前筛选条件下没有安全事件</span>
+              <ShieldCheck size={26} className="accent-icon" />
+              <h3>当前筛选条件下没有安全事件</h3>
+              <p>
+                {hasActiveEventFilters
+                  ? '可重置筛选条件查看全部历史或不同维度的业务安全事件。'
+                  : '业务资产、主机边界、数据备份与外部 CT 日志目前均无未解决异常。'}
+              </p>
+              {hasActiveEventFilters && (
+                <button type="button" className="btn btn-sm" onClick={resetEventFilters}>
+                  <RotateCcw size={13} /> 重置筛选条件
+                </button>
+              )}
             </div>
           ) : (
             <div className="na-event-list">
@@ -3351,7 +3630,9 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   </div>
                   <p className="na-event-summary">{ev.summary}</p>
                   {ev.choke_point && (
-                    <div className="biz-inline-choke">✂️ 最优阻断点：{ev.choke_point}</div>
+                    <div className="biz-inline-choke">
+                      <Scissors size={12.5} /> 最优阻断点：{ev.choke_point}
+                    </div>
                   )}
                   {ev.source_ips && ev.source_ips.length > 0 && (
                     <div className="na-event-ips">
@@ -3457,91 +3738,381 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           TAB 5: POLICY, PROBING VANTAGE & UNIFIED RULE MATRIX
       ================================================================ */}
       {policyDraft && subTab === 'policy' && (
-        <div className="biz-section-stack">
-          <div className="panel">
-            <div className="panel-header-row">
-              <div className="biz-panel-title">
-                <Settings2 size={15} />
-                <strong>调度周期、探测视角与防误封护栏</strong>
+        <div className="biz-section-stack biz-policy-view" id="business-policy-pane">
+          {/* Top Policy Action & Status Banner */}
+          <div className="panel biz-policy-banner">
+            <div className="biz-policy-banner-left">
+              <div className="biz-policy-banner-title">
+                <SlidersHorizontal size={16} className="accent-icon" />
+                <strong>业务纵深监控策略与规则配置</strong>
+                <span className={`pill ${policyDraft.enabled ? 'pill-green' : 'pill-amber'}`}>
+                  {policyDraft.enabled ? '7×24 自动巡检已开启' : '自动巡检已暂停'}
+                </span>
+                <span className="pill pill-muted tabular">
+                  已启用 {enabledRulesCount} / {policyDraft.rules.length} 条规则
+                </span>
+                {policyDirty && <span className="pill pill-amber">有未保存修改</span>}
               </div>
+              <p className="muted-inline">
+                独立管理快/慢双层采集频率、外部探测参考节点、WAF 防误封加白、告警路由、外部 CT 日志与全量安全规则阈值；敏感代理与密钥均加密落盘。
+              </p>
+            </div>
+            <div className="biz-policy-banner-actions">
+              {policyDirty && overview?.settings && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => hydratePolicy(overview.settings)}
+                  disabled={savingPolicy}
+                >
+                  <RotateCcw size={13} /> 放弃修改
+                </button>
+              )}
               <button
                 type="button"
+                id="biz-save-policy-btn"
                 className="btn btn-primary btn-sm"
                 onClick={handleSavePolicy}
                 disabled={savingPolicy}
               >
-                <Save size={14} /> {savingPolicy ? '保存中…' : '保存全部策略'}
+                <Save size={14} /> {savingPolicy ? '正在保存…' : '保存全部策略'}
               </button>
             </div>
+          </div>
 
-            <div className="na-form-grid">
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.enabled}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, enabled: e.target.checked })}
-                />
-                <span>启用 7×24 业务与纵深安全自动巡检</span>
+          {/* Row 1: Schedule & Probing Guardrails (2-Column Architectural Cards) */}
+          <div className="biz-policy-grid">
+            {/* Card 1: Schedule & Performance Guardrails */}
+            <div className="panel biz-policy-card">
+              <div className="biz-policy-card-head">
+                <div className="biz-policy-card-title">
+                  <Clock size={15} className="accent-icon" />
+                  <div>
+                    <h4>调度周期与性能过载护栏</h4>
+                    <p>分频采集：快层毫秒级存活与攻击日志，慢层主机边界与白盒深度审计</p>
+                  </div>
+                </div>
+              </div>
+
+              <label className={`biz-switch-card ${policyDraft.enabled ? 'is-on' : ''}`}>
+                <div className="biz-switch-copy">
+                  <strong>启用 7×24 业务与纵深安全自动巡检</strong>
+                  <span>后台守护协程独立持续运行，与浏览器 Web 会话解耦</span>
+                </div>
+                <span className="biz-toggle">
+                  <input
+                    type="checkbox"
+                    checked={policyDraft.enabled}
+                    onChange={(e) => setPolicyDraft({ ...policyDraft, enabled: e.target.checked })}
+                  />
+                  <span className="biz-toggle-track" aria-hidden="true" />
+                </span>
               </label>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.active_mutation_global_enabled}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, active_mutation_global_enabled: e.target.checked })
-                  }
-                />
-                <span>允许按定时计划自动执行「主动变异探测」（仅对单独开启该开关的业务生效）</span>
+
+              <div className="field-row biz-policy-field-row">
+                <div className="field">
+                  <label className="field-label">
+                    <span>快层存活与日志周期 (秒)</span>
+                    <span className="field-hint">20–3600s</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={20}
+                    max={3600}
+                    className="input mono"
+                    value={policyDraft.interval_sec}
+                    onChange={(e) =>
+                      setPolicyDraft({ ...policyDraft, interval_sec: Number(e.target.value) })
+                    }
+                  />
+                  <div className="biz-preset-row">
+                    {[30, 60, 120, 300].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        className={`group-pill biz-preset-pill ${policyDraft.interval_sec === sec ? 'active' : ''}`}
+                        onClick={() => setPolicyDraft({ ...policyDraft, interval_sec: sec })}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label">
+                    <span>慢层纵深巡检周期 (分钟)</span>
+                    <span className="field-hint">5–1440m</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    className="input mono"
+                    value={policyDraft.posture_interval_min}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        posture_interval_min: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <div className="biz-preset-row">
+                    {[15, 30, 60, 180].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`group-pill biz-preset-pill ${policyDraft.posture_interval_min === m ? 'active' : ''}`}
+                        onClick={() => setPolicyDraft({ ...policyDraft, posture_interval_min: m })}
+                      >
+                        {m}m
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="field-row biz-policy-field-row">
+                <div className="field">
+                  <label className="field-label">
+                    <span>主动变异探测间隔 (分钟)</span>
+                    <span className="field-hint">30–10080m</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={30}
+                    max={10080}
+                    className="input mono"
+                    value={policyDraft.active_probe_interval_min}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        active_probe_interval_min: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <div className="biz-preset-row">
+                    {[60, 360, 720, 1440].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`group-pill biz-preset-pill ${policyDraft.active_probe_interval_min === m ? 'active' : ''}`}
+                        onClick={() =>
+                          setPolicyDraft({ ...policyDraft, active_probe_interval_min: m })
+                        }
+                      >
+                        {m >= 60 ? `${m / 60}h` : `${m}m`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label className="field-label">
+                    <span>单目标黑盒探测 QPS 上限</span>
+                    <span className="field-hint">1–20 防误封</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    className="input mono"
+                    value={policyDraft.probe_max_qps}
+                    onChange={(e) =>
+                      setPolicyDraft({ ...policyDraft, probe_max_qps: Number(e.target.value) })
+                    }
+                  />
+                  <div className="biz-preset-row">
+                    {[2, 4, 8, 12].map((qps) => (
+                      <button
+                        key={qps}
+                        type="button"
+                        className={`group-pill biz-preset-pill ${policyDraft.probe_max_qps === qps ? 'active' : ''}`}
+                        onClick={() => setPolicyDraft({ ...policyDraft, probe_max_qps: qps })}
+                      >
+                        {qps} QPS
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="field-row biz-policy-field-row">
+                <div className="field">
+                  <label className="field-label">
+                    <span>宿主机 CPU 过载降级阈值 (%)</span>
+                    <span className="field-hint">50–99%</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={50}
+                    max={99}
+                    className="input mono"
+                    value={policyDraft.overload_cpu_threshold}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        overload_cpu_threshold: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <span className="field-hint">目标主机负载超过该阈值时自动跳过重型日志扫描</span>
+                </div>
+
+                <div className="field">
+                  <label className="field-label">
+                    <span>全栈自动发现间隔 (分钟)</span>
+                    <span className="field-hint">5–1440m</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    className="input mono"
+                    value={policyDraft.discovery_interval_min}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        discovery_interval_min: Number(e.target.value),
+                      })
+                    }
+                  />
+                  <span className="field-hint">自动扫描受管主机新部署的站点、容器与穿透服务</span>
+                </div>
+              </div>
+
+              <details className="biz-advanced-details">
+                <summary>高级采集与存储容量参数</summary>
+                <div className="field-row biz-policy-field-row" style={{ marginTop: 10 }}>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>NewAPI 业务接口周期 (秒)</span>
+                      <span className="field-hint">60–3600s</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={60}
+                      max={3600}
+                      className="input mono"
+                      value={policyDraft.admin_api_interval_sec}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          admin_api_interval_sec: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>单次日志扫描最大行数</span>
+                      <span className="field-hint">200–10000</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={200}
+                      max={10000}
+                      className="input mono"
+                      value={policyDraft.max_log_lines_per_sweep}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          max_log_lines_per_sweep: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="field-row biz-policy-field-row">
+                  <div className="field">
+                    <label className="field-label">
+                      <span>单业务时序保留点数</span>
+                      <span className="field-hint">30–2000</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={30}
+                      max={2000}
+                      className="input mono"
+                      value={policyDraft.retention_points}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          retention_points: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>最大保留安全事件条数</span>
+                      <span className="field-hint">100–5000</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={100}
+                      max={5000}
+                      className="input mono"
+                      value={policyDraft.max_events}
+                      onChange={(e) =>
+                        setPolicyDraft({
+                          ...policyDraft,
+                          max_events: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            {/* Card 2: Probing Vantage, Proxy & Anti-False-Ban Guardrails */}
+            <div className="panel biz-policy-card">
+              <div className="biz-policy-card-head">
+                <div className="biz-policy-card-title">
+                  <Radar size={15} className="accent-icon" />
+                  <div>
+                    <h4>外部探测视角、代理与防误封护栏</h4>
+                    <p>配置异机公网核验视角、加密代理与自有 WAF / Fail2Ban 加白标识</p>
+                  </div>
+                </div>
+              </div>
+
+              <label
+                className={`biz-switch-card ${policyDraft.active_mutation_global_enabled ? 'is-on' : ''}`}
+              >
+                <div className="biz-switch-copy">
+                  <strong>允许按计划自动执行「主动变异探测」</strong>
+                  <span>仅对单独开启该开关的业务生效，自动携带加白请求头并严格按 QPS 限速</span>
+                </div>
+                <span className="biz-toggle">
+                  <input
+                    type="checkbox"
+                    checked={policyDraft.active_mutation_global_enabled}
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        active_mutation_global_enabled: e.target.checked,
+                      })
+                    }
+                  />
+                  <span className="biz-toggle-track" aria-hidden="true" />
+                </span>
               </label>
 
               <div className="field">
-                <label>快层存活与攻击日志周期（秒，20-3600）</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={policyDraft.interval_sec}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, interval_sec: Number(e.target.value) })}
-                />
-              </div>
-              <div className="field">
-                <label>慢层主机与业务纵深巡检周期（分钟，5-1440）</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={policyDraft.posture_interval_min}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, posture_interval_min: Number(e.target.value) })
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>定时主动变异探测间隔（分钟，30-10080）</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={policyDraft.active_probe_interval_min}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, active_probe_interval_min: Number(e.target.value) })
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>单目标黑盒探测 QPS 上限（1-20，防触发 WAF 误封）</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={policyDraft.probe_max_qps}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, probe_max_qps: Number(e.target.value) })}
-                />
-              </div>
-              <div className="field">
-                <label>外部探测参考节点（可选，通过异机 SSH 核验 443 黑洞与公网端口）</label>
+                <label className="field-label">
+                  <span>外部探测参考节点</span>
+                  <span className="field-hint">可选 · 通过异机 SSH 核验 :443 黑洞与公网端口</span>
+                </label>
                 <select
-                  className="input"
+                  className="select"
                   value={policyDraft.probe_server_id || ''}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, probe_server_id: e.target.value })}
+                  onChange={(e) =>
+                    setPolicyDraft({ ...policyDraft, probe_server_id: e.target.value })
+                  }
                 >
-                  <option value="">默认：由 ServerNeedSafe 本机直接发起探测</option>
+                  <option value="">默认：由 ServerNeedSafe 本机直接发起公网探测</option>
                   {servers.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name} ({s.host})
@@ -3549,25 +4120,23 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   ))}
                 </select>
               </div>
+
               <div className="field">
-                <label>宿主机 CPU 过载降级阈值（%，高负载自动跳过重型日志扫描）</label>
-                <input
-                  type="number"
-                  className="input"
-                  value={policyDraft.overload_cpu_threshold}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, overload_cpu_threshold: Number(e.target.value) })
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>
-                  全局 HTTP 探测代理（加密存储
-                  {policyDraft.has_global_http_proxy ? ` · 当前：${policyDraft.global_http_proxy_display}` : ''}）
+                <label className="field-label">
+                  <span>全局 HTTP 探测代理（加密存储）</span>
+                  {policyDraft.has_global_http_proxy && (
+                    <span className="pill pill-teal mono" style={{ fontSize: 10.5 }}>
+                      当前：{policyDraft.global_http_proxy_display}
+                    </span>
+                  )}
                 </label>
                 <input
-                  className="input"
-                  placeholder="留空保持不变，例如 http://127.0.0.1:7890"
+                  className="input mono"
+                  placeholder={
+                    policyDraft.has_global_http_proxy
+                      ? '留空保持已保存代理，输入新地址则覆盖'
+                      : '例如 http://127.0.0.1:7890 或 socks5://...'
+                  }
                   value={policyProxyInput}
                   onChange={(e) => {
                     setPolicyProxyInput(e.target.value);
@@ -3575,23 +4144,25 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   }}
                 />
                 {policyDraft.has_global_http_proxy && (
-                  <label className="field-check" style={{ marginTop: 4 }}>
+                  <label className="field-check biz-inline-clear-check">
                     <input
                       type="checkbox"
                       checked={policyClearProxy}
                       onChange={(e) => setPolicyClearProxy(e.target.checked)}
                     />
-                    <span>清空已保存的全局 HTTP 代理</span>
+                    <span>保存时清空已配置的全局 HTTP 代理</span>
                   </label>
                 )}
               </div>
+
               <div className="field">
-                <label>
-                  主动探测自定义加白请求头（便于自有 WAF / Fail2Ban 放行）
+                <label className="field-label">
+                  <span>主动探测自定义加白请求头</span>
+                  <span className="field-hint">便于自有 WAF / Fail2Ban 识别并放行探针</span>
                 </label>
-                <div className="biz-two-col">
+                <div className="field-row">
                   <input
-                    className="input"
+                    className="input mono"
                     placeholder="Header 名 (如 X-SNS-Probe)"
                     value={policyDraft.probe_allow_header_name || ''}
                     onChange={(e) =>
@@ -3599,9 +4170,11 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     }
                   />
                   <input
-                    className="input"
+                    className="input mono"
                     type="password"
-                    placeholder={policyDraft.has_probe_allow_header_value ? '已加密保存，留空保持' : '可选密钥值'}
+                    placeholder={
+                      policyDraft.has_probe_allow_header_value ? '已加密保存，留空保持' : '可选密钥值'
+                    }
                     value={policyHeaderValInput}
                     onChange={(e) => {
                       setPolicyHeaderValInput(e.target.value);
@@ -3610,149 +4183,257 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                 </div>
                 {policyDraft.has_probe_allow_header_value && (
-                  <label className="field-check" style={{ marginTop: 4 }}>
+                  <label className="field-check biz-inline-clear-check">
                     <input
                       type="checkbox"
                       checked={policyClearHeaderVal}
                       onChange={(e) => setPolicyClearHeaderVal(e.target.checked)}
                     />
-                    <span>清空已保存的加白请求头密钥</span>
+                    <span>保存时清空已加密的加白请求头密钥</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="biz-info-callout">
+                <ShieldCheck size={15} className="accent-icon" style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>只读优先与零误封原则</strong>
+                  <p>
+                    所有常规巡检均以只读方式采集；开启主动变异探测后仍自动受 QPS 限速与自定义 Header 约束，并会在宿主机 CPU 过载时自动降级。
+                  </p>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Row 2: Trusted Whitelist & Alert Notification Routing (2-Column Cards) */}
+          <div className="biz-policy-grid">
+            {/* Card 3: Trusted IP & CDN CIDR Whitelist */}
+            <div className="panel biz-policy-card">
+              <div className="biz-policy-card-head">
+                <div className="biz-policy-card-title">
+                  <Shield size={15} className="accent-icon" />
+                  <div>
+                    <h4>可信 IP 与 CDN 回源白名单</h4>
+                    <p>用于跳过自有运维 IP 误报，以及源站直连 / XFF 审计中的回源网段识别</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="field">
+                <label className="field-label">
+                  <span>全局可信 IP / CIDR</span>
+                  <span className="field-hint">每行或逗号分隔 · 跳过攻击日志误报</span>
+                </label>
+                <textarea
+                  className="textarea mono"
+                  rows={4}
+                  value={policyTrustedText}
+                  onChange={(e) => setPolicyTrustedText(e.target.value)}
+                  placeholder={'203.0.113.10\n10.0.0.0/8'}
+                />
+              </div>
+
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label className="field-label">
+                  <span>自定义额外 CDN 回源网段 CIDR</span>
+                  <span className="field-hint">系统内置已含 Cloudflare 回源网段</span>
+                </label>
+                <textarea
+                  className="textarea mono"
+                  rows={4}
+                  value={policyCDNText}
+                  onChange={(e) => setPolicyCDNText(e.target.value)}
+                  placeholder={'例如阿里云 ESA / 腾讯云 EdgeOne 回源网段\n173.245.48.0/20'}
+                />
+              </div>
+            </div>
+
+            {/* Card 4: Alert & Notification Routing */}
+            <div className="panel biz-policy-card">
+              <div className="biz-policy-card-head">
+                <div className="biz-policy-card-title">
+                  <Bell size={15} className="accent-icon" />
+                  <div>
+                    <h4>全量告警联动与通知推送路由</h4>
+                    <p>控制业务安全事件、主机边界红线与跨层攻击链的同步和实时推送渠道</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="biz-toggle-list">
+                <label className={`biz-switch-card compact ${policyDraft.sync_to_alert_center ? 'is-on' : ''}`}>
+                  <div className="biz-switch-copy">
+                    <strong>全量同步至「告警中心」</strong>
+                    <span>同步业务异常、主机纵深基线与跨层攻击链，统一归口处置</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.sync_to_alert_center}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, sync_to_alert_center: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <label className={`biz-switch-card compact ${policyDraft.notify_webhook ? 'is-on' : ''}`}>
+                  <div className="biz-switch-copy">
+                    <strong>启用 Webhook 实时推送</strong>
+                    <span>新检出高危事件、攻击链或备份异常时即时推送卡片通知</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.notify_webhook}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, notify_webhook: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <label className={`biz-switch-card compact ${policyDraft.reuse_monitor_webhook ? 'is-on' : ''}`}>
+                  <div className="biz-switch-copy">
+                    <strong>复用「状态监控」Webhook 通道</strong>
+                    <span>沿用状态监控中心已配置的飞书 / 钉钉 / 企微 Webhook</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.reuse_monitor_webhook}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, reuse_monitor_webhook: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <label className={`biz-switch-card compact ${policyDraft.reuse_ai_patrol_webhook ? 'is-on' : ''}`}>
+                  <div className="biz-switch-copy">
+                    <strong>复用「AI 巡检」加签通知通道</strong>
+                    <span>复用 AI 巡检中已启用的多通道加签机器人配置</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.reuse_ai_patrol_webhook}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, reuse_ai_patrol_webhook: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <label className={`biz-switch-card compact ${policyDraft.notify_qqbot ? 'is-on' : ''}`}>
+                  <div className="biz-switch-copy">
+                    <strong>启用 QQ 机器人通知推送</strong>
+                    <span>通过 QQ 开放平台 WebSocket 长连接实时接收安全告警（免公网回调）</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={policyDraft.notify_qqbot}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, notify_qqbot: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+              </div>
+
+              {onOpenQQBotNotifications && (
+                <div className="qqbot-shortcut-strip">
+                  <span>需要绑定或调整 QQ 机器人 AppID / Secret 与接收对象？</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-teal"
+                    onClick={onOpenQQBotNotifications}
+                  >
+                    配置 QQ 机器人通知
+                  </button>
+                </div>
+              )}
+
+              <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+                <label className="field-label">
+                  <span>独立业务告警 Webhook URL（可选，加密存储）</span>
+                  {policyDraft.has_custom_webhook && (
+                    <span className="pill pill-teal mono" style={{ fontSize: 10.5 }}>
+                      已配置：{policyDraft.custom_webhook_display}
+                    </span>
+                  )}
+                </label>
+                <div className="biz-webhook-row" style={{ marginTop: 0 }}>
+                  <input
+                    className="input mono"
+                    placeholder={
+                      policyDraft.has_custom_webhook
+                        ? '留空保持已保存地址，输入新 URL 则覆盖'
+                        : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                    }
+                    value={policyWebhookInput}
+                    onChange={(e) => {
+                      setPolicyWebhookInput(e.target.value);
+                      if (e.target.value.trim()) setPolicyClearWebhook(false);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={handleTestWebhook}
+                    disabled={testingWebhook}
+                  >
+                    <Bell size={13} /> {testingWebhook ? '发送中…' : '测试推送'}
+                  </button>
+                </div>
+                {policyDraft.has_custom_webhook && (
+                  <label className="field-check biz-inline-clear-check">
+                    <input
+                      type="checkbox"
+                      checked={policyClearWebhook}
+                      onChange={(e) => setPolicyClearWebhook(e.target.checked)}
+                    />
+                    <span>保存时清空已配置的独立 Webhook URL</span>
                   </label>
                 )}
               </div>
             </div>
-
-            <div className="na-form-section-title">可信白名单与全量告警通知路由</div>
-            <div className="na-form-grid">
-              <div className="field">
-                <label>全局可信 IP / CIDR（每行或逗号分隔，跳过攻击误报）</label>
-                <textarea
-                  className="input"
-                  rows={3}
-                  value={policyTrustedText}
-                  onChange={(e) => setPolicyTrustedText(e.target.value)}
-                  placeholder="例如 203.0.113.10 或 10.0.0.0/8"
-                />
-              </div>
-              <div className="field">
-                <label>自定义额外 CDN 回源网段 CIDR（内置已含 Cloudflare）</label>
-                <textarea
-                  className="input"
-                  rows={3}
-                  value={policyCDNText}
-                  onChange={(e) => setPolicyCDNText(e.target.value)}
-                  placeholder="例如阿里云/腾讯云 CDN 回源网段"
-                />
-              </div>
-            </div>
-
-            <div className="na-check-list" style={{ marginTop: 10 }}>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.sync_to_alert_center}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, sync_to_alert_center: e.target.checked })}
-                />
-                <span>全量同步业务异常、主机纵深基线与跨层攻击链至「告警中心」</span>
-              </label>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.notify_webhook}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, notify_webhook: e.target.checked })}
-                />
-                <span>启用 Webhook 实时推送</span>
-              </label>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.reuse_monitor_webhook}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, reuse_monitor_webhook: e.target.checked })
-                  }
-                />
-                <span>复用「状态监控」Webhook 通道</span>
-              </label>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.reuse_ai_patrol_webhook}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, reuse_ai_patrol_webhook: e.target.checked })
-                  }
-                />
-                <span>复用「AI 巡检」飞书/钉钉/企微签名通道</span>
-              </label>
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={policyDraft.notify_qqbot}
-                  onChange={(e) => setPolicyDraft({ ...policyDraft, notify_qqbot: e.target.checked })}
-                />
-                <span>启用 QQ 机器人通知推送</span>
-                {onOpenQQBotNotifications && (
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-xs"
-                    onClick={onOpenQQBotNotifications}
-                    style={{ marginLeft: 8 }}
-                  >
-                    配置 QQBot
-                  </button>
-                )}
-              </label>
-            </div>
-
-            <div className="biz-webhook-row">
-              <input
-                className="input"
-                placeholder={
-                  policyDraft.has_custom_webhook
-                    ? `已配置独立 Webhook (${policyDraft.custom_webhook_display})，留空保持`
-                    : '可选独立 Webhook URL (https://...)'
-                }
-                value={policyWebhookInput}
-                onChange={(e) => {
-                  setPolicyWebhookInput(e.target.value);
-                  if (e.target.value.trim()) setPolicyClearWebhook(false);
-                }}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleTestWebhook}
-                disabled={testingWebhook}
-              >
-                <Bell size={13} /> {testingWebhook ? '发送中…' : '测试推送'}
-              </button>
-            </div>
-            {policyDraft.has_custom_webhook && (
-              <label className="field-check" style={{ marginTop: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={policyClearWebhook}
-                  onChange={(e) => setPolicyClearWebhook(e.target.checked)}
-                />
-                <span>清空已保存的独立 Webhook URL</span>
-              </label>
-            )}
           </div>
 
-          {/* Optional Low-Frequency External Certificate Transparency (CT) Log Monitoring */}
-          <div className="panel">
-            <div className="panel-header-row">
-              <div className="biz-panel-title">
+          {/* Row 3: External Certificate Transparency (CT) Log Monitoring */}
+          <div className="panel biz-policy-card">
+            <div className="biz-policy-card-head">
+              <div className="biz-policy-card-title">
                 <Globe size={15} className="accent-icon" />
-                <strong>外部证书透明度（CT）日志监控（可选低频）</strong>
-                {overview?.runtime?.last_ct_scan_at && (
-                  <span className="muted-inline mono" style={{ fontSize: 11.5 }}>
-                    最近扫描：{formatDateTime(overview.runtime.last_ct_scan_at)}
-                  </span>
-                )}
+                <div>
+                  <div className="biz-tag-row">
+                    <h4>外部证书透明度（CT）日志监控（可选低频）</h4>
+                    <span
+                      className={`pill ${policyDraft.ct_monitor_enabled ? 'pill-green' : 'pill-muted'}`}
+                    >
+                      {policyDraft.ct_monitor_enabled ? '已开启' : '默认关闭'}
+                    </span>
+                    {overview?.runtime?.last_ct_scan_at && (
+                      <span className="muted-inline mono" style={{ fontSize: 11.5 }}>
+                        最近扫描：{formatDateTime(overview.runtime.last_ct_scan_at)}
+                      </span>
+                    )}
+                  </div>
+                  <p>
+                    开启后将复用全局 HTTP 代理低频查询公开 CT 日志（crt.sh），自动发现已登记主域名下未纳管的影子子域名与近 7 天异常新签发证书
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-sm"
                 disabled={scanningCT}
                 onClick={() => void handleRunCTScan()}
               >
@@ -3760,51 +4441,79 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 {scanningCT ? '扫描 CT 日志中…' : '立即扫描 CT 日志'}
               </button>
             </div>
-            <p className="muted-inline" style={{ marginBottom: 10 }}>
-              默认关闭；开启后将复用全局 HTTP 代理低频查询公开 CT 日志（crt.sh），自动发现已登记主域名下未纳管的影子子域名与近 7 天异常新签发证书。
-            </p>
-            <div className="na-form-grid">
-              <label className="field-check">
-                <input
-                  type="checkbox"
-                  checked={Boolean(policyDraft.ct_monitor_enabled)}
-                  onChange={(e) =>
-                    setPolicyDraft({ ...policyDraft, ct_monitor_enabled: e.target.checked })
-                  }
-                />
-                <span>启用外部 CT 日志低频影子子域名巡检（修改后点击上方「保存全部策略」）</span>
-              </label>
-              <div className="field">
-                <label>CT 扫描周期（小时，6-168，默认 24）</label>
-                <input
-                  type="number"
-                  className="input"
-                  min={6}
-                  max={168}
-                  value={policyDraft.ct_interval_hours ? policyDraft.ct_interval_hours : ''}
-                  placeholder="24"
-                  onChange={(e) =>
-                    setPolicyDraft({
-                      ...policyDraft,
-                      ct_interval_hours: e.target.value === '' ? 0 : Number(e.target.value),
-                    })
-                  }
-                />
+
+            <div className="biz-ct-grid">
+              <div className="biz-ct-left">
+                <label
+                  className={`biz-switch-card ${policyDraft.ct_monitor_enabled ? 'is-on' : ''}`}
+                >
+                  <div className="biz-switch-copy">
+                    <strong>启用外部 CT 日志低频影子子域名巡检</strong>
+                    <span>按周期核对公开签发记录，识别未纳管的历史测试站或异常证书</span>
+                  </div>
+                  <span className="biz-toggle">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(policyDraft.ct_monitor_enabled)}
+                      onChange={(e) =>
+                        setPolicyDraft({ ...policyDraft, ct_monitor_enabled: e.target.checked })
+                      }
+                    />
+                    <span className="biz-toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label className="field-label">
+                    <span>CT 扫描周期 (小时)</span>
+                    <span className="field-hint">6–168h · 默认 24h</span>
+                  </label>
+                  <input
+                    type="number"
+                    className="input mono"
+                    min={6}
+                    max={168}
+                    value={policyDraft.ct_interval_hours ? policyDraft.ct_interval_hours : ''}
+                    placeholder="24"
+                    onChange={(e) =>
+                      setPolicyDraft({
+                        ...policyDraft,
+                        ct_interval_hours: e.target.value === '' ? 0 : Number(e.target.value),
+                      })
+                    }
+                  />
+                  <div className="biz-preset-row">
+                    {[6, 12, 24, 72].map((hr) => (
+                      <button
+                        key={hr}
+                        type="button"
+                        className={`group-pill biz-preset-pill ${(policyDraft.ct_interval_hours || 24) === hr ? 'active' : ''}`}
+                        onClick={() => setPolicyDraft({ ...policyDraft, ct_interval_hours: hr })}
+                      >
+                        {hr}h
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-              <div className="field" style={{ gridColumn: '1 / -1' }}>
-                <label>合法子域名白名单（每行或逗号分隔，支持 *.cdn.example.com 通配符，跳过影子告警）</label>
+
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label className="field-label">
+                  <span>合法子域名白名单</span>
+                  <span className="field-hint">每行或逗号分隔 · 支持 *.cdn.example.com 通配符</span>
+                </label>
                 <textarea
-                  className="input mono"
-                  rows={2}
+                  className="textarea mono"
+                  rows={5}
                   value={policyCTAllowedText}
                   onChange={(e) => setPolicyCTAllowedText(e.target.value)}
-                  placeholder="mail.example.com, *.static.example.com"
+                  placeholder={'mail.example.com\n*.static.example.com'}
                 />
               </div>
             </div>
 
             {overview?.ct_snapshots && overview.ct_snapshots.length > 0 && (
-              <div className="table-scroll" style={{ marginTop: 12 }}>
+              <div className="table-scroll" style={{ marginTop: 14 }}>
                 <table className="data-table">
                   <thead>
                     <tr>
@@ -3852,632 +4561,783 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
             )}
           </div>
 
-          {/* Unified Rules Matrix */}
-          <div className="panel">
-            <div className="panel-header-row">
-              <div className="biz-panel-title">
-                <ShieldCheck size={15} />
-                <strong>统一纵深巡检规则矩阵 ({policyDraft.rules.length} 条)</strong>
+          {/* Row 4: Unified Rules Matrix */}
+          <div className="panel biz-policy-card">
+            <div className="biz-policy-card-head">
+              <div className="biz-policy-card-title">
+                <ShieldCheck size={15} className="accent-icon" />
+                <div>
+                  <div className="biz-tag-row">
+                    <h4>统一纵深巡检规则矩阵</h4>
+                    <span className="pill pill-teal tabular">
+                      已启用 {enabledRulesCount} / {policyDraft.rules.length} 项
+                    </span>
+                  </div>
+                  <p>按安全维度按需启停单条规则，并对数值型阈值精细微调预警与严重水位</p>
+                </div>
               </div>
-              <select
-                className="input input-sm"
-                value={policyRuleCat}
-                onChange={(e) => setPolicyRuleCat(e.target.value)}
-              >
-                {Object.entries(RULE_CATEGORY_LABELS).map(([k, lbl]) => (
-                  <option key={k} value={k}>
-                    {lbl}
-                  </option>
-                ))}
-              </select>
+              <div className="biz-rule-head-actions">
+                <div className="na-search-wrap biz-rule-search">
+                  <Search size={14} />
+                  <input
+                    className="input biz-search-input"
+                    placeholder="搜索规则名称或说明…"
+                    value={policyRuleSearch}
+                    onChange={(e) => setPolicyRuleSearch(e.target.value)}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleSavePolicy}
+                  disabled={savingPolicy}
+                >
+                  <Save size={13.5} /> {savingPolicy ? '保存中…' : '保存全部策略'}
+                </button>
+              </div>
             </div>
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>启用</th>
-                    <th>规则名称与说明</th>
-                    <th>分类</th>
-                    <th>预警阈值</th>
-                    <th>严重阈值</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {policyDraft.rules
-                    .filter((r) => policyRuleCat === 'all' || r.category === policyRuleCat)
-                    .map((rule: BusinessRule) => (
-                      <tr key={rule.kind}>
-                        <td>
-                          <input
-                            type="checkbox"
-                            checked={rule.enabled}
-                            onChange={(e) => {
-                              const nextRules = policyDraft.rules.map((x) =>
-                                x.kind === rule.kind ? { ...x, enabled: e.target.checked } : x
-                              );
-                              setPolicyDraft({ ...policyDraft, rules: nextRules });
-                            }}
-                          />
-                        </td>
-                        <td>
-                          <div>
-                            <strong>{rule.name}</strong>
-                          </div>
-                          <div className="muted-inline" style={{ fontSize: 11.5 }}>
-                            {rule.description}
-                          </div>
-                        </td>
-                        <td>
-                          <span className="pill pill-muted">
-                            {RULE_CATEGORY_LABELS[rule.category] || rule.category}
-                          </span>
-                        </td>
-                        <td>
-                          {rule.state_based ? (
-                            <span className="muted-inline">状态触发</span>
-                          ) : (
+
+            <div className="group-pills biz-rule-cat-pills">
+              {Object.entries(RULE_CATEGORY_LABELS).map(([k, lbl]) => {
+                const cnt =
+                  k === 'all'
+                    ? policyDraft.rules.length
+                    : policyDraft.rules.filter((r) => r.category === k).length;
+                if (k !== 'all' && cnt === 0) return null;
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`group-pill ${policyRuleCat === k ? 'active' : ''}`}
+                    onClick={() => setPolicyRuleCat(k)}
+                  >
+                    {lbl} ({cnt})
+                  </button>
+                );
+              })}
+            </div>
+
+            {filteredPolicyRules.length === 0 ? (
+              <div className="empty-inline" style={{ marginTop: 10 }}>
+                当前分类或关键词下无匹配规则
+              </div>
+            ) : (
+              <div className="table-scroll" style={{ marginTop: 10 }}>
+                <table className="data-table biz-policy-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 64 }}>启用</th>
+                      <th>规则名称与监控说明</th>
+                      <th style={{ width: 165 }}>预警阈值 (Warning)</th>
+                      <th style={{ width: 165 }}>严重阈值 (Critical)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredPolicyRules.map((rule: BusinessRule) => (
+                      <tr key={rule.kind} className={!rule.enabled ? 'biz-rule-disabled' : ''}>
+                        <td data-label="启用状态">
+                          <label className="biz-toggle small">
                             <input
-                              type="number"
-                              className="input input-xs"
-                              style={{ width: 88 }}
-                              value={rule.warning_threshold}
+                              type="checkbox"
+                              checked={rule.enabled}
+                              aria-label={`启用规则 ${rule.name}`}
                               onChange={(e) => {
-                                const v = Number(e.target.value);
                                 const nextRules = policyDraft.rules.map((x) =>
-                                  x.kind === rule.kind ? { ...x, warning_threshold: v } : x
+                                  x.kind === rule.kind ? { ...x, enabled: e.target.checked } : x
                                 );
                                 setPolicyDraft({ ...policyDraft, rules: nextRules });
                               }}
                             />
+                            <span className="biz-toggle-track" aria-hidden="true" />
+                          </label>
+                        </td>
+                        <td data-label="巡检规则" className="biz-policy-rule-cell">
+                          <div className="biz-tag-row">
+                            <strong className="biz-rule-name">{rule.name}</strong>
+                            <span className="pill pill-muted" style={{ fontSize: 10.5 }}>
+                              {RULE_CATEGORY_LABELS[rule.category] || rule.category}
+                            </span>
+                            {rule.lower_is_worse && (
+                              <span className="pill pill-amber" style={{ fontSize: 10.5 }}>
+                                低于阈值触发 (≤)
+                              </span>
+                            )}
+                          </div>
+                          <div className="muted-inline biz-rule-desc">{rule.description}</div>
+                        </td>
+                        <td data-label="预警阈值 (Warning)">
+                          {rule.state_based ? (
+                            <span className="pill pill-muted">状态触发</span>
+                          ) : (
+                            <div className="biz-threshold-wrap">
+                              <span className="biz-threshold-op">
+                                {rule.lower_is_worse ? '≤' : '≥'}
+                              </span>
+                              <input
+                                type="number"
+                                step="any"
+                                min={0}
+                                className="input mono biz-rule-input"
+                                value={rule.warning_threshold}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  const nextRules = policyDraft.rules.map((x) =>
+                                    x.kind === rule.kind ? { ...x, warning_threshold: v } : x
+                                  );
+                                  setPolicyDraft({ ...policyDraft, rules: nextRules });
+                                }}
+                              />
+                              {rule.unit && <span className="biz-threshold-unit">{rule.unit}</span>}
+                            </div>
                           )}
                         </td>
-                        <td>
+                        <td data-label="严重阈值 (Critical)">
                           {rule.state_based ? (
-                            <span className="muted-inline">状态触发</span>
+                            <span className="pill pill-muted">异常即告警</span>
                           ) : (
-                            <input
-                              type="number"
-                              className="input input-xs"
-                              style={{ width: 88 }}
-                              value={rule.critical_threshold}
-                              onChange={(e) => {
-                                const v = Number(e.target.value);
-                                const nextRules = policyDraft.rules.map((x) =>
-                                  x.kind === rule.kind ? { ...x, critical_threshold: v } : x
-                                );
-                                setPolicyDraft({ ...policyDraft, rules: nextRules });
-                              }}
-                            />
+                            <div className="biz-threshold-wrap">
+                              <span className="biz-threshold-op">
+                                {rule.lower_is_worse ? '≤' : '≥'}
+                              </span>
+                              <input
+                                type="number"
+                                step="any"
+                                min={0}
+                                className="input mono biz-rule-input"
+                                value={rule.critical_threshold}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  const nextRules = policyDraft.rules.map((x) =>
+                                    x.kind === rule.kind ? { ...x, critical_threshold: v } : x
+                                  );
+                                  setPolicyDraft({ ...policyDraft, rules: nextRules });
+                                }}
+                              />
+                              {rule.unit && <span className="biz-threshold-unit">{rule.unit}</span>}
+                            </div>
                           )}
                         </td>
                       </tr>
                     ))}
-                </tbody>
-              </table>
-            </div>
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}
+      </div>
 
       {/* ================================================================
           MODAL: CREATE / EDIT BUSINESS ASSET (7-TEMPLATE AWARE)
       ================================================================ */}
       {modalOpen && (
-        <div className="modal-overlay" onClick={() => setModalOpen(false)}>
-          <div className="na-modal" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setModalOpen(false)}
+        >
+          <div className="na-modal" id="biz-asset-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">{form.id ? '编辑业务资产' : '纳管新业务资产'}</h3>
                 <p className="modal-subtitle">{KIND_META[form.kind]?.desc}</p>
               </div>
-              <button type="button" className="btn btn-ghost btn-xs" onClick={() => setModalOpen(false)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
+                onClick={() => setModalOpen(false)}
+              >
                 <X size={16} />
               </button>
             </div>
-            <form className="na-modal-body" onSubmit={handleSaveAsset}>
-              {/* 7 Business Template Picker */}
-              <div className="biz-template-grid">
-                {(Object.keys(KIND_META) as BusinessKind[]).map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    className={`biz-template-btn ${form.kind === k ? 'active' : ''}`}
-                    onClick={() =>
-                      setForm((prev) => ({
-                        ...prev,
-                        kind: k,
-                        sensitivity_group: KIND_META[k].defaultGroup,
-                        health_path: k === 'newapi' ? '/api/status' : prev.health_path || '/',
-                        container_port: k === 'newapi' ? prev.container_port || 3000 : prev.container_port,
-                        tunnel_tech: k === 'tunnel_mesh' ? prev.tunnel_tech || 'frp' : prev.tunnel_tech,
-                      }))
-                    }
-                  >
-                    <strong>{KIND_META[k].shortLabel}</strong>
-                  </button>
-                ))}
-              </div>
+            <form className="biz-modal-form" onSubmit={handleSaveAsset}>
+              <div className="na-modal-body">
+                {/* 7 Business Template Picker */}
+                <div className="biz-template-grid">
+                  {(Object.keys(KIND_META) as BusinessKind[]).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`biz-template-btn ${form.kind === k ? 'active' : ''}`}
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          kind: k,
+                          sensitivity_group: KIND_META[k].defaultGroup,
+                          health_path: k === 'newapi' ? '/api/status' : prev.health_path || '/',
+                          container_port: k === 'newapi' ? prev.container_port || 3000 : prev.container_port,
+                          tunnel_tech: k === 'tunnel_mesh' ? prev.tunnel_tech || 'frp' : prev.tunnel_tech,
+                        }))
+                      }
+                    >
+                      <strong>{KIND_META[k].shortLabel}</strong>
+                    </button>
+                  ))}
+                </div>
 
-              <div className="na-form-grid" style={{ marginTop: 12 }}>
-                <div className="field">
-                  <label>业务名称 *</label>
-                  <input
-                    className="input"
-                    required
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="例如：生产 API 网关 / 个人博客 / 家庭 FRP 穿透"
-                  />
+                <div className="na-form-grid" style={{ marginTop: 14 }}>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>业务名称 *</span>
+                    </label>
+                    <input
+                      className="input"
+                      required
+                      value={form.name}
+                      onChange={(e) => setForm({ ...form, name: e.target.value })}
+                      placeholder="例如：生产 API 网关 / 个人博客 / 家庭 FRP 穿透"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>敏感度隔离分组</span>
+                      <span className="field-hint">用于 SAN 与 SSRF 矩阵</span>
+                    </label>
+                    <select
+                      className="select"
+                      value={form.sensitivity_group}
+                      onChange={(e) =>
+                        setForm({ ...form, sensitivity_group: e.target.value as BusinessSensitivityGroup })
+                      }
+                    >
+                      {(Object.keys(SENSITIVITY_LABELS) as BusinessSensitivityGroup[]).map((g) => (
+                        <option key={g} value={g}>
+                          {SENSITIVITY_LABELS[g]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>主绑定服务器 {form.kind === 'newapi' ? '*' : '(可选)'}</span>
+                    </label>
+                    <select
+                      className="select"
+                      value={form.server_id}
+                      onChange={(e) => setForm({ ...form, server_id: e.target.value })}
+                    >
+                      <option value="">不绑定特定主机（纯外部/退役资产）</option>
+                      {servers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.host})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>关联域名</span>
+                      <span className="field-hint">逗号分隔 · SAN / 源站对账</span>
+                    </label>
+                    <input
+                      className="input mono"
+                      value={form.domains_text}
+                      onChange={(e) => setForm({ ...form, domains_text: e.target.value })}
+                      placeholder="api.example.com, gateway.example.com"
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label>敏感度隔离分组（用于 SAN 混签与 SSRF 矩阵分析）</label>
-                  <select
-                    className="input"
-                    value={form.sensitivity_group}
-                    onChange={(e) =>
-                      setForm({ ...form, sensitivity_group: e.target.value as BusinessSensitivityGroup })
-                    }
-                  >
-                    {(Object.keys(SENSITIVITY_LABELS) as BusinessSensitivityGroup[]).map((g) => (
-                      <option key={g} value={g}>
-                        {SENSITIVITY_LABELS[g]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label>主绑定服务器 {form.kind === 'newapi' ? '*' : '(可选)'}</label>
-                  <select
-                    className="input"
-                    value={form.server_id}
-                    onChange={(e) => setForm({ ...form, server_id: e.target.value })}
-                  >
-                    <option value="">不绑定特定主机（纯外部/退役资产）</option>
-                    {servers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.host})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label>关联域名（逗号分隔，用于 SAN 隔离与源站对账）</label>
-                  <input
-                    className="input"
-                    value={form.domains_text}
-                    onChange={(e) => setForm({ ...form, domains_text: e.target.value })}
-                    placeholder="api.example.com, gateway.example.com"
-                  />
-                </div>
-              </div>
 
-              {/* Web / NewAPI / Private Admin / CMS fields */}
-              {form.kind !== 'tunnel_mesh' && form.kind !== 'data_internal' && form.kind !== 'retired' && (
-                <>
-                  <div className="na-form-section-title">对外站点、CDN 与网关审计配置</div>
-                  <div className="na-form-grid">
-                    <div className="field">
-                      <label>对外站点 URL</label>
-                      <input
-                        className="input"
-                        value={form.site_url}
-                        onChange={(e) => setForm({ ...form, site_url: e.target.value })}
-                        placeholder="https://api.example.com"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>健康探活路径</label>
-                      <input
-                        className="input"
-                        value={form.health_path}
-                        onChange={(e) => setForm({ ...form, health_path: e.target.value })}
-                        placeholder={form.kind === 'newapi' ? '/api/status' : '/'}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>同机本地回环 URL（双视角故障域定位）</label>
-                      <input
-                        className="input"
-                        value={form.loopback_url}
-                        onChange={(e) => setForm({ ...form, loopback_url: e.target.value })}
-                        placeholder="http://127.0.0.1:3000/api/status"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>反向代理类型</label>
-                      <select
-                        className="input"
-                        value={form.reverse_proxy_type}
-                        onChange={(e) => setForm({ ...form, reverse_proxy_type: e.target.value })}
-                      >
-                        <option value="auto">自动探测</option>
-                        <option value="nginx">Nginx</option>
-                        <option value="bt">宝塔 Nginx</option>
-                        <option value="1panel">1Panel / OpenResty</option>
-                        <option value="caddy">Caddy</option>
-                        <option value="traefik">Traefik</option>
-                        <option value="none">无反代</option>
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>反代访问日志路径（可选，留空自动推断）</label>
-                      <input
-                        className="input"
-                        value={form.access_log_path}
-                        onChange={(e) => setForm({ ...form, access_log_path: e.target.value })}
-                        placeholder="/var/log/nginx/access.log"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>反代配置文件路径（可选，留空自动执行 nginx -T / Caddyfile）</label>
-                      <input
-                        className="input"
-                        value={form.proxy_config_path}
-                        onChange={(e) => setForm({ ...form, proxy_config_path: e.target.value })}
-                        placeholder="/etc/nginx/sites-enabled/site.conf"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>受保护敏感路由（逗号分隔，用于主动变异绕过测试）</label>
-                      <input
-                        className="input"
-                        value={form.protected_paths_text}
-                        onChange={(e) => setForm({ ...form, protected_paths_text: e.target.value })}
-                        placeholder="/api/auth/login, /admin"
-                      />
-                    </div>
-                  </div>
-                  <div className="na-check-list" style={{ marginTop: 8 }}>
-                    <label className="field-check">
-                      <input
-                        type="checkbox"
-                        checked={form.behind_cdn}
-                        onChange={(e) => setForm(applyBehindCDNToggle(form, e.target.checked))}
-                      />
-                      <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
-                    </label>
-                    <label className="field-check">
-                      <input
-                        type="checkbox"
-                        checked={form.active_mutation_probe}
-                        onChange={(e) => setForm({ ...form, active_mutation_probe: e.target.checked })}
-                      />
-                      <span>允许对该业务执行主动无害变异探测（大小写 / 双斜杠 / 编码 / XFF / .git/.env）</span>
-                    </label>
-                    <label className="field-check">
-                      <input
-                        type="checkbox"
-                        checked={form.check_homepage}
-                        onChange={(e) => setForm({ ...form, check_homepage: e.target.checked })}
-                      />
-                      <span>同时拨测站点首页根路径（/）可用性</span>
-                    </label>
-                    <label className="field-check">
-                      <input
-                        type="checkbox"
-                        checked={form.skip_tls_verify}
-                        onChange={(e) => setForm({ ...form, skip_tls_verify: e.target.checked })}
-                      />
-                      <span>跳过自签 TLS 证书链校验（仅内网自签场景勾选）</span>
-                    </label>
-                  </div>
-                  {form.behind_cdn && (
-                    <div className="na-form-grid" style={{ marginTop: 8 }}>
+                {/* Web / NewAPI / Private Admin / CMS fields */}
+                {form.kind !== 'tunnel_mesh' && form.kind !== 'data_internal' && form.kind !== 'retired' && (
+                  <>
+                    <div className="na-form-section-title">对外站点、CDN 与网关审计配置</div>
+                    <div className="na-form-grid">
                       <div className="field">
-                        <label>源站真实 IP（可选，留空自动使用主绑定服务器 IP）</label>
+                        <label className="field-label">
+                          <span>对外站点 URL</span>
+                        </label>
                         <input
-                          className="input"
-                          value={form.origin_ip}
-                          onChange={(e) => setForm({ ...form, origin_ip: e.target.value })}
-                          placeholder="203.0.113.10"
+                          className="input mono"
+                          value={form.site_url}
+                          onChange={(e) => setForm({ ...form, site_url: e.target.value })}
+                          placeholder="https://api.example.com"
                         />
                       </div>
                       <div className="field">
-                        <label>CDN / WAF 提供商</label>
+                        <label className="field-label">
+                          <span>健康探活路径</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.health_path}
+                          onChange={(e) => setForm({ ...form, health_path: e.target.value })}
+                          placeholder={form.kind === 'newapi' ? '/api/status' : '/'}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>同机本地回环 URL</span>
+                          <span className="field-hint">双视角故障域定位</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.loopback_url}
+                          onChange={(e) => setForm({ ...form, loopback_url: e.target.value })}
+                          placeholder="http://127.0.0.1:3000/api/status"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>反向代理类型</span>
+                        </label>
                         <select
-                          className="input"
-                          value={form.cdn_provider}
-                          onChange={(e) => setForm({ ...form, cdn_provider: e.target.value })}
+                          className="select"
+                          value={form.reverse_proxy_type}
+                          onChange={(e) => setForm({ ...form, reverse_proxy_type: e.target.value })}
                         >
-                          <option value="auto">自动 / 其他</option>
-                          <option value="cloudflare">Cloudflare</option>
-                          <option value="aliyun">阿里云 CDN / ESA</option>
-                          <option value="tencent">腾讯云 EdgeOne / CDN</option>
-                          <option value="custom">自定义反代 / WAF</option>
+                          <option value="auto">自动探测</option>
+                          <option value="nginx">Nginx</option>
+                          <option value="bt">宝塔 Nginx</option>
+                          <option value="1panel">1Panel / OpenResty</option>
+                          <option value="caddy">Caddy</option>
+                          <option value="traefik">Traefik</option>
+                          <option value="none">无反代</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>反代访问日志路径</span>
+                          <span className="field-hint">可选 · 留空自动推断</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.access_log_path}
+                          onChange={(e) => setForm({ ...form, access_log_path: e.target.value })}
+                          placeholder="/var/log/nginx/access.log"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>反代配置文件路径</span>
+                          <span className="field-hint">留空自动读 nginx -T</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.proxy_config_path}
+                          onChange={(e) => setForm({ ...form, proxy_config_path: e.target.value })}
+                          placeholder="/etc/nginx/sites-enabled/site.conf"
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label className="field-label">
+                          <span>受保护敏感路由</span>
+                          <span className="field-hint">逗号分隔 · 用于主动变异绕过测试</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.protected_paths_text}
+                          onChange={(e) => setForm({ ...form, protected_paths_text: e.target.value })}
+                          placeholder="/api/auth/login, /admin"
+                        />
+                      </div>
+                    </div>
+                    <div className="na-check-list" style={{ marginTop: 12 }}>
+                      <label className="biz-modal-check-row">
+                        <input
+                          type="checkbox"
+                          checked={form.behind_cdn}
+                          onChange={(e) => setForm(applyBehindCDNToggle(form, e.target.checked))}
+                        />
+                        <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
+                      </label>
+                      <label className="biz-modal-check-row">
+                        <input
+                          type="checkbox"
+                          checked={form.active_mutation_probe}
+                          onChange={(e) => setForm({ ...form, active_mutation_probe: e.target.checked })}
+                        />
+                        <span>允许对该业务执行主动无害变异探测（大小写 / 双斜杠 / 编码 / XFF / .git/.env）</span>
+                      </label>
+                      <label className="biz-modal-check-row">
+                        <input
+                          type="checkbox"
+                          checked={form.check_homepage}
+                          onChange={(e) => setForm({ ...form, check_homepage: e.target.checked })}
+                        />
+                        <span>同时拨测站点首页根路径（/）可用性</span>
+                      </label>
+                      <label className="biz-modal-check-row">
+                        <input
+                          type="checkbox"
+                          checked={form.skip_tls_verify}
+                          onChange={(e) => setForm({ ...form, skip_tls_verify: e.target.checked })}
+                        />
+                        <span>跳过自签 TLS 证书链校验（仅内网自签场景勾选）</span>
+                      </label>
+                    </div>
+                    {form.behind_cdn && (
+                      <div className="na-form-grid" style={{ marginTop: 12 }}>
+                        <div className="field">
+                          <label className="field-label">
+                            <span>源站真实 IP</span>
+                            <span className="field-hint">留空自动使用主绑定服务器 IP</span>
+                          </label>
+                          <input
+                            className="input mono"
+                            value={form.origin_ip}
+                            onChange={(e) => setForm({ ...form, origin_ip: e.target.value })}
+                            placeholder="203.0.113.10"
+                          />
+                        </div>
+                        <div className="field">
+                          <label className="field-label">
+                            <span>CDN / WAF 提供商</span>
+                          </label>
+                          <select
+                            className="select"
+                            value={form.cdn_provider}
+                            onChange={(e) => setForm({ ...form, cdn_provider: e.target.value })}
+                          >
+                            <option value="auto">自动 / 其他</option>
+                            <option value="cloudflare">Cloudflare</option>
+                            <option value="aliyun">阿里云 CDN / ESA</option>
+                            <option value="tencent">腾讯云 EdgeOne / CDN</option>
+                            <option value="custom">自定义反代 / WAF</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {/* NewAPI Specialist Section */}
+                {form.kind === 'newapi' && (
+                  <>
+                    <div className="na-form-section-title">NewAPI 容器与可选业务层观测</div>
+                    <div className="na-form-grid">
+                      <div className="field">
+                        <label className="field-label">
+                          <span>Docker 容器名 *</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          required
+                          value={form.container_name}
+                          onChange={(e) => setForm({ ...form, container_name: e.target.value })}
+                          placeholder="new-api"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>容器内部端口</span>
+                        </label>
+                        <input
+                          type="number"
+                          className="input mono"
+                          value={form.container_port}
+                          onChange={(e) => setForm({ ...form, container_port: Number(e.target.value) })}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>可选管理员 Token</span>
+                          <span className="field-hint">加密存储 · 额度/渠道观测</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          type="password"
+                          value={form.admin_token}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              admin_token: e.target.value,
+                              clear_admin_token: e.target.value.trim() ? false : form.clear_admin_token,
+                            })
+                          }
+                          placeholder={form.has_admin_token ? '已加密保存，留空保持' : '可选'}
+                        />
+                        {form.has_admin_token && (
+                          <label className="field-check biz-inline-clear-check">
+                            <input
+                              type="checkbox"
+                              checked={form.clear_admin_token}
+                              onChange={(e) => setForm({ ...form, clear_admin_token: e.target.checked })}
+                            />
+                            <span>清空已保存的管理员 Token</span>
+                          </label>
+                        )}
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>New-Api-User ID</span>
+                        </label>
+                        <input
+                          type="number"
+                          className="input mono"
+                          value={form.admin_user_id}
+                          onChange={(e) => setForm({ ...form, admin_user_id: Number(e.target.value) })}
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {/* Private Admin Hardening Controls */}
+                {form.kind === 'private_admin' && (
+                  <>
+                    <div className="na-form-section-title">私有管理面已部署纵深控制声明</div>
+                    <div className="biz-check-grid">
+                      {AUTH_HARDENING_OPTIONS.map((opt) => (
+                        <label key={opt.key} className="biz-modal-check-row">
+                          <input
+                            type="checkbox"
+                            checked={form.auth_hardening.includes(opt.key)}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...form.auth_hardening, opt.key]
+                                : form.auth_hardening.filter((x) => x !== opt.key);
+                              setForm({ ...form, auth_hardening: next });
+                            }}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </>
+                )}
+
+                {/* CMS Fields */}
+                {form.kind === 'cms_edge' && (
+                  <>
+                    <div className="na-form-section-title">CMS / 边缘站目录配置</div>
+                    <div className="na-form-grid">
+                      <div className="field">
+                        <label className="field-label">
+                          <span>Web 根目录</span>
+                          <span className="field-hint">插件盘点 / 残留 / 脚本 IOC</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.web_root}
+                          onChange={(e) => setForm({ ...form, web_root: e.target.value })}
+                          placeholder="/www/wwwroot/blog.example.com"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>CMS 类型</span>
+                        </label>
+                        <select
+                          className="select"
+                          value={form.cms_type}
+                          onChange={(e) => setForm({ ...form, cms_type: e.target.value })}
+                        >
+                          <option value="auto">自动识别</option>
+                          <option value="wordpress">WordPress</option>
+                          <option value="typecho">Typecho</option>
+                          <option value="halo">Halo</option>
+                          <option value="generic">通用静态/动态站点</option>
                         </select>
                       </div>
                     </div>
-                  )}
-                </>
-              )}
+                  </>
+                )}
 
-              {/* NewAPI Specialist Section */}
-              {form.kind === 'newapi' && (
-                <>
-                  <div className="na-form-section-title">NewAPI 容器与可选业务层观测</div>
-                  <div className="na-form-grid">
-                    <div className="field">
-                      <label>Docker 容器名 *</label>
-                      <input
-                        className="input"
-                        required
-                        value={form.container_name}
-                        onChange={(e) => setForm({ ...form, container_name: e.target.value })}
-                        placeholder="new-api"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>容器内部端口</label>
-                      <input
-                        type="number"
-                        className="input"
-                        value={form.container_port}
-                        onChange={(e) => setForm({ ...form, container_port: Number(e.target.value) })}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>可选管理员 Token（加密存储，用于额度暴耗/注册/渠道观测）</label>
-                      <input
-                        className="input"
-                        type="password"
-                        value={form.admin_token}
-                        onChange={(e) =>
-                          setForm({
-                            ...form,
-                            admin_token: e.target.value,
-                            clear_admin_token: e.target.value.trim() ? false : form.clear_admin_token,
-                          })
-                        }
-                        placeholder={form.has_admin_token ? '已加密保存，留空保持' : '可选'}
-                      />
-                      {form.has_admin_token && (
-                        <label className="field-check" style={{ marginTop: 4 }}>
-                          <input
-                            type="checkbox"
-                            checked={form.clear_admin_token}
-                            onChange={(e) => setForm({ ...form, clear_admin_token: e.target.checked })}
-                          />
-                          <span>清空已保存的管理员 Token</span>
+                {/* Tunnel / Mesh Cross-Node Fields */}
+                {form.kind === 'tunnel_mesh' && (
+                  <>
+                    <div className="na-form-section-title">内网穿透 / 虚拟组网跨端联查配置</div>
+                    <div className="na-form-grid">
+                      <div className="field">
+                        <label className="field-label">
+                          <span>穿透/组网技术</span>
                         </label>
+                        <select
+                          className="select"
+                          value={form.tunnel_tech}
+                          onChange={(e) => setForm({ ...form, tunnel_tech: e.target.value })}
+                        >
+                          <option value="frp">FRP (frps / frpc)</option>
+                          <option value="tailscale">Tailscale</option>
+                          <option value="wireguard">WireGuard</option>
+                          <option value="cloudflared">Cloudflare Tunnel</option>
+                        </select>
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>FRP 预期控制端口</span>
+                        </label>
+                        <input
+                          type="number"
+                          className="input mono"
+                          value={form.tunnel_control_port}
+                          onChange={(e) => setForm({ ...form, tunnel_control_port: Number(e.target.value) })}
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>服务端配置文件路径</span>
+                          <span className="field-hint">可选 · 留空自动探测</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.tunnel_config_path}
+                          onChange={(e) => setForm({ ...form, tunnel_config_path: e.target.value })}
+                          placeholder="/etc/frp/frps.toml"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>对端客户端配置路径</span>
+                          <span className="field-hint">兼容 OpenWrt</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.tunnel_client_config_path}
+                          onChange={(e) => setForm({ ...form, tunnel_client_config_path: e.target.value })}
+                          placeholder="/etc/frp/frpc.toml"
+                        />
+                      </div>
+                    </div>
+                    <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+                      <label className="field-label">
+                        <span>关联对端客户端节点</span>
+                        <span className="field-hint">跨端核查加密与僵尸死代理</span>
+                      </label>
+                      {servers.filter((s) => s.id !== form.server_id).length === 0 ? (
+                        <div className="empty-inline">暂无其他受管主机可关联为对端节点</div>
+                      ) : (
+                        <div className="biz-check-grid">
+                          {servers
+                            .filter((s) => s.id !== form.server_id)
+                            .map((s) => (
+                              <label key={s.id} className="biz-modal-check-row">
+                                <input
+                                  type="checkbox"
+                                  checked={form.peer_server_ids.includes(s.id)}
+                                  onChange={(e) => {
+                                    const next = e.target.checked
+                                      ? [...form.peer_server_ids, s.id]
+                                      : form.peer_server_ids.filter((id) => id !== s.id);
+                                    setForm({ ...form, peer_server_ids: next });
+                                  }}
+                                />
+                                <span>
+                                  {s.name} ({s.host})
+                                </span>
+                              </label>
+                            ))}
+                        </div>
                       )}
                     </div>
-                    <div className="field">
-                      <label>New-Api-User ID</label>
-                      <input
-                        type="number"
-                        className="input"
-                        value={form.admin_user_id}
-                        onChange={(e) => setForm({ ...form, admin_user_id: Number(e.target.value) })}
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
+                  </>
+                )}
 
-              {/* Private Admin Hardening Controls */}
-              {form.kind === 'private_admin' && (
-                <>
-                  <div className="na-form-section-title">私有管理面已部署纵深控制声明</div>
-                  <div className="biz-check-grid">
-                    {AUTH_HARDENING_OPTIONS.map((opt) => (
-                      <label key={opt.key} className="field-check">
+                {/* Data / Internal Service Ports */}
+                {form.kind === 'data_internal' && (
+                  <>
+                    <div className="na-form-section-title">内部基础设施端口与容器</div>
+                    <div className="na-form-grid">
+                      <div className="field">
+                        <label className="field-label">
+                          <span>重点监控高敏端口</span>
+                          <span className="field-hint">逗号分隔</span>
+                        </label>
                         <input
-                          type="checkbox"
-                          checked={form.auth_hardening.includes(opt.key)}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...form.auth_hardening, opt.key]
-                              : form.auth_hardening.filter((x) => x !== opt.key);
-                            setForm({ ...form, auth_hardening: next });
-                          }}
+                          className="input mono"
+                          value={form.sensitive_ports_text}
+                          onChange={(e) => setForm({ ...form, sensitive_ports_text: e.target.value })}
+                          placeholder="3306, 5432, 6379, 27017, 2375"
                         />
-                        <span>{opt.label}</span>
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>关联容器名（可选）</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.container_name}
+                          onChange={(e) => setForm({ ...form, container_name: e.target.value })}
+                          placeholder="mysql-prod"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>关联 Systemd 服务名（可选）</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.service_name}
+                          onChange={(e) => setForm({ ...form, service_name: e.target.value })}
+                          placeholder="mysql / redis-server"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {/* Retired Watchlist Targets */}
+                {form.kind === 'retired' && (
+                  <>
+                    <div className="na-form-section-title">退役与测试资产「禁复活清单」</div>
+                    <div className="field" style={{ marginBottom: 0 }}>
+                      <label className="field-label">
+                        <span>已下线域名 / URL / IP:端口 *</span>
+                        <span className="field-hint">每行或逗号分隔</span>
                       </label>
-                    ))}
-                  </div>
-                </>
-              )}
+                      <textarea
+                        className="textarea mono"
+                        rows={4}
+                        value={form.retired_targets_text}
+                        onChange={(e) => setForm({ ...form, retired_targets_text: e.target.value })}
+                        placeholder={'old-staging.example.com\nhttps://legacy.example.com\n203.0.113.10:8088'}
+                      />
+                    </div>
+                  </>
+                )}
 
-              {/* CMS Fields */}
-              {form.kind === 'cms_edge' && (
-                <>
-                  <div className="na-form-section-title">CMS / 边缘站目录配置</div>
-                  <div className="na-form-grid">
-                    <div className="field">
-                      <label>Web 根目录（用于插件盘点、备份残留与近期脚本 IOC）</label>
-                      <input
-                        className="input"
-                        value={form.web_root}
-                        onChange={(e) => setForm({ ...form, web_root: e.target.value })}
-                        placeholder="/www/wwwroot/blog.example.com"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>CMS 类型</label>
-                      <select
-                        className="input"
-                        value={form.cms_type}
-                        onChange={(e) => setForm({ ...form, cms_type: e.target.value })}
-                      >
-                        <option value="auto">自动识别</option>
-                        <option value="wordpress">WordPress</option>
-                        <option value="typecho">Typecho</option>
-                        <option value="halo">Halo</option>
-                        <option value="generic">通用静态/动态站点</option>
-                      </select>
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* Tunnel / Mesh Cross-Node Fields */}
-              {form.kind === 'tunnel_mesh' && (
-                <>
-                  <div className="na-form-section-title">内网穿透 / 虚拟组网跨端联查配置</div>
-                  <div className="na-form-grid">
-                    <div className="field">
-                      <label>穿透/组网技术</label>
-                      <select
-                        className="input"
-                        value={form.tunnel_tech}
-                        onChange={(e) => setForm({ ...form, tunnel_tech: e.target.value })}
-                      >
-                        <option value="frp">FRP (frps / frpc)</option>
-                        <option value="tailscale">Tailscale</option>
-                        <option value="wireguard">WireGuard</option>
-                        <option value="cloudflared">Cloudflare Tunnel</option>
-                      </select>
-                    </div>
-                    <div className="field">
-                      <label>FRP 预期控制端口</label>
-                      <input
-                        type="number"
-                        className="input"
-                        value={form.tunnel_control_port}
-                        onChange={(e) => setForm({ ...form, tunnel_control_port: Number(e.target.value) })}
-                      />
-                    </div>
-                    <div className="field">
-                      <label>服务端配置文件路径（可选，留空自动探测）</label>
-                      <input
-                        className="input"
-                        value={form.tunnel_config_path}
-                        onChange={(e) => setForm({ ...form, tunnel_config_path: e.target.value })}
-                        placeholder="/etc/frp/frps.toml"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>对端客户端配置路径（兼容 OpenWrt /etc/config/frpc）</label>
-                      <input
-                        className="input"
-                        value={form.tunnel_client_config_path}
-                        onChange={(e) => setForm({ ...form, tunnel_client_config_path: e.target.value })}
-                        placeholder="/etc/frp/frpc.toml"
-                      />
-                    </div>
-                  </div>
-                  <div className="field" style={{ marginTop: 8 }}>
-                    <label>关联对端客户端节点（如软路由/内网主机，勾选后跨端核查加密与僵尸死代理）</label>
-                    <div className="biz-check-grid">
-                      {servers
-                        .filter((s) => s.id !== form.server_id)
-                        .map((s) => (
-                          <label key={s.id} className="field-check">
-                            <input
-                              type="checkbox"
-                              checked={form.peer_server_ids.includes(s.id)}
-                              onChange={(e) => {
-                                const next = e.target.checked
-                                  ? [...form.peer_server_ids, s.id]
-                                  : form.peer_server_ids.filter((id) => id !== s.id);
-                                setForm({ ...form, peer_server_ids: next });
-                              }}
-                            />
-                            <span>
-                              {s.name} ({s.host})
-                            </span>
-                          </label>
-                        ))}
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* Data / Internal Service Ports */}
-              {form.kind === 'data_internal' && (
-                <>
-                  <div className="na-form-section-title">内部基础设施端口与容器</div>
-                  <div className="na-form-grid">
-                    <div className="field">
-                      <label>重点监控高敏端口（逗号分隔）</label>
-                      <input
-                        className="input"
-                        value={form.sensitive_ports_text}
-                        onChange={(e) => setForm({ ...form, sensitive_ports_text: e.target.value })}
-                        placeholder="3306, 5432, 6379, 27017, 2375"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>关联容器名（可选）</label>
-                      <input
-                        className="input"
-                        value={form.container_name}
-                        onChange={(e) => setForm({ ...form, container_name: e.target.value })}
-                        placeholder="mysql-prod"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>关联 Systemd 服务名（可选）</label>
-                      <input
-                        className="input"
-                        value={form.service_name}
-                        onChange={(e) => setForm({ ...form, service_name: e.target.value })}
-                        placeholder="mysql / redis-server"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-
-              {/* Retired Watchlist Targets */}
-              {form.kind === 'retired' && (
-                <>
-                  <div className="na-form-section-title">退役与测试资产「禁复活清单」</div>
+                <div className="na-form-section-title">补充信息</div>
+                <div className="na-form-grid">
                   <div className="field">
-                    <label>已下线域名 / URL / IP:端口（每行或逗号分隔）*</label>
-                    <textarea
-                      className="input"
-                      rows={4}
-                      value={form.retired_targets_text}
-                      onChange={(e) => setForm({ ...form, retired_targets_text: e.target.value })}
-                      placeholder={"old-staging.example.com\nhttps://legacy.example.com\n203.0.113.10:8088"}
+                    <label className="field-label">
+                      <span>预期允许公开的端口白名单</span>
+                      <span className="field-hint">逗号分隔 · 可选</span>
+                    </label>
+                    <input
+                      className="input mono"
+                      value={form.expected_public_ports_text}
+                      onChange={(e) => setForm({ ...form, expected_public_ports_text: e.target.value })}
+                      placeholder="80, 443"
                     />
                   </div>
-                </>
-              )}
-
-              <div className="na-form-section-title">补充信息</div>
-              <div className="na-form-grid">
-                <div className="field">
-                  <label>预期允许公开的端口白名单（逗号分隔，可选）</label>
-                  <input
-                    className="input"
-                    value={form.expected_public_ports_text}
-                    onChange={(e) => setForm({ ...form, expected_public_ports_text: e.target.value })}
-                    placeholder="80, 443"
-                  />
+                  <div className="field">
+                    <label className="field-label">
+                      <span>备注</span>
+                    </label>
+                    <input
+                      className="input"
+                      value={form.notes}
+                      onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                      placeholder="业务负责人、隔离要求或变更说明"
+                    />
+                  </div>
                 </div>
-                <div className="field">
-                  <label>备注</label>
-                  <input
-                    className="input"
-                    value={form.notes}
-                    onChange={(e) => setForm({ ...form, notes: e.target.value })}
-                    placeholder="业务负责人、隔离要求或变更说明"
-                  />
+                <div className="na-check-list" style={{ marginTop: 12 }}>
+                  <label className="biz-modal-check-row">
+                    <input
+                      type="checkbox"
+                      checked={form.enabled}
+                      onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                    />
+                    <span>启用该业务的 7×24 自动巡检与告警</span>
+                  </label>
+                  <label className="biz-modal-check-row">
+                    <input
+                      type="checkbox"
+                      checked={form.inspect_now}
+                      onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
+                    />
+                    <span>保存后立即执行一次纵深安全巡检</span>
+                  </label>
                 </div>
               </div>
-              <div className="na-check-list" style={{ marginTop: 8 }}>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={form.enabled}
-                    onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
-                  />
-                  <span>启用该业务的 7×24 自动巡检与告警</span>
-                </label>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={form.inspect_now}
-                    onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
-                  />
-                  <span>保存后立即执行一次纵深安全巡检</span>
-                </label>
-              </div>
 
-              <div className="modal-footer" style={{ marginTop: 14 }}>
-                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-sm" onClick={() => setModalOpen(false)}>
                   取消
                 </button>
                 <button type="submit" className="btn btn-primary btn-sm" disabled={savingAsset}>
@@ -4493,7 +5353,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           MODAL: SAFE IP BLOCK COMMAND PREVIEW (HITL)
       ================================================================ */}
       {blockModal && (
-        <div className="modal-overlay" onClick={() => setBlockModal(null)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setBlockModal(null)}
+        >
           <div className="na-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
@@ -4502,16 +5367,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   严禁误封 Cloudflare/CDN 回源 IP、内网网关或当前管理员 IP；请核对后在终端执行。
                 </p>
               </div>
-              <button type="button" className="btn btn-ghost btn-xs" onClick={() => setBlockModal(null)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
+                onClick={() => setBlockModal(null)}
+              >
                 <X size={16} />
               </button>
             </div>
             <div className="na-modal-body">
               {servers.length > 0 && (
-                <div className="field" style={{ marginBottom: 10 }}>
-                  <label>目标执行服务器（发送至终端时将带入该主机，不自动执行）</label>
+                <div className="field" style={{ marginBottom: 12 }}>
+                  <label className="field-label">
+                    <span>目标执行服务器</span>
+                    <span className="field-hint">发送至终端时仅预填命令，不自动执行</span>
+                  </label>
                   <select
-                    className="input input-sm"
+                    className="select"
                     value={blockModal.serverId || ''}
                     onChange={(e) => setBlockModal({ ...blockModal, serverId: e.target.value })}
                   >
@@ -4580,6 +5453,11 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 ))}
               </div>
             </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-sm" onClick={() => setBlockModal(null)}>
+                关闭
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -4594,7 +5472,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           aria-modal="true"
           onClick={closeGateModal}
         >
-          <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+          <div className="na-modal wide" id="biz-gate-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">上线前安全门禁（Pre-Flight Security Gate）</h3>
@@ -4604,7 +5482,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </div>
               <button
                 type="button"
-                className="btn btn-ghost btn-xs"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
                 onClick={closeGateModal}
               >
                 <X size={16} />
@@ -4613,9 +5492,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
             <div className="na-modal-body">
               <div className="na-form-grid">
                 <div className="field">
-                  <label>范围：指定业务资产（可选，默认全部已启用业务）</label>
+                  <label className="field-label">
+                    <span>范围：指定业务资产</span>
+                    <span className="field-hint">默认全部已启用业务</span>
+                  </label>
                   <select
-                    className="input input-sm"
+                    className="select"
                     value={gateAssetId}
                     onChange={(e) => setGateAssetId(e.target.value)}
                   >
@@ -4630,9 +5512,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   </select>
                 </div>
                 <div className="field">
-                  <label>范围：指定受管主机（可选，默认全部主机）</label>
+                  <label className="field-label">
+                    <span>范围：指定受管主机</span>
+                    <span className="field-hint">默认全部受管主机</span>
+                  </label>
                   <select
-                    className="input input-sm"
+                    className="select"
                     value={gateServerId}
                     onChange={(e) => setGateServerId(e.target.value)}
                   >
@@ -4645,8 +5530,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   </select>
                 </div>
               </div>
-              <div className="na-check-list" style={{ marginTop: 10 }}>
-                <label className="field-check">
+              <div className="na-check-list" style={{ marginTop: 12 }}>
+                <label className="biz-modal-check-row">
                   <input
                     type="checkbox"
                     checked={gateRefresh}
@@ -4654,7 +5539,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                   <span>执行实时只读探针刷新（取消勾选则直接评估最近一次缓存快照）</span>
                 </label>
-                <label className="field-check">
+                <label className="biz-modal-check-row">
                   <input
                     type="checkbox"
                     checked={gateStrict}
@@ -4662,7 +5547,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                   <span>严格模式（Strict：任意 Warning 预警项亦判定为 FAIL 拦截）</span>
                 </label>
-                <label className="field-check">
+                <label className="biz-modal-check-row">
                   <input
                     type="checkbox"
                     checked={gateIncludeMutation}
@@ -4670,22 +5555,6 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                   <span>同时执行无害主动变异探测（仅对已开启该选项的业务生效）</span>
                 </label>
-              </div>
-
-              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={gateRunning}
-                  onClick={() => void handleRunPreFlightGate()}
-                >
-                  {gateRunning ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <ClipboardCheck size={14} />
-                  )}
-                  {gateRunning ? '正在执行门禁核验…' : '立即执行上线前门禁'}
-                </button>
               </div>
 
               {gateReport && (
@@ -4786,6 +5655,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 </div>
               )}
             </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-sm" onClick={closeGateModal}>
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={gateRunning}
+                onClick={() => void handleRunPreFlightGate()}
+              >
+                {gateRunning ? (
+                  <Loader2 size={14} className="spin" />
+                ) : (
+                  <ClipboardCheck size={14} />
+                )}
+                {gateRunning ? '正在执行门禁核验…' : '立即执行上线前门禁'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -4800,7 +5687,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           aria-modal="true"
           onClick={closeVerifyModal}
         >
-          <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+          <div className="na-modal wide" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">{verifyModal.title}</h3>
@@ -4810,7 +5697,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </div>
               <button
                 type="button"
-                className="btn btn-ghost btn-xs"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
                 onClick={closeVerifyModal}
               >
                 <X size={16} />
@@ -4818,7 +5706,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
             </div>
             <div className="na-modal-body">
               <div className="na-check-list">
-                <label className="field-check">
+                <label className="biz-modal-check-row">
                   <input
                     type="checkbox"
                     checked={verifyAutoResolve}
@@ -4826,7 +5714,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                   <span>正向与负向全部通过且零探针报错时，自动将关联事件与告警中心条目置为已解决</span>
                 </label>
-                <label className="field-check">
+                <label className="biz-modal-check-row">
                   <input
                     type="checkbox"
                     checked={verifyIncludeMutation}
@@ -4834,21 +5722,6 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                   <span>对涉及网关绕过的业务执行无害定向变异复测（大小写 / 双斜杠 / XFF / 敏感路径）</span>
                 </label>
-              </div>
-              <div style={{ marginTop: 12, display: 'flex', justifyContent: 'flex-end' }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={verifyRunning}
-                  onClick={() => void handleRunDualVerify()}
-                >
-                  {verifyRunning ? (
-                    <Loader2 size={14} className="spin" />
-                  ) : (
-                    <ShieldCheck size={14} />
-                  )}
-                  {verifyRunning ? '正在执行正负向双复验…' : '立即开始双复验'}
-                </button>
               </div>
 
               {verifyReport && (
@@ -4975,6 +5848,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 </div>
               )}
             </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-sm" onClick={closeVerifyModal}>
+                关闭
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={verifyRunning}
+                onClick={() => void handleRunDualVerify()}
+              >
+                {verifyRunning ? (
+                  <Loader2 size={14} className="spin" />
+                ) : (
+                  <ShieldCheck size={14} />
+                )}
+                {verifyRunning ? '正在执行正负向双复验…' : '立即开始双复验'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -5001,206 +5892,240 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </div>
               <button
                 type="button"
-                className="btn btn-ghost btn-xs"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
                 onClick={() => setBackupModalOpen(false)}
               >
                 <X size={16} />
               </button>
             </div>
-            <form className="na-modal-body" onSubmit={(e) => void handleSaveBackupTarget(e)}>
-              <div className="na-form-grid">
-                <div className="field">
-                  <label>任务名称 *</label>
-                  <input
-                    className="input"
-                    required
-                    value={backupForm.name}
-                    onChange={(e) => setBackupForm({ ...backupForm, name: e.target.value })}
-                    placeholder="例如：核心 MySQL 每日冷备 / WordPress 整站归档"
-                  />
+            <form className="biz-modal-form" onSubmit={(e) => void handleSaveBackupTarget(e)}>
+              <div className="na-modal-body">
+                <div className="na-form-grid">
+                  <div className="field">
+                    <label className="field-label">
+                      <span>任务名称 *</span>
+                    </label>
+                    <input
+                      className="input"
+                      required
+                      value={backupForm.name}
+                      onChange={(e) => setBackupForm({ ...backupForm, name: e.target.value })}
+                      placeholder="例如：核心 MySQL 每日冷备 / WordPress 整站归档"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>所在受管服务器 *</span>
+                    </label>
+                    <select
+                      className="select"
+                      required
+                      value={backupForm.server_id}
+                      onChange={(e) => setBackupForm({ ...backupForm, server_id: e.target.value })}
+                    >
+                      <option value="">请选择服务器</option>
+                      {servers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name} ({s.host})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>关联业务资产（可选）</span>
+                    </label>
+                    <select
+                      className="select"
+                      value={backupForm.asset_id}
+                      onChange={(e) => setBackupForm({ ...backupForm, asset_id: e.target.value })}
+                    >
+                      <option value="">独立备份机 / 不绑定具体业务</option>
+                      {(overview?.settings?.assets || []).map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>备份绝对目录路径 *</span>
+                    </label>
+                    <input
+                      className="input mono"
+                      required
+                      value={backupForm.backup_dir}
+                      onChange={(e) => setBackupForm({ ...backupForm, backup_dir: e.target.value })}
+                      placeholder="/var/backups/mysql"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>文件匹配通配符</span>
+                    </label>
+                    <input
+                      className="input mono"
+                      value={backupForm.file_pattern}
+                      onChange={(e) => setBackupForm({ ...backupForm, file_pattern: e.target.value })}
+                      placeholder="*.sql.gz 或 *.tar.gz"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>最大允许龄期 (小时)</span>
+                      <span className="field-hint">超时触发静默失败告警</span>
+                    </label>
+                    <input
+                      type="number"
+                      className="input mono"
+                      min={1}
+                      max={8760}
+                      value={backupForm.max_age_hours}
+                      onChange={(e) =>
+                        setBackupForm({ ...backupForm, max_age_hours: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>最小正常体积下限 (MB)</span>
+                      <span className="field-hint">可选 · 仍检查 0 字节</span>
+                    </label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min={0}
+                      className="input mono"
+                      value={backupForm.min_size_mb}
+                      onChange={(e) => setBackupForm({ ...backupForm, min_size_mb: e.target.value })}
+                      placeholder="留空不设固定下限"
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>体积突降告警阈值 (%)</span>
+                      <span className="field-hint">较历史均值下降 · 默认 50</span>
+                    </label>
+                    <input
+                      type="number"
+                      className="input mono"
+                      min={10}
+                      max={99}
+                      value={backupForm.max_size_drop_percent}
+                      onChange={(e) =>
+                        setBackupForm({
+                          ...backupForm,
+                          max_size_drop_percent: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>恢复演练提醒周期 (天)</span>
+                      <span className="field-hint">0 表示关闭</span>
+                    </label>
+                    <input
+                      type="number"
+                      className="input mono"
+                      min={0}
+                      max={365}
+                      value={backupForm.drill_interval_days}
+                      onChange={(e) =>
+                        setBackupForm({
+                          ...backupForm,
+                          drill_interval_days: Number(e.target.value),
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>数据库备份账号只读审计</span>
+                      <span className="field-hint">可选</span>
+                    </label>
+                    <select
+                      className="select"
+                      value={backupForm.db_engine}
+                      onChange={(e) => setBackupForm({ ...backupForm, db_engine: e.target.value })}
+                    >
+                      <option value="">不检查数据库账号权限</option>
+                      <option value="mysql">MySQL / MariaDB (SHOW GRANTS)</option>
+                      <option value="postgres">PostgreSQL (pg_roles)</option>
+                    </select>
+                  </div>
+                  {backupForm.db_engine && (
+                    <>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>数据库备份账号名</span>
+                          <span className="field-hint">如 backup_ro</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={backupForm.db_backup_user}
+                          onChange={(e) =>
+                            setBackupForm({ ...backupForm, db_backup_user: e.target.value })
+                          }
+                          placeholder="backup_ro"
+                        />
+                      </div>
+                      <div className="field">
+                        <label className="field-label">
+                          <span>数据库容器名（可选）</span>
+                          <span className="field-hint">Docker 部署时填写</span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={backupForm.db_container_name}
+                          onChange={(e) =>
+                            setBackupForm({ ...backupForm, db_container_name: e.target.value })
+                          }
+                          placeholder="留空则使用宿主机本机客户端"
+                        />
+                      </div>
+                    </>
+                  )}
                 </div>
-                <div className="field">
-                  <label>所在受管服务器 *</label>
-                  <select
-                    className="input"
-                    required
-                    value={backupForm.server_id}
-                    onChange={(e) => setBackupForm({ ...backupForm, server_id: e.target.value })}
-                  >
-                    <option value="">请选择服务器</option>
-                    {servers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.host})
-                      </option>
-                    ))}
-                  </select>
+
+                <div className="na-check-list" style={{ marginTop: 12 }}>
+                  <label className="biz-modal-check-row">
+                    <input
+                      type="checkbox"
+                      checked={backupForm.verify_integrity}
+                      onChange={(e) =>
+                        setBackupForm({ ...backupForm, verify_integrity: e.target.checked })
+                      }
+                    />
+                    <span>执行有界归档完整性测试（gzip/zstd/unzip -t）与前 16MB SHA-256 校验</span>
+                  </label>
+                  <label className="biz-modal-check-row">
+                    <input
+                      type="checkbox"
+                      checked={backupForm.enabled}
+                      onChange={(e) => setBackupForm({ ...backupForm, enabled: e.target.checked })}
+                    />
+                    <span>启用该备份任务的 7×24 定时巡检</span>
+                  </label>
+                  <label className="biz-modal-check-row">
+                    <input
+                      type="checkbox"
+                      checked={backupForm.inspect_now}
+                      onChange={(e) =>
+                        setBackupForm({ ...backupForm, inspect_now: e.target.checked })
+                      }
+                    />
+                    <span>保存后立即执行一次只读备份巡检</span>
+                  </label>
                 </div>
-                <div className="field">
-                  <label>关联业务资产（可选）</label>
-                  <select
-                    className="input"
-                    value={backupForm.asset_id}
-                    onChange={(e) => setBackupForm({ ...backupForm, asset_id: e.target.value })}
-                  >
-                    <option value="">独立备份机 / 不绑定具体业务</option>
-                    {(overview?.settings?.assets || []).map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="field">
-                  <label>备份绝对目录路径 *</label>
-                  <input
-                    className="input mono"
-                    required
-                    value={backupForm.backup_dir}
-                    onChange={(e) => setBackupForm({ ...backupForm, backup_dir: e.target.value })}
-                    placeholder="/var/backups/mysql"
-                  />
-                </div>
-                <div className="field">
-                  <label>文件匹配通配符</label>
-                  <input
-                    className="input mono"
-                    value={backupForm.file_pattern}
-                    onChange={(e) => setBackupForm({ ...backupForm, file_pattern: e.target.value })}
-                    placeholder="*.sql.gz 或 *.tar.gz"
-                  />
-                </div>
-                <div className="field">
-                  <label>最大允许龄期（小时，超过触发静默失败告警）</label>
-                  <input
-                    type="number"
-                    className="input"
-                    min={1}
-                    max={8760}
-                    value={backupForm.max_age_hours}
-                    onChange={(e) =>
-                      setBackupForm({ ...backupForm, max_age_hours: Number(e.target.value) })
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label>最小正常体积下限（MB，可选）</label>
-                  <input
-                    type="number"
-                    step="0.1"
-                    min={0}
-                    className="input"
-                    value={backupForm.min_size_mb}
-                    onChange={(e) => setBackupForm({ ...backupForm, min_size_mb: e.target.value })}
-                    placeholder="留空不设固定下限（仍检查 0 字节）"
-                  />
-                </div>
-                <div className="field">
-                  <label>体积突降告警阈值（较历史均值下降 %，默认 50）</label>
-                  <input
-                    type="number"
-                    className="input"
-                    min={10}
-                    max={99}
-                    value={backupForm.max_size_drop_percent}
-                    onChange={(e) =>
-                      setBackupForm({
-                        ...backupForm,
-                        max_size_drop_percent: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label>恢复演练提醒周期（天，0 表示关闭）</label>
-                  <input
-                    type="number"
-                    className="input"
-                    min={0}
-                    max={365}
-                    value={backupForm.drill_interval_days}
-                    onChange={(e) =>
-                      setBackupForm({
-                        ...backupForm,
-                        drill_interval_days: Number(e.target.value),
-                      })
-                    }
-                  />
-                </div>
-                <div className="field">
-                  <label>可选：数据库备份账号只读权限审计</label>
-                  <select
-                    className="input"
-                    value={backupForm.db_engine}
-                    onChange={(e) => setBackupForm({ ...backupForm, db_engine: e.target.value })}
-                  >
-                    <option value="">不检查数据库账号权限</option>
-                    <option value="mysql">MySQL / MariaDB (SHOW GRANTS)</option>
-                    <option value="postgres">PostgreSQL (pg_roles)</option>
-                  </select>
-                </div>
-                {backupForm.db_engine && (
-                  <>
-                    <div className="field">
-                      <label>数据库备份账号名（如 backup_ro）</label>
-                      <input
-                        className="input mono"
-                        value={backupForm.db_backup_user}
-                        onChange={(e) =>
-                          setBackupForm({ ...backupForm, db_backup_user: e.target.value })
-                        }
-                        placeholder="backup_ro"
-                      />
-                    </div>
-                    <div className="field">
-                      <label>数据库容器名（若运行在 Docker 中，可选）</label>
-                      <input
-                        className="input mono"
-                        value={backupForm.db_container_name}
-                        onChange={(e) =>
-                          setBackupForm({ ...backupForm, db_container_name: e.target.value })
-                        }
-                        placeholder="留空则使用宿主机本机客户端"
-                      />
-                    </div>
-                  </>
-                )}
               </div>
 
-              <div className="na-check-list" style={{ marginTop: 10 }}>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={backupForm.verify_integrity}
-                    onChange={(e) =>
-                      setBackupForm({ ...backupForm, verify_integrity: e.target.checked })
-                    }
-                  />
-                  <span>执行有界归档完整性测试（gzip/zstd/unzip -t）与前 16MB SHA-256 校验</span>
-                </label>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={backupForm.enabled}
-                    onChange={(e) => setBackupForm({ ...backupForm, enabled: e.target.checked })}
-                  />
-                  <span>启用该备份任务的 7×24 定时巡检</span>
-                </label>
-                <label className="field-check">
-                  <input
-                    type="checkbox"
-                    checked={backupForm.inspect_now}
-                    onChange={(e) =>
-                      setBackupForm({ ...backupForm, inspect_now: e.target.checked })
-                    }
-                  />
-                  <span>保存后立即执行一次只读备份巡检</span>
-                </label>
-              </div>
-
-              <div className="modal-footer" style={{ marginTop: 14 }}>
+              <div className="modal-footer">
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-sm"
                   onClick={() => setBackupModalOpen(false)}
                 >
                   取消
@@ -5234,27 +6159,33 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </div>
               <button
                 type="button"
-                className="btn btn-ghost btn-xs"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
                 onClick={() => setDrillModalTarget(null)}
               >
                 <X size={16} />
               </button>
             </div>
-            <form className="na-modal-body" onSubmit={(e) => void handleSubmitRestoreDrill(e)}>
-              <div className="field">
-                <label>演练备注（例如：已在测试容器还原验证通过，耗时 2m15s）</label>
-                <textarea
-                  className="input"
-                  rows={3}
-                  value={drillNote}
-                  onChange={(e) => setDrillNote(e.target.value)}
-                  placeholder="填写恢复演练核验说明（可选）"
-                />
+            <form className="biz-modal-form" onSubmit={(e) => void handleSubmitRestoreDrill(e)}>
+              <div className="na-modal-body">
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label className="field-label">
+                    <span>演练备注</span>
+                    <span className="field-hint">可选 · 记录验证环境与耗时</span>
+                  </label>
+                  <textarea
+                    className="textarea"
+                    rows={4}
+                    value={drillNote}
+                    onChange={(e) => setDrillNote(e.target.value)}
+                    placeholder="例如：已在测试容器还原验证通过，耗时 2m15s"
+                  />
+                </div>
               </div>
-              <div className="modal-footer" style={{ marginTop: 12 }}>
+              <div className="modal-footer">
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-sm"
                   onClick={() => setDrillModalTarget(null)}
                 >
                   取消

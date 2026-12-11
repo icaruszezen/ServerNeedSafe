@@ -1,11 +1,51 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, '..');
+
+test('BusinessMonitor layout, scrolling shell, form controls, and CSS classes are intact', () => {
+  const tsx = fs.readFileSync(path.join(webDir, 'src/components/BusinessMonitor.tsx'), 'utf8');
+  const css =
+    fs.readFileSync(path.join(webDir, 'src/styles/index.css'), 'utf8') +
+    '\n' +
+    fs.readFileSync(path.join(webDir, 'src/styles/mobile.css'), 'utf8');
+
+  // 1. Must use the standard .workspace-surface + scrollable .page-body shell so vertical scrolling works
+  assert.match(tsx, /className="workspace-surface"[^>]*id="business-monitor-view"/);
+  assert.match(tsx, /className="page-body biz-page-body"/);
+  assert.doesNotMatch(tsx, /className="page-shell biz-shell"/);
+
+  // 2. Textareas must use .textarea (not .input which clamps height to 36px)
+  assert.doesNotMatch(tsx, /<textarea[^>]*className="[^"]*\binput\b/);
+
+  // 3. Every static className token used in BusinessMonitor.tsx must exist in index.css or mobile.css
+  const classes = new Set();
+  for (const m of tsx.matchAll(/className="([^"]+)"/g)) {
+    for (const c of m[1].split(/\s+/)) if (c) classes.add(c);
+  }
+  for (const m of tsx.matchAll(/className=\{`([^`]+)`\}/g)) {
+    const cleaned = m[1].replace(/\$\{[^}]+\}/g, ' ');
+    for (const c of cleaned.split(/\s+/)) if (c && !c.endsWith('-')) classes.add(c);
+  }
+
+  const missing = [];
+  for (const c of [...classes].sort()) {
+    const esc = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`\\.${esc}(?![A-Za-z0-9_-])`).test(css)) {
+      missing.push(c);
+    }
+  }
+  assert.deepEqual(
+    missing,
+    [],
+    `Found BusinessMonitor.tsx CSS classes missing from stylesheets: ${missing.join(', ')}`
+  );
+});
 
 test('BusinessMonitor CDN provider normalization, toggle, and payload round-trip behave cleanly', async () => {
   const vite = await createServer({
