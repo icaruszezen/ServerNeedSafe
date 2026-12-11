@@ -2,8 +2,10 @@ package business
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -378,6 +380,489 @@ GW_LINE=}
 	}
 	if gateAfter.Verdict != "pass" || gateAfter.FailCount != 0 {
 		t.Fatalf("expected Pre-Flight Gate PASS after remediation, got %+v", gateAfter)
+	}
+}
+
+func TestPhase2_ReviewRegressions_ScriptsAndParsers(t *testing.T) {
+	// 1. Verify scripts NEVER invoke `wg show all dump` (red line: private key exposure) and harden IMDS/Egress/Backup
+	hostScript := BuildHostDefenseScript([]string{"/var/www/html"}, false)
+	if strings.Contains(hostScript, "wg show all dump") {
+		t.Fatalf("BuildHostDefenseScript must NOT invoke `wg show all dump`")
+	}
+	for _, want := range []string{"wg show all allowed-ips", "--noproxy '*'", "EG_CHECKED=1"} {
+		if !strings.Contains(hostScript, want) {
+			t.Fatalf("BuildHostDefenseScript missing expected hardening %q", want)
+		}
+	}
+	if strings.Contains(hostScript, `|| echo "000"`) {
+		t.Fatalf("BuildHostDefenseScript must not append || echo \"000\" to curl output")
+	}
+
+	tunnelScript := BuildGenericAssetInspectionScript(vault.BusinessAsset{
+		ID:   "tun-1",
+		Kind: vault.BusinessKindTunnelMesh,
+	}, vault.NewAPILogCursor{}, 400, true, false)
+	if strings.Contains(tunnelScript, "wg show all dump") {
+		t.Fatalf("BuildGenericAssetInspectionScript must NOT invoke `wg show all dump`")
+	}
+	if !strings.Contains(tunnelScript, "wg show all allowed-ips") {
+		t.Fatalf("BuildGenericAssetInspectionScript missing `wg show all allowed-ips`")
+	}
+
+	mysqlBakScript := BuildBackupAuditScript(vault.BusinessBackupTarget{
+		ID:              "bak-mysql",
+		BackupDir:       "/var/backups/mysql",
+		FilePattern:     "*.sql.gz",
+		VerifyIntegrity: true,
+		DBEngine:        "mysql",
+		DBBackupUser:    "backup_bot",
+	})
+	if strings.Contains(mysqlBakScript, `'\''backup_bot'\''`) {
+		t.Fatalf("BuildBackupAuditScript must not embed invalid escaped quotes inside double-quoted SQL")
+	}
+	for _, want := range []string{`'''backup_bot'''`, "USER_PRIVILEGES", "SCHEMA_PRIVILEGES", "TABLE_PRIVILEGES", "nice -n 19", "134217728"} {
+		if !strings.Contains(mysqlBakScript, want) {
+			t.Fatalf("BuildBackupAuditScript missing expected snippet %q", want)
+		}
+	}
+
+	// 2. Execute the actual remote Nginx grep filter via `sh -c` on a multi-vhost config with nested `if` blocks
+	// and inline `# prod` comments on server_name, then feed into analyzeGatewayConfig to ensure zero bleed.
+	rawNginxT := `
+server {
+  listen 443 ssl default_server;
+  ssl_reject_handshake on;
+}
+server {
+  listen 443 ssl;
+  server_name legacy.other.com; # legacy vhost
+  if ($server_port !~ 443) {
+    return 301 https://$host$request_uri;
+  }
+  ssl_protocols TLSv1 TLSv1.1;
+  ssl_early_data on;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+server {
+  listen 443 ssl;
+  server_name safe.example.com; # prod
+  if ($request_method = OPTIONS) {
+    return 204;
+  }
+  ssl_protocols TLSv1.2 TLSv1.3;
+  proxy_set_header X-Forwarded-For $remote_addr;
+  limit_req zone=api burst=20;
+  location ~ /\. { deny all; }
+}
+`
+	gwSnippet := BuildGatewayAuditSnippet(vault.BusinessAsset{
+		ID:      "biz-ngx",
+		Kind:    vault.BusinessKindWebAPI,
+		Domains: []string{"safe.example.com"},
+	})
+	var grepLine string
+	for _, l := range strings.Split(gwSnippet, "\n") {
+		if strings.Contains(l, `printf "%s\n" "$NGT" | grep -v`) {
+			grepLine = strings.TrimSpace(l)
+			break
+		}
+	}
+	if grepLine == "" {
+		t.Fatalf("failed to locate Nginx grep pipeline in BuildGatewayAuditSnippet")
+	}
+	cmd := exec.Command("sh", "-c", grepLine)
+	cmd.Env = append(cmd.Environ(), "NGT="+rawNginxT)
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Nginx remote grep pipeline failed: %v, out=%s", err, string(outBytes))
+	}
+	var filteredLines []string
+	for _, line := range strings.Split(string(outBytes), "\n") {
+		if strings.HasPrefix(line, "GW_LINE=") {
+			filteredLines = append(filteredLines, strings.TrimPrefix(line, "GW_LINE="))
+		}
+	}
+	safeAsset := vault.NormalizeBusinessAsset(vault.BusinessAsset{
+		ID:      "biz-safe-ngx",
+		Name:    "Safe API",
+		Kind:    vault.BusinessKindWebAPI,
+		Domains: []string{"safe.example.com"},
+	})
+	ngxGW := analyzeGatewayConfig(safeAsset, "nginx", true, filteredLines, nil, nil)
+	if ngxGW == nil || !ngxGW.SlicedByDomain {
+		t.Fatalf("expected filtered Nginx config to slice by server_name, got %+v (lines=%v)", ngxGW, filteredLines)
+	}
+	if ngxGW.Missing443Blackhole || len(ngxGW.WeakTLSConfig) > 0 || ngxGW.EarlyDataEnabled || ngxGW.XFFAppendRisk || len(ngxGW.SensitivePathsUnblocked) > 0 {
+		t.Fatalf("nested `if` block or inline comment caused vhost bleed into safe.example.com: %+v", ngxGW)
+	}
+
+	// 3. Caddyfile snippet expansion + inline `tls { protocols tls1.0 ... }`
+	caddyLines := []string{
+		"(security) {",
+		"  @blocked path /.git* /.env*",
+		"  respond @blocked 403",
+		"}",
+		"safe.example.com {",
+		"  import security",
+		"  tls { protocols tls1.0 tls1.2 }",
+		"  reverse_proxy 127.0.0.1:8080",
+		"}",
+	}
+	caddyGW := analyzeGatewayConfig(safeAsset, "caddy", true, caddyLines, nil, nil)
+	if caddyGW == nil || !caddyGW.SlicedByDomain {
+		t.Fatalf("expected Caddyfile slicing, got %+v", caddyGW)
+	}
+	if len(caddyGW.WeakTLSConfig) == 0 {
+		t.Fatalf("expected inline Caddyfile protocols tls1.0 to be flagged, got %+v", caddyGW)
+	}
+	if len(caddyGW.SensitivePathsUnblocked) > 0 {
+		t.Fatalf("expected imported (security) snippet to cover .git/.env, got %+v", caddyGW.SensitivePathsUnblocked)
+	}
+
+	// 4. Traefik TOML [entryPoints.web.forwardedHeaders] followed by [api] insecure = true
+	// Must NOT false-alarm XFFAppendRisk and MUST detect traefik-api-insecure.
+	traefikTOML := []string{
+		"[entryPoints.web.forwardedHeaders]",
+		`  trustedIPs = ["127.0.0.1/32"]`,
+		"[api]",
+		"  insecure = true",
+	}
+	tfGW := analyzeGatewayConfig(safeAsset, "traefik", true, traefikTOML, nil, nil)
+	if tfGW == nil {
+		t.Fatalf("expected Traefik TOML result")
+	}
+	if tfGW.XFFAppendRisk {
+		t.Fatalf("Traefik [api] insecure=true must NOT trigger XFFAppendRisk after TOML section change")
+	}
+	foundAPIInsecure := false
+	for _, p := range tfGW.SensitivePathsUnblocked {
+		if p == "traefik-api-insecure" {
+			foundAPIInsecure = true
+		}
+	}
+	if !foundAPIInsecure {
+		t.Fatalf("expected traefik-api-insecure in SensitivePathsUnblocked, got %+v", tfGW.SensitivePathsUnblocked)
+	}
+
+	// 5. Backup regressions: BAK_INT_SKIP=1 (large archive/timeout) must NOT mark IntegrityOK=false;
+	// PG rolbypassrls (flags[3]=t) must trigger biz_backup_db_priv_excess; truncated stdout -> Status="error"
+	now := time.Now().UTC()
+	cfg := vault.DefaultBusinessSettings()
+	srv := vault.ServerView{ID: "srv-bak2", Name: "pg-node", Host: "10.0.0.11"}
+	target := vault.NormalizeBusinessBackupTarget(vault.BusinessBackupTarget{
+		ID:                "bak-pg",
+		Name:              "PG Backup",
+		Enabled:           true,
+		ServerID:          srv.ID,
+		BackupDir:         "/var/backups/pg",
+		FilePattern:       "*.dump.gz",
+		MaxAgeHours:       24,
+		VerifyIntegrity:   true,
+		DrillIntervalDays: 30,
+		LastDrillAt:       &now,
+		DBEngine:          "postgres",
+		DBBackupUser:      "pg_bak",
+	})
+	prevSnap := &vault.BackupTargetSnapshot{
+		TargetID:        target.ID,
+		HistoricalSizes: []int64{200000000, 201000000},
+	}
+	skipAndPGStdout := "===BIZ_BACKUP:FILE===\n" +
+		"BAK_DIR_EXISTS=1\n" +
+		"BAK_LATEST=" + strconvInt64(now.Add(-2*time.Hour).Unix()) + "|202000000|/var/backups/pg/latest.dump.gz\n" +
+		"BAK_INT_SKIP=1\n" +
+		"BAK_INT_MSG=归档较大仅验证头部\n" +
+		"===BIZ_BACKUP:DB_PRIV===\n" +
+		"DB_PRIV_CHECKED=1\n" +
+		"PG_ROLE=f|f|f|t\n" +
+		"===SNS_BIZ_BACKUP_END===\n"
+	bakSnap, bakEvents := EvaluateBackupTarget(target, srv, "PG App", nil, prevSnap, cfg, skipAndPGStdout, nil, 50, now)
+	if bakSnap.IntegrityChecked {
+		t.Fatalf("BAK_INT_SKIP=1 must leave IntegrityChecked=false (not corrupted), got %+v", bakSnap)
+	}
+	if len(bakSnap.HistoricalSizes) != 3 {
+		t.Fatalf("expected HistoricalSizes to append healthy skipped-size sample, got %+v", bakSnap.HistoricalSizes)
+	}
+	if bakSnap.DBReadOnlyOK {
+		t.Fatalf("expected PG rolbypassrls=t to set DBReadOnlyOK=false")
+	}
+	foundPGPriv := false
+	for _, ev := range bakEvents {
+		if ev.RuleKind == "biz_backup_db_priv_excess" {
+			foundPGPriv = true
+		}
+		if ev.RuleKind == "biz_backup_corrupted" {
+			t.Fatalf("BAK_INT_SKIP=1 must not emit corruption event")
+		}
+	}
+	if !foundPGPriv {
+		t.Fatalf("expected biz_backup_db_priv_excess for PG rolbypassrls=t, got %+v", bakEvents)
+	}
+
+	truncSnap, _ := EvaluateBackupTarget(target, srv, "PG App", nil, prevSnap, cfg, "===BIZ_BACKUP:FILE===\n", nil, 50, now)
+	if truncSnap.Status != "error" || truncSnap.Error == "" {
+		t.Fatalf("truncated backup stdout without end marker must return Status=error, got %+v", truncSnap)
+	}
+
+	// 6. CT Monitor: do NOT allowlist RetiredTargets or wildcard `*.apex` when only `apex` is registered;
+	// reject arbitrary unregistered targetDomains with ErrInvalidInput.
+	dir := t.TempDir()
+	store, err := vault.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Setup("StrongPass!2026", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	defer store.Close()
+
+	_, _, err = store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:           "Root Site",
+		Kind:           vault.BusinessKindWebAPI,
+		Domains:        []string{"example.com"},
+		RetiredTargets: []string{"old.example.com"},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset: %v", err)
+	}
+	recentDate := now.Add(-12 * time.Hour).Format("2006-01-02T15:04:05")
+	futureDate := now.Add(45 * 24 * time.Hour).Format("2006-01-02T15:04:05")
+	ctSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.RawQuery, "exclude=expired") {
+			t.Errorf("expected exclude=expired in crt.sh query, got %s", r.URL.RawQuery)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"issuer_name":"CN=LE","common_name":"example.com","name_value":"example.com","not_before":"` + recentDate + `","not_after":"` + futureDate + `"},
+			{"issuer_name":"CN=LE","common_name":"old.example.com","name_value":"old.example.com","not_before":"` + recentDate + `","not_after":"` + futureDate + `"},
+			{"issuer_name":"CN=LE","common_name":"shadow.example.com","name_value":"shadow.example.com","not_before":"` + recentDate + `","not_after":"` + futureDate + `"}
+		]`))
+	}))
+	defer ctSrv.Close()
+
+	ctSvc := NewService(ServiceConfig{
+		Store:           store,
+		CTBaseURL:       ctSrv.URL,
+		DisableAutoLoop: true,
+	})
+	if _, err := ctSvc.RunCTScanNow(context.Background(), []string{"unregistered-victim.org"}); !errors.Is(err, vault.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unregistered targetDomain, got %v", err)
+	}
+	snaps, err := ctSvc.RunCTScanNow(context.Background(), nil)
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("RunCTScanNow failed: err=%v snaps=%+v", err, snaps)
+	}
+	shadowSet := make(map[string]bool)
+	for _, s := range snaps[0].ShadowSubdomains {
+		shadowSet[s] = true
+	}
+	if !shadowSet["old.example.com"] || !shadowSet["shadow.example.com"] || shadowSet["example.com"] {
+		t.Fatalf("expected both RetiredTarget old.example.com and unregistered shadow.example.com flagged as shadow (not apex example.com), got %+v", snaps[0].ShadowSubdomains)
+	}
+}
+
+func TestPhase2_ReviewRegressions_DualVerifyAndPreFlight(t *testing.T) {
+	dir := t.TempDir()
+	store, err := vault.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Setup("StrongPass!2026", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	defer store.Close()
+
+	siteStatus := http.StatusOK
+	siteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(siteStatus)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer siteSrv.Close()
+
+	pw := "secret"
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "app-srv", Host: "127.0.0.1", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	asset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name: "Edge API", Kind: vault.BusinessKindWebAPI, ServerID: srv.ID, SiteURL: siteSrv.URL, Domains: []string{"edge.example.com"},
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset: %v", err)
+	}
+
+	sshMode := "dirty" // "dirty" | "clean" | "fail"
+	runner := func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+		if sshMode == "fail" {
+			return "", "connection refused", false, errors.New("ssh dial timeout")
+		}
+		if strings.Contains(script, "===BIZ_HOST:LISTEN===") {
+			if sshMode == "dirty" {
+				return "===BIZ_HOST:LISTEN===\nLP=tcp|0.0.0.0:443|users:((\"nginx\",pid=10,fd=6))\n===BIZ_HOST:SSHD===\nSSHD=passwordauthentication=no\n===BIZ_HOST:PRIV_INV===\nPI=config|99|frps|/opt/frp/frps.toml|www-data|www-data|666\n===BIZ_HOST:EGRESS_IMDS===\nIMDS_V1_CODE=200\n===SNS_BIZ_HOST_END===\n", "", true, nil
+			}
+			return "===BIZ_HOST:LISTEN===\nLP=tcp|0.0.0.0:443|users:((\"nginx\",pid=10,fd=6))\n===BIZ_HOST:SSHD===\nSSHD=passwordauthentication=no\n===BIZ_HOST:PRIV_INV===\n===BIZ_HOST:EGRESS_IMDS===\nIMDS_V1_CODE=401\n===SNS_BIZ_HOST_END===\n", "", true, nil
+		}
+		return "===BIZ_SEC:RUNTIME===\n===BIZ_SEC:GATEWAY===\nGW_PROXY=nginx\nGW_PARSED=1\nGW_LINE=server {\nGW_LINE=  listen 443 ssl default_server;\nGW_LINE=  ssl_reject_handshake on;\nGW_LINE=}\nGW_LINE=server {\nGW_LINE=  server_name edge.example.com;\nGW_LINE=  ssl_protocols TLSv1.2 TLSv1.3;\nGW_LINE=  proxy_set_header X-Forwarded-For $remote_addr;\nGW_LINE=  location ~ /\\. { deny all; }\nGW_LINE=}\n===SNS_BIZ_ASSET_END===\n", "", true, nil
+	}
+
+	svc := NewService(ServiceConfig{
+		Store:           store,
+		ScriptRunner:    runner,
+		DisableAutoLoop: true,
+	})
+
+	// 1. Pre-Flight Gate with nonexistent asset_id must fail with ErrNotFound
+	if _, err := svc.RunPreFlightGate(context.Background(), PreFlightGateRequest{
+		AssetIDs: []string{"does-not-exist"},
+	}); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for nonexistent asset_id, got %v", err)
+	}
+
+	// 2. Pre-Flight Gate with refresh=false before any snapshot exists must fail closed (never rubber-stamp pass)
+	noRefresh := false
+	gateNoSnap, err := svc.RunPreFlightGate(context.Background(), PreFlightGateRequest{
+		AssetIDs: []string{asset.ID},
+		Refresh:  &noRefresh,
+	})
+	if err != nil {
+		t.Fatalf("RunPreFlightGate(refresh=false): %v", err)
+	}
+	if gateNoSnap.Verdict != "fail" || gateNoSnap.FailCount == 0 {
+		t.Fatalf("expected Pre-Flight Gate to fail closed when snapshots are missing, got %+v", gateNoSnap)
+	}
+
+	// 3. Seed persisted dirty runtime state via a normal sweep, plus an active attack chain
+	if _, err := svc.InspectNow(context.Background(), InspectOptions{
+		AssetID:            asset.ID,
+		IncludeHostPosture: true,
+	}); err != nil {
+		t.Fatalf("InspectNow dirty: %v", err)
+	}
+	now := time.Now().UTC()
+	_, _, _ = store.RecordAttackChains([]vault.AttackChainFinding{
+		{
+			ID:         "chain-persist-1",
+			ChainType:  "web_priv_inversion_root",
+			Title:      "Privilege Escalation Chain",
+			Severity:   vault.SeverityCritical,
+			ServerIDs:  []string{srv.ID},
+			AssetIDs:   []string{asset.ID},
+			DetectedAt: now,
+		},
+	}, nil, now)
+	rtBeforeGate := store.GetBusinessRuntimeState()
+	activeEventsBefore := 0
+	for _, ev := range rtBeforeGate.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			activeEventsBefore++
+		}
+	}
+	if activeEventsBefore == 0 {
+		t.Fatalf("expected dirty sweep to record active host security events")
+	}
+	hostSnapTimeBefore := rtBeforeGate.HostSnapshots[srv.ID].CollectedAt
+	alertsBefore, _ := store.ListMonitorAlerts("firing", "", 50)
+
+	// 4. Switch mock SSH to "clean" and run Pre-Flight Gate with refresh=true:
+	// It MUST return verdict="pass" from live in-memory probes while leaving persisted runtime state & AlertCenter UNTOUCHED!
+	sshMode = "clean"
+	doRefresh := true
+	gateReadOnly, err := svc.RunPreFlightGate(context.Background(), PreFlightGateRequest{
+		AssetIDs: []string{asset.ID},
+		Refresh:  &doRefresh,
+	})
+	if err != nil {
+		t.Fatalf("RunPreFlightGate(refresh=true): %v", err)
+	}
+	if gateReadOnly.Verdict != "pass" {
+		t.Fatalf("expected fresh read-only Pre-Flight Gate to pass on clean mock, got %+v", gateReadOnly)
+	}
+	rtAfterGate := store.GetBusinessRuntimeState()
+	if !rtAfterGate.HostSnapshots[srv.ID].CollectedAt.Equal(hostSnapTimeBefore) {
+		t.Fatalf("RunPreFlightGate(refresh=true) mutated persisted HostSnapshots!")
+	}
+	activeEventsAfterGate := 0
+	for _, ev := range rtAfterGate.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			activeEventsAfterGate++
+		}
+	}
+	if activeEventsAfterGate != activeEventsBefore {
+		t.Fatalf("RunPreFlightGate(refresh=true) mutated persisted active events (%d -> %d)", activeEventsBefore, activeEventsAfterGate)
+	}
+	alertsAfterGate, _ := store.ListMonitorAlerts("firing", "", 50)
+	if len(alertsAfterGate) != len(alertsBefore) {
+		t.Fatalf("RunPreFlightGate(refresh=true) mutated AlertCenter alerts (%d -> %d)", len(alertsBefore), len(alertsAfterGate))
+	}
+
+	// 5. SSH failure during Dual Verification must fail PositivePassed, surface Error, and preserve active attack chains & events!
+	sshMode = "fail"
+	dvFail, err := svc.RunDualVerification(context.Background(), DualVerifyRequest{
+		TriggerSource: "manual_business",
+		AssetIDs:      []string{asset.ID},
+		AutoResolve:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunDualVerification(ssh fail): %v", err)
+	}
+	if dvFail.Status == "passed" || dvFail.PositivePassed || dvFail.Error == "" {
+		t.Fatalf("expected SSH failure to fail Dual Verification with error, got %+v", dvFail)
+	}
+	rtAfterSSHFail := store.GetBusinessRuntimeState()
+	if len(rtAfterSSHFail.AttackChains) == 0 {
+		t.Fatalf("SSH failure during Dual Verification must NOT wipe active AttackChains")
+	}
+
+	// 6. AutoResolve=false on clean remediated host: passes WITHOUT prematurely closing active events!
+	sshMode = "clean"
+	dvNoResolve, err := svc.RunDualVerification(context.Background(), DualVerifyRequest{
+		TriggerSource: "manual_business",
+		AssetIDs:      []string{asset.ID},
+		AutoResolve:   false,
+	})
+	if err != nil {
+		t.Fatalf("RunDualVerification(AutoResolve=false): %v", err)
+	}
+	if dvNoResolve.Status != "passed" || len(dvNoResolve.AutoResolvedEvents) != 0 {
+		t.Fatalf("expected passed with 0 auto-resolved events when AutoResolve=false, got %+v", dvNoResolve)
+	}
+	rtAfterNoResolve := store.GetBusinessRuntimeState()
+	stillActive := 0
+	for _, ev := range rtAfterNoResolve.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			stillActive++
+		}
+	}
+	if stillActive != activeEventsBefore {
+		t.Fatalf("AutoResolve=false prematurely closed active events (%d remaining of %d)", stillActive, activeEventsBefore)
+	}
+
+	// 7. AutoResolve=true on clean remediated host: passes AND records AutoResolvedEvents accurately!
+	dvResolve, err := svc.RunDualVerification(context.Background(), DualVerifyRequest{
+		TriggerSource: "manual_business",
+		AssetIDs:      []string{asset.ID},
+		AutoResolve:   true,
+	})
+	if err != nil {
+		t.Fatalf("RunDualVerification(AutoResolve=true): %v", err)
+	}
+	if dvResolve.Status != "passed" || len(dvResolve.AutoResolvedEvents) == 0 {
+		t.Fatalf("expected passed with non-empty AutoResolvedEvents when AutoResolve=true, got %+v", dvResolve)
+	}
+
+	// 8. Pre-Flight Gate must fail when site returns HTTP 500
+	siteStatus = http.StatusInternalServerError
+	gate500, err := svc.RunPreFlightGate(context.Background(), PreFlightGateRequest{
+		AssetIDs: []string{asset.ID},
+		Refresh:  &doRefresh,
+	})
+	if err != nil {
+		t.Fatalf("RunPreFlightGate(500): %v", err)
+	}
+	if gate500.Verdict != "fail" {
+		t.Fatalf("expected Pre-Flight Gate to fail on HTTP 500 site, got %+v", gate500)
 	}
 }
 

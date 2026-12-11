@@ -277,15 +277,19 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 	if err != nil {
 		return BusinessSettingsView{}, err
 	}
-	// Resolve active alerts/events for rules explicitly disabled by the operator (consistent with UpdateMonitorPolicy/UpdateNewAPISettings)
+	// Resolve active alerts/events for rules explicitly disabled by the operator, or when CT monitoring is turned off.
+	disabledKinds := make(map[string]bool)
 	if in.Rules != nil {
-		disabledKinds := make(map[string]bool)
 		for _, r := range out.Rules {
 			if !r.Enabled {
 				disabledKinds[r.Kind] = true
 			}
 		}
-		if len(disabledKinds) > 0 {
+	}
+	if in.CTMonitorEnabled != nil && !*in.CTMonitorEnabled {
+		disabledKinds["biz_ct_shadow_subdomain"] = true
+	}
+	if len(disabledKinds) > 0 {
 			now := time.Now().UTC()
 			s.rtMu.Lock()
 			if s.businessRT != nil {
@@ -333,9 +337,8 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 					s.dirtyMonitor = true
 				}
 			}
-			s.rtMu.Unlock()
-			s.triggerFlush()
-		}
+		s.rtMu.Unlock()
+		s.triggerFlush()
 	}
 	s.RecordAudit("business.policy.update", "business-monitor", "更新业务安全纵深监控策略与规则阈值", clientIP, true)
 	return out.ToView(), nil
@@ -659,6 +662,12 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 			return ErrNotFound
 		}
 		cur.Assets = append(cur.Assets[:idx], cur.Assets[idx+1:]...)
+		// Clear dangling AssetID references on BackupTargets bound to the deleted business asset.
+		for j := range cur.BackupTargets {
+			if cur.BackupTargets[j].AssetID == id {
+				cur.BackupTargets[j].AssetID = ""
+			}
+		}
 		norm := NormalizeBusinessSettings(cur)
 		sec.BusinessSettings = norm
 		outView = norm.ToView()
@@ -678,6 +687,47 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		delete(s.businessRT.AssetSnapshots, id)
 		delete(s.businessRT.HistoryByAsset, id)
 		delete(s.businessRT.LogCursors, id)
+		for _, bs := range s.businessRT.BackupSnapshots {
+			if bs != nil && bs.AssetID == id {
+				bs.AssetID = ""
+				bs.AssetName = ""
+			}
+		}
+		// Prune orphaned CT snapshots whose apex domain is no longer referenced by any remaining active asset.
+		remainingDomains := make(map[string]bool)
+		for _, rem := range outView.Assets {
+			if rem.Kind == BusinessKindRetired {
+				continue
+			}
+			for _, d := range rem.Domains {
+				if ld := strings.ToLower(strings.TrimSpace(d)); ld != "" {
+					remainingDomains[ld] = true
+				}
+			}
+		}
+		var removedCTPrefixes []string
+		for apex := range s.businessRT.CTSnapshots {
+			lap := strings.ToLower(strings.TrimSpace(apex))
+			stillOwned := false
+			for d := range remainingDomains {
+				if d == lap || strings.HasSuffix(d, "."+lap) {
+					stillOwned = true
+					break
+				}
+			}
+			if !stillOwned {
+				delete(s.businessRT.CTSnapshots, apex)
+				removedCTPrefixes = append(removedCTPrefixes, "bizct|"+lap+"|")
+			}
+		}
+		hasRemovedCTPrefix := func(dk string) bool {
+			for _, pfx := range removedCTPrefixes {
+				if strings.HasPrefix(dk, pfx) {
+					return true
+				}
+			}
+			return false
+		}
 		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
 			if slices.Contains(c.AssetIDs, id) {
 				removedChainKeys["bizchain|"+c.ID] = true
@@ -688,7 +738,7 @@ func (s *Store) DeleteBusinessAsset(id, clientIP string) (BusinessSettingsView, 
 		touchedAssets := make(map[string]bool)
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
-			if (ev.AssetID == id || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+			if (ev.AssetID == id || strings.HasPrefix(ev.DedupKey, prefixBiz) || strings.HasPrefix(ev.DedupKey, prefixNA) || removedChainKeys[ev.DedupKey] || hasRemovedCTPrefix(ev.DedupKey)) && ev.Status != AlertStatusResolved {
 				t := now
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
@@ -1924,7 +1974,34 @@ func (s *Store) RecordBackupRestoreDrill(id, note, clientIP string) (BusinessBac
 		if snap := s.businessRT.BackupSnapshots[id]; snap != nil {
 			snap.DrillOverdue = false
 			snap.DaysSinceDrill = 0
+			// Strip drill-overdue issues and recompute snapshot status so BackupUnhealthy KPI updates immediately.
+			filteredIssues := make([]string, 0, len(snap.Issues))
+			for _, iss := range snap.Issues {
+				if strings.Contains(iss, "恢复演练") {
+					continue
+				}
+				filteredIssues = append(filteredIssues, iss)
+			}
+			snap.Issues = filteredIssues
+			if snap.Status != "error" {
+				if len(snap.Issues) == 0 {
+					snap.Status = "healthy"
+				} else {
+					prefix := "bizbak|" + id + "|"
+					newStatus := "warning"
+					for _, ev := range s.businessRT.Events {
+						if strings.HasPrefix(ev.DedupKey, prefix) && ev.Status != AlertStatusResolved && ev.Severity == SeverityCritical {
+							newStatus = "critical"
+							break
+						}
+					}
+					snap.Status = newStatus
+				}
+			}
 			s.dirtyBusiness = true
+		}
+		if saved.AssetID != "" {
+			s.recomputeAssetActiveEventCountLocked(saved.AssetID)
 		}
 	}
 	if s.monitorRT != nil {
@@ -1950,6 +2027,7 @@ func (s *Store) resolveBackupTargetAlerts(targetID string, now time.Time) {
 	prefix := "bizbak|" + targetID + "|"
 	s.rtMu.Lock()
 	changed := false
+	touchedAssets := make(map[string]bool)
 	if s.businessRT != nil {
 		for i := range s.businessRT.Events {
 			ev := &s.businessRT.Events[i]
@@ -1958,9 +2036,15 @@ func (s *Store) resolveBackupTargetAlerts(targetID string, now time.Time) {
 				ev.Status = AlertStatusResolved
 				ev.ResolvedAt = &t
 				ev.LastSeenAt = now
+				if ev.AssetID != "" {
+					touchedAssets[ev.AssetID] = true
+				}
 				s.dirtyBusiness = true
 				changed = true
 			}
+		}
+		for aid := range touchedAssets {
+			s.recomputeAssetActiveEventCountLocked(aid)
 		}
 	}
 	if s.monitorRT != nil {
@@ -2029,6 +2113,9 @@ func (s *Store) RecordBackupTargetSweep(
 	)
 
 	s.businessRT.BackupSnapshots[snap.TargetID] = cloneBackupTargetSnapshot(snap)
+	if snap.AssetID != "" {
+		s.recomputeAssetActiveEventCountLocked(snap.AssetID)
+	}
 	s.dirtyBusiness = true
 	s.rtMu.Unlock()
 	s.triggerFlush()

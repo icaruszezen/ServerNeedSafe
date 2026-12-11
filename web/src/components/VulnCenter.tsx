@@ -55,6 +55,21 @@ export interface VulnCenterProps {
   onNotify: (msg: string) => void;
 }
 
+function safeExternalHref(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 const SEVERITY_META: Record<
   VulnSeverity,
   { label: string; short: string; order: number }
@@ -1523,9 +1538,9 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                         </div>
 
                         <div className="vuln-card-links" onClick={(e) => e.stopPropagation()}>
-                          {adv.official_url && (
+                          {safeExternalHref(adv.official_url) && (
                             <a
-                              href={adv.official_url}
+                              href={safeExternalHref(adv.official_url)}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="btn btn-xs btn-ghost"
@@ -1641,9 +1656,9 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                   <X size={13.5} />
                   {activeAdvisory.is_ignored ? '取消忽略' : '忽略（不适用）'}
                 </button>
-                {activeAdvisory.official_url && (
+                {safeExternalHref(activeAdvisory.official_url) && (
                   <a
-                    href={activeAdvisory.official_url}
+                    href={safeExternalHref(activeAdvisory.official_url)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="btn btn-sm btn-primary"
@@ -1952,15 +1967,19 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                 <div className="vuln-section-block">
                   <h4 className="vuln-section-title">官方补丁与参考链接</h4>
                   <ul className="vuln-ref-list">
-                    {activeAdvisory.references.map((ref, i) => (
-                      <li key={i}>
-                        <a href={ref.url} target="_blank" rel="noopener noreferrer">
-                          <span className="vuln-ref-type mono">{ref.type || 'LINK'}</span>
-                          <span className="vuln-ref-url">{ref.label || ref.url}</span>
-                          <ExternalLink size={12} style={{ flexShrink: 0 }} />
-                        </a>
-                      </li>
-                    ))}
+                    {activeAdvisory.references.map((ref, i) => {
+                      const safeURL = safeExternalHref(ref.url);
+                      if (!safeURL) return null;
+                      return (
+                        <li key={i}>
+                          <a href={safeURL} target="_blank" rel="noopener noreferrer">
+                            <span className="vuln-ref-type mono">{ref.type || 'LINK'}</span>
+                            <span className="vuln-ref-url">{ref.label || ref.url}</span>
+                            <ExternalLink size={12} style={{ flexShrink: 0 }} />
+                          </a>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}

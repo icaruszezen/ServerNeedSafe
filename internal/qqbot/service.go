@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1361,11 +1362,30 @@ func (s *Service) NotifyVulnAdvisories(ctx context.Context, hits []vault.VulnAdv
 		}
 		tierTag := ""
 		if a.Exploitability != nil {
+			var hostLabels []string
+			for _, t := range a.Exploitability.Targets {
+				if t.Tier != a.Exploitability.Tier {
+					continue
+				}
+				lbl := t.ServerName
+				if lbl == "" {
+					lbl = t.AssetName
+				}
+				if lbl != "" && !slices.Contains(hostLabels, lbl) && len(hostLabels) < 3 {
+					hostLabels = append(hostLabels, lbl)
+				}
+			}
+			hostSuffix := ""
+			if len(hostLabels) > 0 {
+				hostSuffix = ":" + strings.Join(hostLabels, "/")
+			}
 			switch a.Exploitability.Tier {
 			case vault.VulnTierExploitableNow:
-				tierTag = fmt.Sprintf(" [真实可打穿·命中%d主机]", a.Exploitability.AffectedHostCount)
+				tierTag = fmt.Sprintf(" [真实可打穿·命中%d主机%s]", a.Exploitability.AffectedHostCount, hostSuffix)
 			case vault.VulnTierMitigatedInternal:
-				tierTag = fmt.Sprintf(" [内网缓解·命中%d主机]", a.Exploitability.AffectedHostCount)
+				tierTag = fmt.Sprintf(" [内网缓解·命中%d主机%s]", a.Exploitability.AffectedHostCount, hostSuffix)
+			case vault.VulnTierScheduledUpgrade:
+				tierTag = " [计划升级]"
 			}
 		}
 		fixHint := "暂无明确补丁"

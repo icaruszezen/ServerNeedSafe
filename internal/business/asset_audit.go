@@ -123,67 +123,7 @@ fi
 	// 3. Reverse Proxy White-box Audit (Pillar 3) & TRUSTED_PROXIES Alignment — runs on posture sweeps for Web/Admin/CMS/NewAPI
 	if includePosture && (asset.Kind == vault.BusinessKindWebAPI || asset.Kind == vault.BusinessKindPrivateAdmin ||
 		asset.Kind == vault.BusinessKindCMSEdge || asset.Kind == vault.BusinessKindNewAPI) {
-		b.WriteString("echo \"===BIZ_SEC:GATEWAY===\"\n")
-		dom := ""
-		if len(asset.Domains) > 0 {
-			dom = sanitizeShellArg(asset.Domains[0])
-		}
-		cfgPath := sanitizeShellArg(asset.ProxyConfigPath)
-		proxyHint := sanitizeShellArg(asset.ReverseProxyType)
-		ctrRef := sanitizeShellArg(asset.ContainerName)
-		svcRef := sanitizeShellArg(asset.ServiceName)
-		fmt.Fprintf(&b, `GW_DOM='%s'
-GW_CFG='%s'
-GW_HINT='%s'
-if [ -n "$GW_CFG" ] && [ -r "$GW_CFG" ]; then
-  if [ "$GW_HINT" = "traefik" ] || printf "%%s" "$GW_CFG" | grep -qiE 'traefik|\.(ya?ml)$'; then
-    echo "GW_PROXY=traefik"
-  elif [ "$GW_HINT" = "caddy" ] || printf "%%s" "$GW_CFG" | grep -qi 'caddy'; then
-    echo "GW_PROXY=caddy"
-  else
-    echo "GW_PROXY=custom"
-  fi
-  echo "GW_PARSED=1"
-  sns_low 2 head -n 300 "$GW_CFG" | sed 's/^/GW_LINE=/'
-elif [ "$GW_HINT" = "traefik" ] || [ -r /etc/traefik/traefik.yml ] || [ -r /etc/traefik/traefik.yaml ] || [ -r /etc/traefik/traefik.toml ]; then
-  echo "GW_PROXY=traefik"
-  echo "GW_PARSED=1"
-  for tf in /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml /etc/traefik/dynamic/*.yml /etc/traefik/dynamic/*.yaml; do
-    [ -r "$tf" ] || continue
-    sns_low 2 head -n 120 "$tf" | sed 's/^/GW_LINE=/'
-  done | head -n 300
-elif [ "$GW_HINT" = "caddy" ] || [ -r /etc/caddy/Caddyfile ]; then
-  if [ -r /etc/caddy/Caddyfile ]; then
-    echo "GW_PROXY=caddy"
-    echo "GW_PARSED=1"
-    sns_low 2 head -n 260 /etc/caddy/Caddyfile | sed 's/^/GW_LINE=/'
-  fi
-elif command -v nginx >/dev/null 2>&1; then
-  echo "GW_PROXY=nginx"
-  NGT=$(sns_low 4 nginx -T || true)
-  if [ -n "$NGT" ]; then
-    echo "GW_PARSED=1"
-    # Preserve server/location/brace structural lines alongside security directives so Go can slice strictly by server_name!
-    printf "%%s\n" "$NGT" | grep -v '^[[:space:]]*#' | grep -iE '(^[[:space:]]*(server|http|location|map)[[:space:]]|^[[:space:]]*\}[[:space:]]*$|server_name[[:space:]]|listen[[:space:]]+.*443|default_server|ssl_reject_handshake|return[[:space:]]+444|ssl_protocols|ssl_ciphers|ssl_early_data|X-Forwarded-For|proxy_add_x_forwarded_for|set_real_ip_from|real_ip_header|limit_req|location[[:space:]]+~.*/\\\.|location.*\.(git|env|sql|bak)|xmlrpc|uploads|deny[[:space:]]+all|map[[:space:]]+\$)' | head -n 650 | sed 's/^/GW_LINE=/'
-  fi
-  if [ -d /www/server/panel/vhost/nginx ]; then
-    ls -1 /www/server/panel/vhost/nginx/*.conf 2>/dev/null | head -n 40 | sed 's/^/BT_CONF=/'
-  fi
-fi
-TP_CTR='%s'
-TP_SVC='%s'
-if [ -n "$TP_CTR" ] && command -v docker >/dev/null 2>&1; then
-  echo "TP_CHECKED=1"
-  sns_low 3 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$TP_CTR" | awk -F= 'toupper($1) ~ /^(TRUSTED_PROXIES|GIN_TRUSTED_PROXIES|FORWARDED_ALLOW_IPS|REAL_IP_TRUSTED_PROXIES|X_FORWARDED_TRUSTED_PROXIES|TRUST_PROXY)$/ {print "TP_ENV=" $1 "=" substr($0, index($0, "=")+1)}' | head -n 10
-fi
-if [ -n "$TP_SVC" ] && command -v systemctl >/dev/null 2>&1; then
-  echo "TP_CHECKED=1"
-  sns_low 2 systemctl show "$TP_SVC" -p Environment --value | tr ' ' '\n' | awk -F= 'toupper($1) ~ /^(TRUSTED_PROXIES|GIN_TRUSTED_PROXIES|FORWARDED_ALLOW_IPS|REAL_IP_TRUSTED_PROXIES|X_FORWARDED_TRUSTED_PROXIES|TRUST_PROXY)$/ {print "TP_ENV=" $1 "=" substr($0, index($0, "=")+1)}' | head -n 10
-fi
-if command -v ip >/dev/null 2>&1; then
-  sns_low 2 ip -4 -o addr show | awk '$2 ~ /^(docker|br-)/ {print "TP_BR=" $4}' | head -n 12
-fi
-`, dom, cfgPath, proxyHint, ctrRef, svcRef)
+		b.WriteString(BuildGatewayAuditSnippet(asset))
 	}
 
 	// 4. Tunnel & Mesh Deep Audit (Pillar 6)
@@ -216,17 +156,23 @@ if command -v tailscale >/dev/null 2>&1; then
     printf "TS_SELF_JSON=%%s\n" "$(printf "%%s" "$TS_S" | tr -d '\r\n' | head -c 8192)"
   fi
 fi
+WG_LIVE_IFACES=""
 if command -v wg >/dev/null 2>&1; then
-  sns_low 2 wg show all dump | awk 'NF>=5 {print "WG_PEER=" $1 "|" substr($2,1,8) "|" $5}' | head -n 30
+  WG_AIP=$(sns_low 2 wg show all allowed-ips || true)
+  if [ -n "$WG_AIP" ]; then
+    printf "%%s\n" "$WG_AIP" | awk 'NF>=3 {ips=$3; for(i=4;i<=NF;i++) ips=ips "," $i; print "WG_PEER=" $1 "|" substr($2,1,8) "|" ips}' | head -n 40
+    WG_LIVE_IFACES=$(printf "%%s\n" "$WG_AIP" | awk 'NF>=1 {print $1}' | sort -u | tr '\n' ' ')
+  fi
 fi
 for wgcfg in /etc/wireguard/*.conf; do
   [ -r "$wgcfg" ] || continue
   wgbase=$(basename "$wgcfg" .conf)
-  sns_low 2 awk -v ifn="$wgbase" 'BEGIN{IGNORECASE=1} /^[[:space:]]*AllowedIPs[[:space:]]*=/ {sub(/^[[:space:]]*AllowedIPs[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, ""); print "WG_CONF=" ifn "|" $0}' "$wgcfg" | head -n 20
+  case " $WG_LIVE_IFACES " in *" $wgbase "*) continue ;; esac
+  sns_low 2 awk -v ifn="$wgbase" '{low=tolower($0)} low ~ /^[[:space:]]*allowedips[[:space:]]*=/ {sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, ""); print "WG_CONF=" ifn "|" $0}' "$wgcfg" | head -n 20
 done
 if command -v ip >/dev/null 2>&1; then
   sns_low 2 ip rule show | head -n 40 | sed 's/^/IP_RULE=/'
-  sns_low 2 ip route show table all | awk '/table[[:space:]]+/ && $0 !~ /table[[:space:]]+(local|main|default)([[:space:]]|$)/ {print "IP_RT=" $0}' | head -n 60
+  sns_low 2 ip route show table all | awk '/table[[:space:]]+/ && $0 !~ /table[[:space:]]+(local|main|default|253|254|255)([[:space:]]|$)/ {print "IP_RT=" $0}' | head -n 60
 fi
 `, tcfg)
 	}
@@ -249,7 +195,7 @@ if [ -n "$WR" ] && [ -d "$WR" ]; then
     for pdir in "$WR/wp-content/plugins"/*; do
       [ -d "$pdir" ] || continue
       pslug=$(basename "$pdir")
-      pver=$(sns_low 2 grep -im1 -E '^[[:space:]*]*Version:[[:space:]]*[0-9]' "$pdir"/*.php 2>/dev/null | head -n 1 | sed -E 's/.*Version:[[:space:]]*//I; s/[[:space:]].*//' || true)
+      pver=$(sns_low 2 awk '{low=tolower($0)} low ~ /^[[:space:]*]*version:[[:space:]]*[0-9]/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]\r].*/, ""); print; exit}' "$pdir"/*.php 2>/dev/null | head -n 1 || true)
       [ -n "$pver" ] && printf "CMS_PVER=%%s|%%s\n" "$pslug" "$pver"
     done | head -n 40
   fi
@@ -380,7 +326,7 @@ func EvaluateGenericAsset(
 	// Parse remote script sections
 	var svcState string
 	var gwLines, btConfs, frpCfgLines, frpListenLines, tsLines []string
-	var tpEnvLines, tpBridgeSubnets []string
+	var tpEnvLines, tpBridgeSubnets, tpCtrSubnets []string
 	tpChecked := false
 	var wgPeerLines, wgConfLines, tunnelIPRules, tunnelIPRoutes []string
 	var tsSelfJSON string
@@ -470,6 +416,13 @@ func EvaluateGenericAsset(
 					cidr := pfx.Masked().String()
 					if !slices.Contains(tpBridgeSubnets, cidr) {
 						tpBridgeSubnets = append(tpBridgeSubnets, cidr)
+					}
+				}
+			} else if strings.HasPrefix(line, "TP_CTR_BR=") {
+				if pfx, err := netip.ParsePrefix(strings.TrimSpace(strings.TrimPrefix(line, "TP_CTR_BR="))); err == nil {
+					cidr := pfx.Masked().String()
+					if !slices.Contains(tpCtrSubnets, cidr) {
+						tpCtrSubnets = append(tpCtrSubnets, cidr)
 					}
 				}
 			}
@@ -751,9 +704,19 @@ func EvaluateGenericAsset(
 
 	if includePosture || len(activeMutations) > 0 {
 		gw := analyzeGatewayConfig(asset, gwProxy, gwParsed, gwLines, btConfs, activeMutations)
+		if gw == nil && (tpChecked || len(tpEnvLines) > 0) {
+			gw = &vault.GatewayAuditResult{
+				Checked:   true,
+				ProxyType: fallbackString(gwProxy, asset.ReverseProxyType),
+			}
+		}
 		if gw != nil {
 			if tpChecked || len(tpEnvLines) > 0 {
-				tpAud := analyzeTrustedProxies(asset, gw, tpChecked, tpEnvLines, tpBridgeSubnets)
+				effectiveBridges := tpBridgeSubnets
+				if len(tpCtrSubnets) > 0 {
+					effectiveBridges = tpCtrSubnets
+				}
+				tpAud := analyzeTrustedProxies(asset, gw, tpChecked, tpEnvLines, effectiveBridges)
 				gw.TrustedProxyAudit = tpAud
 				if tpAud != nil && len(tpAud.Issues) > 0 {
 					sev := vault.SeverityWarning
@@ -944,14 +907,7 @@ func EvaluateGenericAsset(
 			}
 		}
 		for _, wb := range ta.WireGuardBroadPeers {
-			allow := false
-			for _, exp := range asset.MeshExpectedSubnets {
-				if exp != "" && strings.Contains(strings.ToLower(wb), strings.ToLower(strings.TrimSpace(exp))) {
-					allow = true
-					break
-				}
-			}
-			if !allow {
+			if !isWireGuardFindingAllowlisted(wb, asset.MeshExpectedSubnets) {
 				meshIssues = append(meshIssues, wb)
 			}
 		}
@@ -1768,6 +1724,212 @@ func fallbackString(val, fallback string) string {
 // Phase 2 Module 4: Nginx per-server_name Slicing, Traefik/Caddy & TRUSTED_PROXIES
 // ============================================================================
 
+// BuildGatewayAuditSnippet emits the strictly read-only reverse proxy & TRUSTED_PROXIES collection section.
+// Reused by both BuildGenericAssetInspectionScript and NewAPI posture inspection.
+func BuildGatewayAuditSnippet(asset vault.BusinessAsset) string {
+	var b strings.Builder
+	b.WriteString("echo \"===BIZ_SEC:GATEWAY===\"\n")
+	dom := ""
+	if len(asset.Domains) > 0 {
+		dom = sanitizeShellArg(asset.Domains[0])
+	}
+	cfgPath := sanitizeShellArg(asset.ProxyConfigPath)
+	proxyHint := strings.ToLower(sanitizeShellArg(asset.ReverseProxyType))
+	ctrRef := sanitizeShellArg(asset.ContainerName)
+	svcRef := sanitizeShellArg(asset.ServiceName)
+	fmt.Fprintf(&b, `GW_DOM='%s'
+GW_CFG='%s'
+GW_HINT='%s'
+sns_emit_gw_redacted() {
+  _f="$1"; _lim="$2"
+  sns_low 2 awk 'BEGIN{n=0} n>=lim{exit} {low=tolower($0); if(low ~ /(basicauth|basic_auth|password|passwd|secret|api[_-]?key|api[_-]?token|auth[_-]?token|authorization[[:space:]:]|dns[_-]?token|cf_api|cloudflare_api)/ && low !~ /^[[:space:]]*#/) next; print "GW_LINE=" $0; n++}' lim="$_lim" "$_f"
+}
+sns_collect_nginx() {
+  if command -v nginx >/dev/null 2>&1; then
+    echo "GW_PROXY=nginx"
+    NGT=$(sns_low 4 nginx -T || true)
+    if [ -n "$NGT" ]; then
+      echo "GW_PARSED=1"
+      # Preserve EVERY brace-bearing line ({ or }) so nested if/limit_except/upstream blocks never corrupt server_name brace depth!
+      printf "%%s\n" "$NGT" | grep -v '^[[:space:]]*#' | grep -iE '(\{|\}|server_name[[:space:]]|listen[[:space:]]+.*443|default_server|ssl_reject_handshake|return[[:space:]]+444|ssl_protocols|ssl_ciphers|ssl_early_data|X-Forwarded-For|proxy_add_x_forwarded_for|set_real_ip_from|real_ip_header|limit_req|location[[:space:]]+~.*/\\\.|location.*\.(git|env|sql|bak)|xmlrpc|uploads|deny[[:space:]]+all|map[[:space:]]+\$)' | head -n 900 | sed 's/^/GW_LINE=/'
+    fi
+    if [ -d /www/server/panel/vhost/nginx ]; then
+      ls -1 /www/server/panel/vhost/nginx/*.conf 2>/dev/null | head -n 40 | sed 's/^/BT_CONF=/'
+    fi
+  fi
+}
+if [ -n "$GW_CFG" ] && [ -r "$GW_CFG" ]; then
+  if [ "$GW_HINT" = "traefik" ] || printf "%%s" "$GW_CFG" | grep -qiE 'traefik|\.(ya?ml)$'; then
+    echo "GW_PROXY=traefik"
+  elif [ "$GW_HINT" = "caddy" ] || printf "%%s" "$GW_CFG" | grep -qi 'caddy'; then
+    echo "GW_PROXY=caddy"
+  elif [ "$GW_HINT" = "nginx" ] || printf "%%s" "$GW_CFG" | grep -qi 'nginx'; then
+    echo "GW_PROXY=nginx"
+  else
+    echo "GW_PROXY=custom"
+  fi
+  echo "GW_PARSED=1"
+  sns_emit_gw_redacted "$GW_CFG" 300
+elif [ "$GW_HINT" = "nginx" ]; then
+  sns_collect_nginx
+elif [ "$GW_HINT" = "traefik" ] || { [ "$GW_HINT" != "caddy" ] && { [ -r /etc/traefik/traefik.yml ] || [ -r /etc/traefik/traefik.yaml ] || [ -r /etc/traefik/traefik.toml ]; }; }; then
+  TF_FOUND=0
+  for tf in /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml /etc/traefik/dynamic/*.yml /etc/traefik/dynamic/*.yaml; do
+    [ -r "$tf" ] && TF_FOUND=1 && break
+  done
+  if [ "$TF_FOUND" = "1" ]; then
+    echo "GW_PROXY=traefik"
+    echo "GW_PARSED=1"
+    for tf in /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml /etc/traefik/dynamic/*.yml /etc/traefik/dynamic/*.yaml; do
+      [ -r "$tf" ] || continue
+      sns_emit_gw_redacted "$tf" 120
+    done | head -n 300
+  fi
+elif [ "$GW_HINT" = "caddy" ] || [ -r /etc/caddy/Caddyfile ]; then
+  if [ -r /etc/caddy/Caddyfile ]; then
+    echo "GW_PROXY=caddy"
+    echo "GW_PARSED=1"
+    sns_emit_gw_redacted /etc/caddy/Caddyfile 260
+  fi
+else
+  sns_collect_nginx
+fi
+TP_CTR='%s'
+TP_SVC='%s'
+if [ -n "$TP_CTR" ] && command -v docker >/dev/null 2>&1; then
+  echo "TP_CHECKED=1"
+  sns_low 3 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' -- "$TP_CTR" | awk -F= 'toupper($1) ~ /^(TRUSTED_PROXIES|GIN_TRUSTED_PROXIES|FORWARDED_ALLOW_IPS|REAL_IP_TRUSTED_PROXIES|X_FORWARDED_TRUSTED_PROXIES|TRUST_PROXY)$/ {print "TP_ENV=" $1 "=" substr($0, index($0, "=")+1)}' | head -n 10
+  sns_low 3 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .Gateway}}{{.Gateway}}/{{.IPPrefixLen}}{{println}}{{end}}{{end}}' -- "$TP_CTR" | awk 'NF>0 {print "TP_CTR_BR=" $1}' | head -n 8
+fi
+if [ -n "$TP_SVC" ] && command -v systemctl >/dev/null 2>&1; then
+  echo "TP_CHECKED=1"
+  # Parse systemd Environment respecting quoted values containing spaces (e.g. "TRUSTED_PROXIES=127.0.0.1, 172.17.0.0/16")
+  sns_low 2 systemctl show "$TP_SVC" -p Environment --value | awk '{
+    s=$0; i=1; n=length(s);
+    while(i<=n){
+      while(i<=n && substr(s,i,1)==" ") i++;
+      if(i>n) break;
+      tok="";
+      if(substr(s,i,1)=="\""){
+        i++;
+        while(i<=n && substr(s,i,1)!="\""){ tok=tok substr(s,i,1); i++ }
+        if(i<=n) i++;
+      } else {
+        while(i<=n && substr(s,i,1)!=" "){ tok=tok substr(s,i,1); i++ }
+      }
+      eq=index(tok,"=");
+      if(eq>1){
+        k=toupper(substr(tok,1,eq-1));
+        if(k ~ /^(TRUSTED_PROXIES|GIN_TRUSTED_PROXIES|FORWARDED_ALLOW_IPS|REAL_IP_TRUSTED_PROXIES|X_FORWARDED_TRUSTED_PROXIES|TRUST_PROXY)$/) print "TP_ENV=" tok;
+      }
+    }
+  }' | head -n 10
+  for ef in $(sns_low 2 systemctl show "$TP_SVC" -p EnvironmentFiles --value | awk '{for(i=1;i<=NF;i++){f=$i; sub(/^-/,"",f); if(f ~ /^\//) print f}}' | head -n 4); do
+    [ -r "$ef" ] || continue
+    sns_low 2 awk -F= '!/^[[:space:]]*#/ {k=$1; gsub(/^[[:space:]]+|[[:space:]]+$/,"",k); if(toupper(k) ~ /^(TRUSTED_PROXIES|GIN_TRUSTED_PROXIES|FORWARDED_ALLOW_IPS|REAL_IP_TRUSTED_PROXIES|X_FORWARDED_TRUSTED_PROXIES|TRUST_PROXY)$/){v=substr($0,index($0,"=")+1); gsub(/^[[:space:]"]+|[[:space:]"]+$/,"",v); print "TP_ENV=" k "=" v}}' "$ef" | head -n 6
+  done
+fi
+if command -v ip >/dev/null 2>&1; then
+  sns_low 2 ip -4 -o addr show | awk '$2 ~ /^(docker|br-)/ {print "TP_BR=" $4}' | head -n 12
+fi
+`, dom, cfgPath, proxyHint, ctrRef, svcRef)
+	return b.String()
+}
+
+// ParseAndEvaluateGatewaySection parses a standalone ===BIZ_SEC:GATEWAY=== stdout block (e.g., for NewAPI posture sweeps).
+func ParseAndEvaluateGatewaySection(
+	asset vault.BusinessAsset,
+	stdout string,
+	activeMutations []vault.ActiveMutationProbeResult,
+) (*vault.GatewayAuditResult, *vault.TrustedProxyAudit) {
+	var gwProxy string
+	gwParsed := false
+	var gwLines, btConfs, tpEnvLines, tpBridgeSubnets, tpCtrSubnets []string
+	tpChecked := false
+	inGW := false
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "===BIZ_SEC:") && strings.HasSuffix(line, "===") {
+			inGW = (line == "===BIZ_SEC:GATEWAY===")
+			continue
+		}
+		if strings.HasPrefix(line, "===") && strings.HasSuffix(line, "===") {
+			inGW = false
+			continue
+		}
+		if !inGW {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "GW_PROXY="):
+			gwProxy = strings.TrimPrefix(line, "GW_PROXY=")
+		case line == "GW_PARSED=1":
+			gwParsed = true
+		case strings.HasPrefix(line, "GW_LINE="):
+			gwLines = append(gwLines, strings.TrimPrefix(line, "GW_LINE="))
+		case strings.HasPrefix(line, "BT_CONF="):
+			btConfs = append(btConfs, strings.TrimPrefix(line, "BT_CONF="))
+		case line == "TP_CHECKED=1":
+			tpChecked = true
+		case strings.HasPrefix(line, "TP_ENV="):
+			tpEnvLines = append(tpEnvLines, strings.TrimPrefix(line, "TP_ENV="))
+		case strings.HasPrefix(line, "TP_BR="):
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(strings.TrimPrefix(line, "TP_BR="))); err == nil {
+				cidr := pfx.Masked().String()
+				if !slices.Contains(tpBridgeSubnets, cidr) {
+					tpBridgeSubnets = append(tpBridgeSubnets, cidr)
+				}
+			}
+		case strings.HasPrefix(line, "TP_CTR_BR="):
+			if pfx, err := netip.ParsePrefix(strings.TrimSpace(strings.TrimPrefix(line, "TP_CTR_BR="))); err == nil {
+				cidr := pfx.Masked().String()
+				if !slices.Contains(tpCtrSubnets, cidr) {
+					tpCtrSubnets = append(tpCtrSubnets, cidr)
+				}
+			}
+		}
+	}
+	gw := analyzeGatewayConfig(asset, gwProxy, gwParsed, gwLines, btConfs, activeMutations)
+	if gw == nil && (tpChecked || len(tpEnvLines) > 0) {
+		gw = &vault.GatewayAuditResult{
+			Checked:   true,
+			ProxyType: fallbackString(gwProxy, asset.ReverseProxyType),
+		}
+	}
+	var tpAud *vault.TrustedProxyAudit
+	if gw != nil && (tpChecked || len(tpEnvLines) > 0) {
+		effectiveBridges := tpBridgeSubnets
+		if len(tpCtrSubnets) > 0 {
+			effectiveBridges = tpCtrSubnets
+		}
+		tpAud = analyzeTrustedProxies(asset, gw, tpChecked, tpEnvLines, effectiveBridges)
+		gw.TrustedProxyAudit = tpAud
+	}
+	return gw, tpAud
+}
+
+func stripInlineHashComment(line string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if ch == '\\' && i+1 < len(line) {
+			i++
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+		} else if ch == '"' && !inSingle {
+			inDouble = !inDouble
+		} else if ch == '#' && !inSingle && !inDouble {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return strings.TrimSpace(line)
+}
+
 // sliceNginxConfigForDomains isolates server { ... } blocks matching any of the asset's registered domains
 // while retaining http-level inherited directives and separately detecting the global 443 default_server blackhole.
 func sliceNginxConfigForDomains(lines []string, domains []string) (scoped []string, matchedNames []string, hasGlobal443Blackhole bool, sliced bool) {
@@ -1795,12 +1957,15 @@ func sliceNginxConfigForDomains(lines []string, domains []string) (scoped []stri
 	var cur *serverBlock
 
 	for _, line := range lines {
-		trim := strings.TrimSpace(line)
+		trim := stripInlineHashComment(line)
+		if trim == "" {
+			continue
+		}
 		low := strings.ToLower(trim)
 		openBraces := strings.Count(trim, "{")
 		closeBraces := strings.Count(trim, "}")
 
-		if !inServer && (strings.HasPrefix(low, "server {") || low == "server{" || (strings.HasPrefix(low, "server ") && strings.Contains(low, "{"))) {
+		if !inServer && (low == "server{" || strings.HasPrefix(low, "server{") || strings.HasPrefix(low, "server {") || (strings.HasPrefix(low, "server ") && strings.Contains(low, "{"))) {
 			inServer = true
 			depth = openBraces - closeBraces
 			cur = &serverBlock{lines: []string{trim}}
@@ -1816,9 +1981,9 @@ func sliceNginxConfigForDomains(lines []string, domains []string) (scoped []stri
 		if inServer && cur != nil {
 			cur.lines = append(cur.lines, trim)
 			if strings.HasPrefix(low, "server_name ") || strings.HasPrefix(low, "server_name\t") {
-				rest := strings.TrimRight(trim[len("server_name"):], "; ")
+				rest := strings.TrimRight(strings.TrimSpace(trim[len("server_name"):]), "; ")
 				for _, tok := range strings.Fields(rest) {
-					sn := strings.ToLower(strings.Trim(tok, `"'`))
+					sn := strings.ToLower(strings.Trim(strings.TrimRight(tok, ";"), `"'`))
 					if sn != "" && sn != "_" {
 						cur.names = append(cur.names, sn)
 					}
@@ -1888,6 +2053,15 @@ func nginxServerNameMatches(serverName, domain string) bool {
 	if sn == d {
 		return true
 	}
+	if strings.HasPrefix(sn, "~*") || strings.HasPrefix(sn, "~") {
+		pat := strings.TrimPrefix(strings.TrimPrefix(sn, "~*"), "~")
+		if len(pat) > 0 && len(pat) <= 128 {
+			if re, err := regexp.Compile("(?i)" + pat); err == nil && re.MatchString(d) {
+				return true
+			}
+		}
+		return false
+	}
 	if strings.HasPrefix(sn, "*.") {
 		suffix := strings.TrimPrefix(sn, "*")
 		return strings.HasSuffix(d, suffix) && len(d) > len(suffix)
@@ -1898,7 +2072,8 @@ func nginxServerNameMatches(serverName, domain string) bool {
 	return false
 }
 
-// sliceCaddyfileForDomains extracts site blocks in a Caddyfile whose header matches one of the asset's domains.
+// sliceCaddyfileForDomains extracts site blocks in a Caddyfile whose header matches one of the asset's domains,
+// preserving global options and imported reusable (snippet) blocks.
 func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []string, bool) {
 	if len(lines) == 0 || len(domains) == 0 {
 		return lines, nil, false
@@ -1910,22 +2085,33 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 		}
 	}
 	var globalLines, outLines, matchedNames []string
+	snippets := make(map[string][]string)
 	inBlock := false
 	inGlobal := false
+	curSnippet := ""
 	blockMatched := false
 	depth := 0
 	for _, line := range lines {
-		trim := strings.TrimSpace(line)
+		trim := stripInlineHashComment(line)
+		if trim == "" {
+			continue
+		}
 		openB := strings.Count(trim, "{")
 		closeB := strings.Count(trim, "}")
 		if !inBlock && openB > 0 {
 			header := strings.TrimSpace(strings.TrimSuffix(trim, "{"))
 			inBlock = true
 			depth = openB - closeB
+			curSnippet = ""
 			if header == "" {
 				inGlobal = true
 				blockMatched = false
 				globalLines = append(globalLines, trim)
+			} else if strings.HasPrefix(header, "(") && strings.HasSuffix(header, ")") {
+				inGlobal = false
+				blockMatched = false
+				curSnippet = strings.TrimSpace(header[1 : len(header)-1])
+				snippets[curSnippet] = append(snippets[curSnippet], trim)
 			} else {
 				inGlobal = false
 				blockMatched = false
@@ -1950,6 +2136,7 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 			if depth <= 0 {
 				inBlock = false
 				inGlobal = false
+				curSnippet = ""
 				blockMatched = false
 			}
 			continue
@@ -1957,6 +2144,8 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 		if inBlock {
 			if inGlobal {
 				globalLines = append(globalLines, trim)
+			} else if curSnippet != "" {
+				snippets[curSnippet] = append(snippets[curSnippet], trim)
 			} else if blockMatched {
 				outLines = append(outLines, trim)
 			}
@@ -1964,6 +2153,7 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 			if depth <= 0 {
 				inBlock = false
 				inGlobal = false
+				curSnippet = ""
 				blockMatched = false
 			}
 		}
@@ -1971,7 +2161,18 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 	if len(outLines) == 0 {
 		return lines, nil, false
 	}
-	return append(globalLines, outLines...), matchedNames, true
+	var expanded []string
+	expanded = append(expanded, globalLines...)
+	for _, l := range outLines {
+		expanded = append(expanded, l)
+		fields := strings.Fields(l)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "import") {
+			if snip, ok := snippets[fields[1]]; ok {
+				expanded = append(expanded, snip...)
+			}
+		}
+	}
+	return expanded, matchedNames, true
 }
 
 func analyzeTraefikGateway(res *vault.GatewayAuditResult, lines []string, joined string) {
@@ -1980,24 +2181,43 @@ func analyzeTraefikGateway(res *vault.GatewayAuditResult, lines []string, joined
 		res.WeakTLSConfig = append(res.WeakTLSConfig, "Traefik TLS minVersion 允许过时的 TLS 1.0/1.1")
 		res.Issues = append(res.Issues, "Traefik TLS minVersion 允许过时的 TLS 1.0/1.1")
 	}
-	// 2. forwardedHeaders.insecure: true -> XFF spoofing risk
+	// 2. forwardedHeaders.insecure: true -> XFF spoofing risk; 3. api.insecure: true -> Dashboard exposed
 	inFwd := false
+	inAPI := false
+	apiInsecure := false
 	for _, l := range lines {
-		low := strings.ToLower(strings.TrimSpace(l))
+		low := strings.ToLower(stripInlineHashComment(l))
+		if low == "" {
+			continue
+		}
+		if strings.HasPrefix(low, "[") && strings.HasSuffix(low, "]") {
+			inFwd = strings.Contains(low, "forwardedheaders")
+			inAPI = low == "[api]" || strings.HasSuffix(low, ".api]")
+			continue
+		}
 		if strings.Contains(low, "forwardedheaders") {
 			inFwd = true
-		} else if strings.HasSuffix(low, ":") && !strings.HasPrefix(low, "insecure") && !strings.HasPrefix(low, "trustedips") && !strings.HasPrefix(low, "-") {
+			inAPI = false
+		} else if low == "api:" {
+			inAPI = true
 			inFwd = false
+		} else if strings.HasSuffix(low, ":") && !strings.HasPrefix(low, "insecure") && !strings.HasPrefix(low, "trustedips") && !strings.HasPrefix(low, "dashboard") && !strings.HasPrefix(low, "debug") && !strings.HasPrefix(low, "-") {
+			inFwd = false
+			inAPI = false
 		}
-		if (inFwd && (strings.Contains(low, "insecure: true") || strings.Contains(low, "insecure = true"))) ||
-			strings.Contains(low, "forwardedheaders.insecure=true") {
-			res.XFFAppendRisk = true
-			res.Issues = append(res.Issues, "Traefik 开启 forwardedHeaders.insecure=true，允许任意公网客户端伪造 X-Forwarded-For")
-			break
+		isInsecureTrue := strings.Contains(low, "insecure: true") || strings.Contains(low, "insecure = true")
+		if (inFwd && isInsecureTrue) || strings.Contains(low, "forwardedheaders.insecure=true") {
+			if !res.XFFAppendRisk {
+				res.XFFAppendRisk = true
+				res.Issues = append(res.Issues, "Traefik 开启 forwardedHeaders.insecure=true，允许任意公网客户端伪造 X-Forwarded-For")
+			}
+		}
+		if (inAPI && isInsecureTrue) || strings.Contains(low, "api.insecure=true") {
+			apiInsecure = true
 		}
 	}
-	// 3. api.insecure: true -> Dashboard exposed
-	if strings.Contains(joined, "api:") && strings.Contains(joined, "insecure: true") && !res.XFFAppendRisk {
+	if apiInsecure {
+		res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, "traefik-api-insecure")
 		res.Issues = append(res.Issues, "Traefik 配置包含 api.insecure=true，可能将管理仪表盘直接暴露在非鉴权端口")
 	}
 	// 4. RateLimit middleware detection
@@ -2009,19 +2229,23 @@ func analyzeTraefikGateway(res *vault.GatewayAuditResult, lines []string, joined
 }
 
 func analyzeCaddyGateway(res *vault.GatewayAuditResult, asset vault.BusinessAsset, lines []string, joined string) {
-	// 1. Weak TLS protocols in Caddyfile (`protocols tls1.0 tls1.1 ...`)
+	// 1. Weak TLS protocols in Caddyfile (handles multi-line and inline `tls { protocols tls1.0 ... }`)
 	for _, l := range lines {
-		low := strings.ToLower(strings.TrimSpace(l))
-		if strings.HasPrefix(low, "protocols ") && (strings.Contains(low, "tls1.0") || strings.Contains(low, "tls1.1")) {
+		low := strings.ToLower(stripInlineHashComment(l))
+		if strings.Contains(low, "protocols") && (strings.Contains(low, "tls1.0") || strings.Contains(low, "tls1.1")) {
 			res.WeakTLSConfig = append(res.WeakTLSConfig, "Caddyfile protocols 包含过时的 tls1.0 / tls1.1")
 			res.Issues = append(res.Issues, "Caddyfile protocols 包含过时的 tls1.0 / tls1.1")
 			break
 		}
 	}
-	// 2. XFF / trusted_proxies wildcard risk in Caddyfile
-	if strings.Contains(joined, "trusted_proxies") && (strings.Contains(joined, "0.0.0.0/0") || strings.Contains(joined, "::/0")) {
-		res.XFFAppendRisk = true
-		res.Issues = append(res.Issues, "Caddyfile trusted_proxies 配置了 0.0.0.0/0 或 ::/0，允许任意公网伪造 X-Forwarded-For")
+	// 2. XFF / trusted_proxies wildcard risk in Caddyfile (check on trusted_proxies directive line itself)
+	for _, l := range lines {
+		low := strings.ToLower(stripInlineHashComment(l))
+		if strings.Contains(low, "trusted_proxies") && (strings.Contains(low, "0.0.0.0/0") || strings.Contains(low, "::/0")) {
+			res.XFFAppendRisk = true
+			res.Issues = append(res.Issues, "Caddyfile trusted_proxies 配置了 0.0.0.0/0 或 ::/0，允许任意公网伪造 X-Forwarded-For")
+			break
+		}
 	}
 	// 3. Rate limit detection
 	res.RateLimitDetected = strings.Contains(joined, "rate_limit")
@@ -2086,6 +2310,12 @@ func analyzeTrustedProxies(
 				if low == "loopback" {
 					if p, err := netip.ParsePrefix("127.0.0.1/32"); err == nil {
 						parsedPrefixes = append(parsedPrefixes, p)
+					}
+				} else if low == "uniquelocal" {
+					for _, priv := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+						if p, err := netip.ParsePrefix(priv); err == nil {
+							parsedPrefixes = append(parsedPrefixes, p)
+						}
 					}
 				}
 				continue

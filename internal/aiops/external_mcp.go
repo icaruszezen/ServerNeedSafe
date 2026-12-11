@@ -57,6 +57,7 @@ type ExternalChangePlanInput struct {
 	BusinessAssetIDs    []string
 	BusinessEventIDs    []string
 	AttackChainIDs      []string
+	AllowedServerIDs    []string
 	AutoVerifyAfterExec *bool
 	AutoResolveOnPass   bool
 	Steps               []ExternalApprovalStepInput
@@ -298,6 +299,16 @@ func (s *Service) CreateExternalChangePlan(ctx context.Context, in ExternalChang
 		planReason = steps[0].Reason
 	}
 
+	cleanIDs := func(in []string) []string {
+		var out []string
+		for _, raw := range in {
+			if t := strings.TrimSpace(raw); t != "" && !slices.Contains(out, t) {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+
 	ap := vault.ExternalApproval{
 		ID:                  uuid.NewString(),
 		Title:               planTitle,
@@ -307,9 +318,10 @@ func (s *Service) CreateExternalChangePlan(ctx context.Context, in ExternalChang
 		ClientName:          clientName,
 		ToolName:            "change_plan",
 		Reason:              planReason,
-		BusinessAssetIDs:    slices.Clone(in.BusinessAssetIDs),
-		BusinessEventIDs:    slices.Clone(in.BusinessEventIDs),
-		AttackChainIDs:      slices.Clone(in.AttackChainIDs),
+		BusinessAssetIDs:    cleanIDs(in.BusinessAssetIDs),
+		BusinessEventIDs:    cleanIDs(in.BusinessEventIDs),
+		AttackChainIDs:      cleanIDs(in.AttackChainIDs),
+		AllowedServerIDs:    cleanIDs(in.AllowedServerIDs),
 		AutoVerifyAfterExec: in.AutoVerifyAfterExec,
 		AutoResolveOnPass:   in.AutoResolveOnPass,
 		Steps:               steps,
@@ -862,7 +874,7 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 	s.notifyPersist()
 
 	// Trigger optional post-remediation Positive+Negative Dual Verification asynchronously after successful plan execution!
-	if finalAP.Status == "completed" && (finalAP.AutoVerifyAfterExec == nil || *finalAP.AutoVerifyAfterExec) {
+	if finalAP.Status == "completed" && !s.isExternalExecClosing() && (finalAP.AutoVerifyAfterExec == nil || *finalAP.AutoVerifyAfterExec) {
 		s.mu.Lock()
 		postHook := s.approvalPostExecHook
 		s.mu.Unlock()
@@ -870,17 +882,23 @@ func (s *Service) runExternalApprovalPlan(runCtx context.Context, cancel context
 			s.extExecWG.Add(1)
 			go func(completedAP vault.ExternalApproval) {
 				defer s.extExecWG.Done()
+				if s.isExternalExecClosing() {
+					return
+				}
 				vCtx, vCancel := context.WithTimeout(s.baseCtx, 45*time.Second)
 				defer vCancel()
-				if rep := postHook(vCtx, completedAP); rep != nil {
-					_, _ = s.AttachApprovalDualVerification(completedAP.ID, rep)
+				rep := postHook(vCtx, completedAP)
+				if rep == nil || vCtx.Err() != nil || s.isExternalExecClosing() {
+					return
 				}
+				_, _ = s.AttachApprovalDualVerification(completedAP.ID, rep)
 			}(finalAP)
 		}
 	}
 }
 
-// AttachApprovalDualVerification stores a DualVerificationReport onto an existing ExternalApproval safely.
+// AttachApprovalDualVerification stores a DualVerificationReport onto an executed ExternalApproval safely,
+// rejecting unexecuted/rejected approvals and preventing older async runs from overwriting newer reports.
 func (s *Service) AttachApprovalDualVerification(approvalID string, report *vault.DualVerificationReport) (*vault.ExternalApproval, error) {
 	if !s.store.IsReady() {
 		return nil, vault.ErrVaultLocked
@@ -892,7 +910,16 @@ func (s *Service) AttachApprovalDualVerification(approvalID string, report *vaul
 		unlock()
 		return nil, err
 	}
+	if !vault.IsExternalApprovalVerifiable(ap.Status) {
+		unlock()
+		return nil, fmt.Errorf("%w: 审批单当前状态为 %s，仅已完成或部分完成的审批单可挂载修复后双复验报告", vault.ErrInvalidInput, ap.Status)
+	}
 	if report != nil {
+		// Prevent a slower/older async verification from overwriting a newer manual or subsequent report.
+		if ap.DualVerification != nil && !ap.DualVerification.CompletedAt.IsZero() && !report.CompletedAt.IsZero() && report.CompletedAt.Before(ap.DualVerification.CompletedAt) {
+			unlock()
+			return ap, nil
+		}
 		cp := *report
 		ap.DualVerification = &cp
 	}

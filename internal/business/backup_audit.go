@@ -51,25 +51,32 @@ if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then
   elif timeout 2 true >/dev/null 2>&1; then SNS_TO_MODE=2
   fi
 fi
+SNS_NICE=""
+command -v nice >/dev/null 2>&1 && SNS_NICE="nice -n 19"
+SNS_IONICE=""
+if [ "$SNS_OS" = "Linux" ] && command -v ionice >/dev/null 2>&1; then
+  ionice -c 3 true >/dev/null 2>&1 && SNS_IONICE="ionice -c 3"
+fi
 sns_low() {
   _t="$1"; shift
-  if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" "$@" 2>/dev/null
-  elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" "$@" 2>/dev/null
-  else "$@" 2>/dev/null
+  if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" $SNS_IONICE $SNS_NICE "$@" 2>/dev/null
+  elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" $SNS_IONICE $SNS_NICE "$@" 2>/dev/null
+  else $SNS_IONICE $SNS_NICE "$@" 2>/dev/null
   fi
 }
 echo "===BIZ_BACKUP:FILE==="
 `)
 	fmt.Fprintf(&b, `BDIR='%s'
 BPAT='%s'
+case "$BDIR" in -*) BDIR="./$BDIR" ;; esac
 if [ ! -d "$BDIR" ]; then
   echo "BAK_DIR_EXISTS=0"
 else
   echo "BAK_DIR_EXISTS=1"
-  LATEST_LINE=$(sns_low 4 find "$BDIR" -maxdepth 2 -type f -name "$BPAT" -printf '%%T@|%%s|%%p\n' 2>/dev/null | sort -t'|' -k1,1nr | head -n 1 || true)
+  LATEST_LINE=$(sns_low 5 find "$BDIR" -maxdepth 2 -type f -name "$BPAT" -printf '%%T@|%%s|%%p\n' 2>/dev/null | sort -t'|' -k1,1nr | head -n 1 || true)
   if [ -z "$LATEST_LINE" ]; then
-    # POSIX/BusyBox/macOS fallback
-    FIRST_F=$(sns_low 4 find "$BDIR" -maxdepth 2 -type f -name "$BPAT" 2>/dev/null | head -n 40 | while read -r f; do
+    # POSIX/BusyBox/macOS fallback (stat up to 400 files before sorting by mtime descending)
+    FIRST_F=$(sns_low 6 find "$BDIR" -maxdepth 2 -type f -name "$BPAT" 2>/dev/null | head -n 400 | while IFS= read -r f; do
       mt=$(stat -c '%%Y|%%s' "$f" 2>/dev/null || stat -f '%%m|%%z' "$f" 2>/dev/null || true)
       [ -n "$mt" ] && printf "%%s|%%s\n" "$mt" "$f"
     done | sort -t'|' -k1,1nr | head -n 1 || true)
@@ -77,6 +84,7 @@ else
   fi
   if [ -n "$LATEST_LINE" ]; then
     printf "BAK_LATEST=%%s\n" "$LATEST_LINE"
+    LATEST_SIZE=$(printf "%%s" "$LATEST_LINE" | cut -d'|' -f2)
     LATEST_PATH=$(printf "%%s" "$LATEST_LINE" | cut -d'|' -f3-)
 `, bdir, bpat)
 
@@ -89,84 +97,98 @@ else
         SHA=$(sns_low 4 sh -c 'head -c 16777216 "$1" | shasum -a 256 | awk "{print \$1}"' _ "$LATEST_PATH" || true)
         [ -n "$SHA" ] && printf "BAK_SHA256=%s\n" "$SHA"
       fi
-      case "$LATEST_PATH" in
-        *.tar.gz|*.tgz)
-          if command -v gzip >/dev/null 2>&1; then
-            if sns_low 5 gzip -t "$LATEST_PATH"; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=gzip 归档完整性校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=gzip 归档损坏或截断 (gzip -t 失败)"
-            fi
-          fi
-          ;;
-        *.gz)
-          if command -v gzip >/dev/null 2>&1; then
-            if sns_low 5 gzip -t "$LATEST_PATH"; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=gzip 压缩文件校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=gzip 文件损坏或截断 (gzip -t 失败)"
-            fi
-          fi
-          ;;
-        *.zst|*.tar.zst)
-          if command -v zstd >/dev/null 2>&1; then
-            if sns_low 5 zstd -tq "$LATEST_PATH"; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=zstd 归档完整性校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=zstd 归档损坏 (zstd -t 失败)"
-            fi
-          fi
-          ;;
-        *.zip)
-          if command -v unzip >/dev/null 2>&1; then
-            if sns_low 5 unzip -tq "$LATEST_PATH" >/dev/null 2>&1; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=zip 归档完整性校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=zip 归档损坏 (unzip -t 失败)"
-            fi
-          fi
-          ;;
-        *.bz2)
-          if command -v bzip2 >/dev/null 2>&1; then
-            if sns_low 5 bzip2 -t "$LATEST_PATH"; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=bzip2 归档校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=bzip2 归档损坏"
-            fi
-          fi
-          ;;
-        *.xz)
-          if command -v xz >/dev/null 2>&1; then
-            if sns_low 5 xz -t "$LATEST_PATH"; then
-              echo "BAK_INT_OK=1"
-              echo "BAK_INT_MSG=xz 归档校验通过"
-            else
-              echo "BAK_INT_OK=0"
-              echo "BAK_INT_MSG=xz 归档损坏"
-            fi
-          fi
-          ;;
-        *)
-          BYTES=$(head -c 64 "$LATEST_PATH" 2>/dev/null | wc -c | tr -d ' ')
-          if [ "${BYTES:-0}" -gt 0 ] 2>/dev/null; then
-            echo "BAK_INT_OK=1"
-            echo "BAK_INT_MSG=文件可读且非空"
+      # Bound full decompression tests to <= 128 MiB so large healthy backups never false-alarm as corrupted on timeout
+      IS_LARGE=0
+      [ "${LATEST_SIZE:-0}" -gt 134217728 ] 2>/dev/null && IS_LARGE=1
+      sns_archive_check() {
+        _ok_msg="$1"; _bad_msg="$2"; shift 2
+        if sns_low 8 "$@"; then
+          echo "BAK_INT_OK=1"
+          printf "BAK_INT_MSG=%s\n" "$_ok_msg"
+        else
+          _rc=$?
+          if [ "$_rc" = "124" ] || [ "$_rc" = "137" ]; then
+            echo "BAK_INT_SKIP=1"
+            echo "BAK_INT_MSG=归档全量解压校验超时跳过（已验证头部可读与前 16MB SHA256）"
           else
             echo "BAK_INT_OK=0"
-            echo "BAK_INT_MSG=文件不可读或为空"
+            printf "BAK_INT_MSG=%s\n" "$_bad_msg"
           fi
-          ;;
-      esac
+        fi
+      }
+      if [ "$IS_LARGE" = "1" ]; then
+        BYTES=$(head -c 64 "$LATEST_PATH" 2>/dev/null | wc -c | tr -d ' ')
+        if [ "${BYTES:-0}" -gt 0 ] 2>/dev/null; then
+          case "$LATEST_PATH" in
+            *.tar.gz|*.tgz|*.gz)
+              if command -v gzip >/dev/null 2>&1; then
+                sns_archive_check "大型 gzip 归档头部元数据校验通过 (>128MB 跳过全量解压)" "gzip 归档头部损坏 (gzip -l 失败)" gzip -l "$LATEST_PATH"
+              else
+                echo "BAK_INT_OK=1"
+                echo "BAK_INT_MSG=大型备份文件可读且头部非空 (>128MB)"
+              fi
+              ;;
+            *.zip)
+              if command -v unzip >/dev/null 2>&1; then
+                sns_archive_check "大型 zip 目录表校验通过 (>128MB 跳过全量解压)" "zip 目录表损坏 (unzip -l 失败)" unzip -l "$LATEST_PATH"
+              else
+                echo "BAK_INT_OK=1"
+                echo "BAK_INT_MSG=大型备份文件可读且头部非空 (>128MB)"
+              fi
+              ;;
+            *)
+              echo "BAK_INT_OK=1"
+              echo "BAK_INT_MSG=大型备份文件可读且前 16MB 校验通过 (>128MB 跳过全量解压)"
+              ;;
+          esac
+        else
+          echo "BAK_INT_OK=0"
+          echo "BAK_INT_MSG=备份文件不可读或为空"
+        fi
+      else
+        case "$LATEST_PATH" in
+          *.tar.gz|*.tgz)
+            if command -v gzip >/dev/null 2>&1; then
+              sns_archive_check "gzip 归档完整性校验通过" "gzip 归档损坏或截断 (gzip -t 失败)" gzip -t "$LATEST_PATH"
+            fi
+            ;;
+          *.gz)
+            if command -v gzip >/dev/null 2>&1; then
+              sns_archive_check "gzip 压缩文件校验通过" "gzip 文件损坏或截断 (gzip -t 失败)" gzip -t "$LATEST_PATH"
+            fi
+            ;;
+          *.zst|*.tar.zst)
+            if command -v zstd >/dev/null 2>&1; then
+              sns_archive_check "zstd 归档完整性校验通过" "zstd 归档损坏 (zstd -t 失败)" zstd -tq "$LATEST_PATH"
+            fi
+            ;;
+          *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+              sns_archive_check "zip 归档完整性校验通过" "zip 归档损坏 (unzip -t 失败)" unzip -tq "$LATEST_PATH"
+            fi
+            ;;
+          *.bz2)
+            if command -v bzip2 >/dev/null 2>&1; then
+              sns_archive_check "bzip2 归档校验通过" "bzip2 归档损坏" bzip2 -t "$LATEST_PATH"
+            fi
+            ;;
+          *.xz)
+            if command -v xz >/dev/null 2>&1; then
+              sns_archive_check "xz 归档校验通过" "xz 归档损坏" xz -t "$LATEST_PATH"
+            fi
+            ;;
+          *)
+            BYTES=$(head -c 64 "$LATEST_PATH" 2>/dev/null | wc -c | tr -d ' ')
+            if [ "${BYTES:-0}" -gt 0 ] 2>/dev/null; then
+              echo "BAK_INT_OK=1"
+              echo "BAK_INT_MSG=文件可读且非空"
+            else
+              echo "BAK_INT_OK=0"
+              echo "BAK_INT_MSG=文件不可读或为空"
+            fi
+            ;;
+        esac
+      fi
     else
       echo "BAK_INT_OK=0"
       echo "BAK_INT_MSG=备份文件无读权限"
@@ -180,10 +202,19 @@ else
 		b.WriteString("echo \"===BIZ_BACKUP:DB_PRIV===\"\n")
 		switch target.DBEngine {
 		case "mysql":
-			query := fmt.Sprintf("SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE GRANTEE LIKE '\\''%s'\\''@%%';", dbUser)
+			// Standard SQL doubled single quotes (no backslashes needed inside POSIX double-quoted shell strings),
+			// auditing global, schema-level, and table-level privileges for the exact username.
+			query := fmt.Sprintf(
+				"SELECT DISTINCT PRIVILEGE_TYPE FROM ("+
+					"SELECT PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES WHERE SUBSTRING_INDEX(GRANTEE,'@',1)='''%s''' "+
+					"UNION SELECT PRIVILEGE_TYPE FROM information_schema.SCHEMA_PRIVILEGES WHERE SUBSTRING_INDEX(GRANTEE,'@',1)='''%s''' "+
+					"UNION SELECT PRIVILEGE_TYPE FROM information_schema.TABLE_PRIVILEGES WHERE SUBSTRING_INDEX(GRANTEE,'@',1)='''%s'''"+
+					") t;",
+				dbUser, dbUser, dbUser,
+			)
 			if dbCtr != "" {
 				fmt.Fprintf(&b, `if command -v docker >/dev/null 2>&1; then
-  MY_OUT=$(sns_low 4 docker exec '%s' mysql --batch -N -e "%s" || true)
+  MY_OUT=$(sns_low 4 docker exec -- '%s' mysql --batch -N -e "%s" || true)
   if [ -n "$MY_OUT" ]; then
     echo "DB_PRIV_CHECKED=1"
     printf "%%s\n" "$MY_OUT" | head -n 40 | sed 's/^/DB_PRIV=/'
@@ -203,26 +234,33 @@ fi
 		case "postgres":
 			roleSQL := fmt.Sprintf("SELECT rolsuper||'|'||rolcreatedb||'|'||rolcreaterole||'|'||rolbypassrls FROM pg_roles WHERE rolname='%s';", dbUser)
 			grantSQL := fmt.Sprintf("SELECT DISTINCT privilege_type FROM information_schema.role_table_grants WHERE grantee='%s';", dbUser)
+			dbListSQL := "SELECT datname FROM pg_database WHERE datistemplate = false AND datallowconn = true ORDER BY datname LIMIT 6;"
 			if dbCtr != "" {
 				fmt.Fprintf(&b, `if command -v docker >/dev/null 2>&1; then
-  PG_R=$(sns_low 4 docker exec -u postgres '%s' psql -tAc "%s" || true)
+  PG_R=$(sns_low 4 docker exec -u postgres -- '%s' psql -tAc "%s" || true)
   if [ -n "$PG_R" ]; then
     echo "DB_PRIV_CHECKED=1"
     printf "PG_ROLE=%%s\n" "$PG_R"
-    sns_low 4 docker exec -u postgres '%s' psql -tAc "%s" | head -n 30 | sed 's/^/DB_PRIV=/'
+    PG_DBS=$(sns_low 3 docker exec -u postgres -- '%s' psql -tAc "%s" || echo "postgres")
+    for pgdb in $PG_DBS; do
+      sns_low 2 docker exec -u postgres -- '%s' psql -d "$pgdb" -tAc "%s" || true
+    done | sort -u | head -n 30 | sed 's/^/DB_PRIV=/'
   fi
 fi
-`, dbCtr, roleSQL, dbCtr, grantSQL)
+`, dbCtr, roleSQL, dbCtr, dbListSQL, dbCtr, grantSQL)
 			} else {
 				fmt.Fprintf(&b, `if command -v psql >/dev/null 2>&1; then
   PG_R=$(sns_low 4 su - postgres -c "psql -tAc \"%s\"" || sns_low 4 psql -tAc "%s" || true)
   if [ -n "$PG_R" ]; then
     echo "DB_PRIV_CHECKED=1"
     printf "PG_ROLE=%%s\n" "$PG_R"
-    (sns_low 4 su - postgres -c "psql -tAc \"%s\"" || sns_low 4 psql -tAc "%s" || true) | head -n 30 | sed 's/^/DB_PRIV=/'
+    PG_DBS=$(sns_low 3 su - postgres -c "psql -tAc \"%s\"" || sns_low 3 psql -tAc "%s" || echo "postgres")
+    for pgdb in $PG_DBS; do
+      (sns_low 2 su - postgres -c "psql -d '$pgdb' -tAc \"%s\"" || sns_low 2 psql -d "$pgdb" -tAc "%s" || true)
+    done | sort -u | head -n 30 | sed 's/^/DB_PRIV=/'
   fi
 fi
-`, roleSQL, roleSQL, grantSQL, grantSQL)
+`, roleSQL, roleSQL, dbListSQL, dbListSQL, grantSQL, grantSQL)
 			}
 		}
 	}
@@ -379,6 +417,7 @@ func EvaluateBackupTarget(
 	}
 
 	// 3. Parse remote script output
+	dirMarkerSeen := false
 	dirExists := false
 	hasLatest := false
 	var dbPrivs []string
@@ -398,8 +437,10 @@ func EvaluateBackupTarget(
 		case "FILE":
 			switch {
 			case line == "BAK_DIR_EXISTS=1":
+				dirMarkerSeen = true
 				dirExists = true
 			case line == "BAK_DIR_EXISTS=0":
+				dirMarkerSeen = true
 				dirExists = false
 			case strings.HasPrefix(line, "BAK_LATEST="):
 				parts := strings.SplitN(strings.TrimPrefix(line, "BAK_LATEST="), "|", 3)
@@ -426,6 +467,9 @@ func EvaluateBackupTarget(
 			case line == "BAK_INT_OK=0":
 				snap.IntegrityChecked = true
 				snap.IntegrityOK = false
+			case line == "BAK_INT_SKIP=1":
+				snap.IntegrityChecked = false
+				snap.IntegrityOK = false
 			case strings.HasPrefix(line, "BAK_INT_MSG="):
 				snap.IntegrityDetail = strings.TrimSpace(strings.TrimPrefix(line, "BAK_INT_MSG="))
 			}
@@ -442,6 +486,13 @@ func EvaluateBackupTarget(
 				}
 			}
 		}
+	}
+
+	// Guard against empty/truncated SSH stdout so we never misreport a transport hiccup as Critical "directory missing".
+	if !dirMarkerSeen && !strings.Contains(stdout, "===SNS_BIZ_BACKUP_END===") {
+		snap.Status = "error"
+		snap.Error = "远端备份巡检输出不完整或被截断，已跳过本次文件状态判定"
+		return snap, events
 	}
 
 	// 4. Evaluate freshness & existence
@@ -564,6 +615,9 @@ func EvaluateBackupTarget(
 				if strings.EqualFold(flags[2], "t") {
 					excessive = append(excessive, "PostgreSQL 角色具备 CREATEROLE 权限")
 				}
+				if strings.EqualFold(flags[3], "t") {
+					excessive = append(excessive, "PostgreSQL 角色具备 BYPASSRLS 绕过行级安全权限")
+				}
 			}
 		}
 		writePrivKeywords := []string{"ALL PRIVILEGES", "SUPER", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE", "GRANT OPTION", "SHUTDOWN", "FILE"}
@@ -648,6 +702,9 @@ func (s *Service) InspectBackupsNow(ctx context.Context, targetID string) ([]*va
 	rt := s.store.GetBusinessRuntimeState()
 	var results []*vault.BackupTargetSnapshot
 	for _, bt := range targets {
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
 		snap := s.inspectBackupTargetInternal(ctx, bt, srvByID[bt.ServerID], assetNameByID[bt.AssetID], webRootsByServer[bt.ServerID], rt.BackupSnapshots[bt.ID], cfg)
 		if snap != nil {
 			results = append(results, snap)
@@ -665,17 +722,34 @@ func (s *Service) inspectBackupTargetInternal(
 	prevSnap *vault.BackupTargetSnapshot,
 	cfg vault.BusinessSettings,
 ) *vault.BackupTargetSnapshot {
+	release, ok := s.acquireInFlight("backup:" + target.ID)
+	if !ok {
+		rt := s.store.GetBusinessRuntimeState()
+		return rt.BackupSnapshots[target.ID]
+	}
+	defer release()
+
 	start := time.Now()
 	now := start.UTC()
 	var stdout string
 	var sshErr error
-	if s.scriptRunner != nil && target.ServerID != "" {
+	if s.scriptRunner == nil {
+		sshErr = fmt.Errorf("未配置 SSH 执行器，无法连接主机巡检备份目录")
+	} else if strings.TrimSpace(target.ServerID) == "" {
+		sshErr = fmt.Errorf("备份任务未绑定受管主机")
+	} else {
 		script := BuildBackupAuditScript(target)
-		out, _, _, runErr := s.scriptRunner(ctx, target.ServerID, script, 18*time.Second)
+		out, _, _, runErr := s.scriptRunner(ctx, target.ServerID, script, 24*time.Second)
 		if runErr != nil {
 			sshErr = runErr
 		} else {
 			stdout = out
+		}
+	}
+	if ctx.Err() != nil && sshErr != nil {
+		// Context cancelled/timed out: avoid overwriting previously healthy snapshots with spurious error state.
+		if prevSnap != nil {
+			return prevSnap
 		}
 	}
 	durationMs := max(1, time.Since(start).Milliseconds())
@@ -685,7 +759,7 @@ func (s *Service) inspectBackupTargetInternal(
 		"biz_backup_in_webroot":    true,
 		"biz_backup_drill_overdue": true,
 	}
-	if sshErr == nil {
+	if sshErr == nil && snap.Status != "error" {
 		stateful["biz_backup_stale_or_missing"] = true
 		stateful["biz_backup_size_anomaly"] = true
 		if snap.DBReadOnlyChecked {

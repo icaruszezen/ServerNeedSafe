@@ -827,7 +827,33 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			IncludeActiveMutation *bool    `json:"include_active_mutation"`
 			AutoResolve           bool     `json:"auto_resolve"`
 		}
-		_ = json.Unmarshal(rawArgs, &args)
+		if len(strings.TrimSpace(string(rawArgs))) > 0 {
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				return "双复验参数 JSON 解析失败: " + err.Error(), true
+			}
+		}
+		approvalID := strings.TrimSpace(args.ApprovalID)
+		if c.token != nil && c.token.Scope == vault.MCPScopePatrolReadOnly {
+			if args.AutoResolve {
+				return "当前 MCP 令牌为只读巡检权限 (patrol_readonly)，不允许使用 auto_resolve 自动关闭事件与告警", true
+			}
+			if approvalID != "" {
+				return "当前 MCP 令牌为只读巡检权限 (patrol_readonly)，不允许向审批单挂载双复验报告", true
+			}
+		}
+		trimSlice := func(in []string) []string {
+			out := make([]string, 0, len(in))
+			for _, v := range in {
+				if t := strings.TrimSpace(v); t != "" {
+					out = append(out, t)
+				}
+			}
+			return out
+		}
+		args.ServerIDs = trimSlice(args.ServerIDs)
+		args.AssetIDs = trimSlice(args.AssetIDs)
+		args.EventIDs = trimSlice(args.EventIDs)
+		args.ChainIDs = trimSlice(args.ChainIDs)
 		for _, sid := range args.ServerIDs {
 			if !isServerAllowed(c.token, sid) {
 				return fmt.Sprintf("当前 MCP 令牌无权复验服务器 %s", sid), true
@@ -836,6 +862,21 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		for _, aid := range args.AssetIDs {
 			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
 				return fmt.Sprintf("当前 MCP 令牌无权复验业务资产 %s", aid), true
+			}
+		}
+		if approvalID != "" {
+			if s.ai == nil {
+				return "审批服务尚未就绪", true
+			}
+			ap, aErr := s.store.GetExternalApproval(approvalID)
+			if aErr != nil {
+				return "查询目标审批单失败: " + aErr.Error(), true
+			}
+			if !isApprovalAllowedByToken(c.token, *ap) {
+				return fmt.Sprintf("当前 MCP 令牌无权操作审批单 %s", approvalID), true
+			}
+			if !vault.IsExternalApprovalVerifiable(ap.Status) {
+				return fmt.Sprintf("审批单 %s 当前状态为 %s，仅已完成或部分完成的审批单可挂载修复后双复验报告", approvalID, ap.Status), true
 			}
 		}
 		incActive := true
@@ -848,7 +889,7 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		}
 		report, err := s.business.RunDualVerification(c.reqCtx, business.DualVerifyRequest{
 			TriggerSource:         "mcp",
-			ApprovalID:            strings.TrimSpace(args.ApprovalID),
+			ApprovalID:            approvalID,
 			AssetIDs:              args.AssetIDs,
 			ServerIDs:             args.ServerIDs,
 			EventIDs:              args.EventIDs,
@@ -861,10 +902,14 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "执行修复后双复验失败: " + err.Error(), true
 		}
-		if args.ApprovalID != "" && s.ai != nil {
-			_, _ = s.ai.AttachApprovalDualVerification(args.ApprovalID, report)
+		if approvalID != "" && s.ai != nil {
+			if _, aErr := s.ai.AttachApprovalDualVerification(approvalID, report); aErr != nil {
+				return "挂载审批单双复验报告失败: " + aErr.Error(), true
+			}
 		}
-		return mustMarshalPretty(report), false
+		vantageScope := s.buildVantageScope(c.token, nil)
+		sanitized := sanitizeDualVerificationForToken(*report, vantageScope)
+		return mustMarshalPretty(sanitized), false
 
 	case "run_business_preflight_gate":
 		if s.business == nil {
@@ -877,15 +922,23 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			Strict                bool     `json:"strict"`
 			IncludeActiveMutation bool     `json:"include_active_mutation"`
 		}
-		_ = json.Unmarshal(rawArgs, &args)
-		for _, sid := range args.ServerIDs {
-			if !isServerAllowed(c.token, sid) {
-				return fmt.Sprintf("当前 MCP 令牌无权检验服务器 %s", sid), true
+		if len(strings.TrimSpace(string(rawArgs))) > 0 {
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				return "上线前安全门禁参数 JSON 解析失败: " + err.Error(), true
 			}
 		}
-		for _, aid := range args.AssetIDs {
-			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
-				return fmt.Sprintf("当前 MCP 令牌无权检验业务资产 %s", aid), true
+		for i := range args.ServerIDs {
+			args.ServerIDs[i] = strings.TrimSpace(args.ServerIDs[i])
+			if args.ServerIDs[i] != "" && !isServerAllowed(c.token, args.ServerIDs[i]) {
+				return fmt.Sprintf("当前 MCP 令牌无权检验服务器 %s", args.ServerIDs[i]), true
+			}
+		}
+		for i := range args.AssetIDs {
+			args.AssetIDs[i] = strings.TrimSpace(args.AssetIDs[i])
+			if args.AssetIDs[i] != "" {
+				if det, dErr := s.business.BuildAssetDetail(args.AssetIDs[i]); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+					return fmt.Sprintf("当前 MCP 令牌无权检验业务资产 %s", args.AssetIDs[i]), true
+				}
 			}
 		}
 		var allowedServers []string
@@ -903,7 +956,9 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "执行上线前安全门禁失败: " + err.Error(), true
 		}
-		return mustMarshalPretty(report), false
+		vantageScope := s.buildVantageScope(c.token, nil)
+		sanitized := sanitizePreFlightGateForToken(*report, vantageScope)
+		return mustMarshalPretty(sanitized), false
 
 	case "list_alerts":
 		var args struct {
@@ -1402,21 +1457,86 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			})
 		}
 
-		for _, aid := range args.BusinessAssetIDs {
+		cleanBizAssets := make([]string, 0, len(args.BusinessAssetIDs))
+		for _, rawAid := range args.BusinessAssetIDs {
+			aid := strings.TrimSpace(rawAid)
+			if aid == "" {
+				continue
+			}
 			if s.business != nil {
-				if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+				det, dErr := s.business.BuildAssetDetail(aid)
+				if dErr != nil {
+					return fmt.Sprintf("关联业务资产 %s 不存在或不可访问", aid), true
+				}
+				if !isBusinessAssetAllowedByToken(c.token, det.Asset) {
 					return fmt.Sprintf("当前 MCP 令牌无权关联业务资产 %s", aid), true
 				}
 			}
+			if !slices.Contains(cleanBizAssets, aid) {
+				cleanBizAssets = append(cleanBizAssets, aid)
+			}
+		}
+		cleanBizEvents := make([]string, 0, len(args.BusinessEventIDs))
+		cleanChains := make([]string, 0, len(args.AttackChainIDs))
+		if len(args.BusinessEventIDs) > 0 || len(args.AttackChainIDs) > 0 {
+			rt := s.store.GetBusinessRuntimeState()
+			evByID := make(map[string]vault.BusinessSecurityEvent, len(rt.Events))
+			for _, ev := range rt.Events {
+				evByID[ev.ID] = ev
+			}
+			chByID := make(map[string]vault.AttackChainFinding, len(rt.AttackChains))
+			for _, ch := range rt.AttackChains {
+				chByID[ch.ID] = ch
+			}
+			for _, rawEid := range args.BusinessEventIDs {
+				eid := strings.TrimSpace(rawEid)
+				if eid == "" {
+					continue
+				}
+				if ev, ok := evByID[eid]; ok {
+					if ev.ServerID != "" && !isServerAllowed(c.token, ev.ServerID) {
+						return fmt.Sprintf("当前 MCP 令牌无权关联事件 %s", eid), true
+					}
+					if ev.AssetID != "" && s.business != nil {
+						if det, dErr := s.business.BuildAssetDetail(ev.AssetID); dErr == nil && !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+							return fmt.Sprintf("当前 MCP 令牌无权关联事件 %s", eid), true
+						}
+					}
+				}
+				if !slices.Contains(cleanBizEvents, eid) {
+					cleanBizEvents = append(cleanBizEvents, eid)
+				}
+			}
+			for _, rawCid := range args.AttackChainIDs {
+				cid := strings.TrimSpace(rawCid)
+				if cid == "" {
+					continue
+				}
+				if ch, ok := chByID[cid]; ok {
+					for _, sid := range ch.ServerIDs {
+						if sid != "" && !isServerAllowed(c.token, sid) {
+							return fmt.Sprintf("当前 MCP 令牌无权关联攻击链 %s", cid), true
+						}
+					}
+				}
+				if !slices.Contains(cleanChains, cid) {
+					cleanChains = append(cleanChains, cid)
+				}
+			}
+		}
+		var planAllowedServers []string
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			planAllowedServers = slices.Clone(c.token.AllowedServers)
 		}
 
 		ap, err := s.ai.CreateExternalChangePlan(c.reqCtx, aiops.ExternalChangePlanInput{
 			Title:               args.Title,
 			Reason:              args.Reason,
 			PatrolRecordID:      args.PatrolRecordID,
-			BusinessAssetIDs:    args.BusinessAssetIDs,
-			BusinessEventIDs:    args.BusinessEventIDs,
-			AttackChainIDs:      args.AttackChainIDs,
+			BusinessAssetIDs:    cleanBizAssets,
+			BusinessEventIDs:    cleanBizEvents,
+			AttackChainIDs:      cleanChains,
+			AllowedServerIDs:    planAllowedServers,
 			AutoVerifyAfterExec: args.AutoVerifyAfterExec,
 			AutoResolveOnPass:   args.AutoResolveOnPass,
 			TokenID:             c.token.ID,
@@ -2167,7 +2287,7 @@ func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business
 			}
 		}
 		if ok {
-			cp.DualVerifications = append(cp.DualVerifications, dv)
+			cp.DualVerifications = append(cp.DualVerifications, sanitizeDualVerificationForToken(dv, vantageScope))
 		}
 	}
 	cp.Discoveries = make([]vault.BusinessDiscoveredCandidate, 0, len(ov.Discoveries))
@@ -2192,14 +2312,41 @@ func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business
 		if ev.Scope == "attack_chain" && !allowedChainDedup[ev.DedupKey] {
 			continue
 		}
+		if ev.Scope == "ct" {
+			apex := strings.ToLower(strings.TrimSpace(ev.AssetName))
+			if apex == "" && strings.HasPrefix(ev.DedupKey, "bizct|") {
+				parts := strings.Split(ev.DedupKey, "|")
+				if len(parts) >= 2 {
+					apex = strings.ToLower(strings.TrimSpace(parts[1]))
+				}
+			}
+			if !allowedApexes[apex] {
+				continue
+			}
+		}
 		cp.Events = append(cp.Events, sanitizeBusinessEventForToken(ev, vantageScope))
 	}
 
 	// Recompute KPI & TopAttackers strictly from token-authorized enabled scope so unauthorized or disabled assets never skew counters.
 	kpi := business.OverviewKPI{
-		TotalAssets:       len(cp.Assets),
-		UndiscoveredCount: len(cp.Discoveries),
-		AttackChainCount:  len(cp.AttackChains),
+		TotalAssets:        len(cp.Assets),
+		UndiscoveredCount:  len(cp.Discoveries),
+		AttackChainCount:   len(cp.AttackChains),
+		BackupTargetsTotal: len(cp.Settings.BackupTargets),
+	}
+	enabledBackupIDs := make(map[string]bool, len(cp.Settings.BackupTargets))
+	for _, bt := range cp.Settings.BackupTargets {
+		if bt.Enabled {
+			enabledBackupIDs[bt.ID] = true
+		}
+	}
+	for _, bs := range cp.BackupSnapshots {
+		if enabledBackupIDs[bs.TargetID] && bs.Status != "healthy" {
+			kpi.BackupUnhealthy++
+		}
+	}
+	for _, cs := range cp.CTSnapshots {
+		kpi.CTShadowCount += len(cs.ShadowSubdomains)
 	}
 	for _, ch := range cp.AttackChains {
 		if ch.Severity == vault.SeverityCritical {
@@ -2294,6 +2441,55 @@ func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business
 	cp.TopAttackers = topAttackers
 	cp.KPI = kpi
 	return &cp
+}
+
+func sanitizeDualVerificationForToken(rep vault.DualVerificationReport, scope mcpVantageScope) vault.DualVerificationReport {
+	cp := rep
+	cp.BeforeSummary = redactRemoteVantageInText(cp.BeforeSummary, scope)
+	cp.AfterSummary = redactRemoteVantageInText(cp.AfterSummary, scope)
+	cp.Error = redactRemoteVantageInText(cp.Error, scope)
+	if len(cp.PositiveChecks) > 0 {
+		pos := make([]vault.DualVerificationCheckItem, len(cp.PositiveChecks))
+		for i, c := range cp.PositiveChecks {
+			c.BeforeState = redactRemoteVantageInText(c.BeforeState, scope)
+			c.AfterState = redactRemoteVantageInText(c.AfterState, scope)
+			c.Detail = redactRemoteVantageInText(c.Detail, scope)
+			pos[i] = c
+		}
+		cp.PositiveChecks = pos
+	}
+	if len(cp.NegativeChecks) > 0 {
+		neg := make([]vault.DualVerificationCheckItem, len(cp.NegativeChecks))
+		for i, c := range cp.NegativeChecks {
+			c.BeforeState = redactRemoteVantageInText(c.BeforeState, scope)
+			c.AfterState = redactRemoteVantageInText(c.AfterState, scope)
+			c.Detail = redactRemoteVantageInText(c.Detail, scope)
+			neg[i] = c
+		}
+		cp.NegativeChecks = neg
+	}
+	return cp
+}
+
+func sanitizePreFlightGateForToken(rep vault.PreFlightGateReport, scope mcpVantageScope) vault.PreFlightGateReport {
+	cp := rep
+	if len(cp.Checks) > 0 {
+		checks := make([]vault.PreFlightCheckItem, len(cp.Checks))
+		for i, c := range cp.Checks {
+			c.Detail = redactRemoteVantageInText(c.Detail, scope)
+			c.Remediation = redactRemoteVantageInText(c.Remediation, scope)
+			checks[i] = c
+		}
+		cp.Checks = checks
+	}
+	if len(cp.BlockingReasons) > 0 {
+		reasons := make([]string, len(cp.BlockingReasons))
+		for i, r := range cp.BlockingReasons {
+			reasons[i] = redactRemoteVantageInText(r, scope)
+		}
+		cp.BlockingReasons = reasons
+	}
+	return cp
 }
 
 func mustMarshalPretty(v any) string {

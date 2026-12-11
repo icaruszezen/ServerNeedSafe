@@ -639,11 +639,15 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
   const handleVerifyExternalApproval = async (ap: ExternalApproval) => {
     if (verifyingId) return;
     setVerifyingId(ap.id);
+    // Invalidate any in-flight background poll so it cannot overwrite the fresh verification result
+    pollSeqRef.current += 1;
     try {
       const res = await api.verifyExternalApproval(ap.id, {
-        auto_resolve: true,
+        auto_resolve: Boolean(ap.auto_resolve_on_pass),
         include_active_mutation: true,
       });
+      if (!mountedRef.current) return;
+      pollSeqRef.current += 1;
       setExternalApprovals((prev) =>
         prev.map((item) => {
           if (item.id !== ap.id) return item;
@@ -660,13 +664,18 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
             ? `正负向双复验全部通过，已自动闭环 ${closed} 条关联安全事件与告警`
             : '正负向双复验全部通过：业务正常且原风险已清除'
         );
+      } else if (rep.error) {
+        onNotify(`正负向双复验未完全通过（存在采集异常）：${rep.error}`);
       } else {
         onNotify('正负向双复验完成：存在未通过检查项，请查看明细对比');
       }
     } catch (err: any) {
+      if (!mountedRef.current) return;
       onNotify(err?.message || '触发修复后双复验失败');
     } finally {
-      setVerifyingId('');
+      if (mountedRef.current) {
+        setVerifyingId('');
+      }
     }
   };
 
@@ -1167,9 +1176,13 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                   <button
                     type="button"
                     className="btn btn-xs btn-teal"
-                    disabled={verifyingId === ap.id}
+                    disabled={Boolean(verifyingId)}
                     onClick={() => void handleVerifyExternalApproval(ap)}
-                    title="执行正向业务零误伤探测 + 负向原安全风险定向清除复验"
+                    title={
+                      ap.auto_resolve_on_pass
+                        ? '执行正负向双复验（双通过后自动闭环关联告警）'
+                        : '执行正向业务零误伤探测 + 负向原安全风险定向清除复验'
+                    }
                   >
                     {verifyingId === ap.id ? (
                       <Loader2 size={12} className="spin-icon" />
@@ -1241,6 +1254,15 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({
                       {expandedVerifyIds[ap.id] ? '收起明细' : '展开明细'}
                     </button>
                   </div>
+
+                  {ap.dual_verification.error && (
+                    <div
+                      className="text-danger"
+                      style={{ fontSize: 12, marginTop: 6, fontWeight: 500 }}
+                    >
+                      采集/复验异常：{ap.dual_verification.error}
+                    </div>
+                  )}
 
                   {(ap.dual_verification.before_summary || ap.dual_verification.after_summary) && (
                     <div

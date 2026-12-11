@@ -627,12 +627,23 @@ type ExternalApproval struct {
 	BusinessAssetIDs    []string                `json:"business_asset_ids,omitempty"`
 	BusinessEventIDs    []string                `json:"business_event_ids,omitempty"`
 	AttackChainIDs      []string                `json:"attack_chain_ids,omitempty"`
+	AllowedServerIDs    []string                `json:"allowed_server_ids,omitempty"`
 	AutoVerifyAfterExec *bool                   `json:"auto_verify_after_exec,omitempty"`
 	AutoResolveOnPass   bool                    `json:"auto_resolve_on_pass,omitempty"`
 	DualVerification    *DualVerificationReport `json:"dual_verification,omitempty"`
 	CreatedAt           time.Time               `json:"created_at"`
-	StartedAt       *time.Time             `json:"started_at,omitempty"`
-	ResolvedAt      *time.Time             `json:"resolved_at,omitempty"`
+	StartedAt           *time.Time              `json:"started_at,omitempty"`
+	ResolvedAt          *time.Time              `json:"resolved_at,omitempty"`
+}
+
+// IsExternalApprovalVerifiable reports whether an external change plan has executed and is eligible for post-remediation dual verification.
+func IsExternalApprovalVerifiable(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "partial_failed":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsExternalApprovalTerminal reports whether an external change plan has reached an immutable final state.
@@ -1565,6 +1576,7 @@ func cloneExternalApproval(ap ExternalApproval) ExternalApproval {
 	cp.BusinessAssetIDs = slices.Clone(ap.BusinessAssetIDs)
 	cp.BusinessEventIDs = slices.Clone(ap.BusinessEventIDs)
 	cp.AttackChainIDs = slices.Clone(ap.AttackChainIDs)
+	cp.AllowedServerIDs = slices.Clone(ap.AllowedServerIDs)
 	if ap.AutoVerifyAfterExec != nil {
 		b := *ap.AutoVerifyAfterExec
 		cp.AutoVerifyAfterExec = &b

@@ -662,7 +662,9 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   // Events filters
   const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'resolved'>('active');
-  const [eventScopeFilter, setEventScopeFilter] = useState<'all' | 'business' | 'host' | 'attack_chain'>('all');
+  const [eventScopeFilter, setEventScopeFilter] = useState<
+    'all' | 'business' | 'host' | 'attack_chain' | 'backup' | 'ct'
+  >('all');
   const [eventCatFilter, setEventCatFilter] = useState('all');
   const [eventSevFilter, setEventSevFilter] = useState<'all' | AlertSeverity>('all');
   const [eventSearch, setEventSearch] = useState('');
@@ -731,10 +733,47 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   }, [servers]);
 
   const policyHydratedRef = useRef(false);
+  const verifyReqSeqRef = useRef(0);
+  const gateReqSeqRef = useRef(0);
   const onBadgeChangeRef = useRef(onBadgeChange);
   const onNotifyRef = useRef(onNotify);
   onBadgeChangeRef.current = onBadgeChange;
   onNotifyRef.current = onNotify;
+
+  // Allow Escape key to close active modals cleanly
+  useEffect(() => {
+    const anyModalOpen =
+      gateModalOpen || Boolean(verifyModal) || backupModalOpen || Boolean(drillModalTarget) || modalOpen || Boolean(blockModal);
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (drillModalTarget) setDrillModalTarget(null);
+      else if (backupModalOpen) setBackupModalOpen(false);
+      else if (verifyModal) {
+        verifyReqSeqRef.current += 1;
+        setVerifyRunning(false);
+        setVerifyModal(null);
+      } else if (gateModalOpen) {
+        gateReqSeqRef.current += 1;
+        setGateRunning(false);
+        setGateModalOpen(false);
+      } else if (blockModal) setBlockModal(null);
+      else if (modalOpen) setModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [gateModalOpen, verifyModal, backupModalOpen, drillModalTarget, modalOpen, blockModal]);
+
+  // Reset stale Pre-Flight Gate target selections if the selected asset/server is deleted
+  useEffect(() => {
+    if (gateAssetId && overview?.settings?.assets) {
+      const exists = overview.settings.assets.some((a) => a.id === gateAssetId && a.enabled && a.kind !== 'retired');
+      if (!exists) setGateAssetId('');
+    }
+    if (gateServerId && !servers.some((s) => s.id === gateServerId)) {
+      setGateServerId('');
+    }
+  }, [gateAssetId, gateServerId, overview?.settings?.assets, servers]);
 
   const hydratePolicy = useCallback((settings: BusinessSettingsView) => {
     policyHydratedRef.current = true;
@@ -1084,6 +1123,18 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   // --- Phase 2 Handlers: Dual Verification, Pre-Flight Gate, Backups, CT ---
 
+  const closeVerifyModal = () => {
+    verifyReqSeqRef.current += 1;
+    setVerifyRunning(false);
+    setVerifyModal(null);
+  };
+
+  const closeGateModal = () => {
+    gateReqSeqRef.current += 1;
+    setGateRunning(false);
+    setGateModalOpen(false);
+  };
+
   const openDualVerifyModal = (ctx: {
     title: string;
     trigger_source: string;
@@ -1092,6 +1143,8 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     event_ids?: string[];
     chain_ids?: string[];
   }) => {
+    verifyReqSeqRef.current += 1;
+    setVerifyRunning(false);
     setVerifyModal(ctx);
     setVerifyReport(null);
     setVerifyAutoResolve(true);
@@ -1100,6 +1153,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   const handleRunDualVerify = async () => {
     if (!verifyModal || verifyRunning) return;
+    const reqSeq = ++verifyReqSeqRef.current;
     setVerifyRunning(true);
     try {
       const res = await api.runBusinessDualVerification({
@@ -1111,6 +1165,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         include_active_mutation: verifyIncludeMutation,
         auto_resolve: verifyAutoResolve,
       });
+      if (verifyReqSeqRef.current !== reqSeq) return;
       setVerifyReport(res.report);
       onBadgeChange?.(
         res.business_active_alerts,
@@ -1124,20 +1179,26 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
             ? `双复验通过！已自动闭环 ${closed} 条关联安全事件与告警`
             : '正负向双复验全部通过：业务零误伤且风险已清除'
         );
+      } else if (res.report.error) {
+        onNotify(`双复验未完全通过（采集异常）：${res.report.error}`);
       } else {
         onNotify('双复验已完成，部分检查未通过，请查看详细对比');
       }
       await loadOverview(true);
       if (selectedAssetId) await loadAssetDetail(selectedAssetId);
     } catch (err) {
+      if (verifyReqSeqRef.current !== reqSeq) return;
       onNotify(err instanceof Error ? err.message : '执行修复后双复验失败');
     } finally {
-      setVerifyRunning(false);
+      if (verifyReqSeqRef.current === reqSeq) {
+        setVerifyRunning(false);
+      }
     }
   };
 
   const handleRunPreFlightGate = async () => {
     if (gateRunning) return;
+    const reqSeq = ++gateReqSeqRef.current;
     setGateRunning(true);
     try {
       const res = await api.runBusinessPreFlightGate({
@@ -1147,6 +1208,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         strict: gateStrict,
         include_active_mutation: gateIncludeMutation,
       });
+      if (gateReqSeqRef.current !== reqSeq) return;
       setGateReport(res.report);
       onNotify(
         res.report.verdict === 'pass'
@@ -1155,13 +1217,13 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
           ? `上线前安全门禁预警（WARN · ${res.report.warn_count} 项预警）`
           : `上线前安全门禁拦截（FAIL · ${res.report.fail_count} 项阻断）`
       );
-      if (gateRefresh) {
-        await loadOverview(true);
-      }
     } catch (err) {
+      if (gateReqSeqRef.current !== reqSeq) return;
       onNotify(err instanceof Error ? err.message : '执行上线前安全门禁失败');
     } finally {
-      setGateRunning(false);
+      if (gateReqSeqRef.current === reqSeq) {
+        setGateRunning(false);
+      }
     }
   };
 
@@ -1261,14 +1323,22 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     if (scanningCT) return;
     setScanningCT(true);
     try {
+      const savedAllow = (overview?.settings?.ct_allowed_subdomains || []).join('\n').trim();
+      const hasUnsavedAllow = policyCTAllowedText.trim() !== savedAllow;
       const res = await api.runBusinessCTScan();
-      const shadows = (res.snapshots || []).reduce(
-        (acc, item) => acc + (item.shadow_subdomains?.length || 0),
-        0
-      );
-      onNotify(
-        `CT 日志扫描完成：覆盖 ${res.snapshots?.length || 0} 个主域名，发现 ${shadows} 个未登记影子子域名`
-      );
+      const snaps = res.snapshots || [];
+      const failedCount = snaps.filter((item) => Boolean(item.error)).length;
+      const shadows = snaps.reduce((acc, item) => acc + (item.shadow_subdomains?.length || 0), 0);
+      const unsavedHint = hasUnsavedAllow ? '（提示：当前白名单编辑尚未保存，本次按已保存策略执行）' : '';
+      if (failedCount > 0) {
+        onNotify(
+          `CT 日志扫描完成：覆盖 ${snaps.length} 个主域名（${failedCount} 个拉取失败/限流），检出 ${shadows} 个影子子域名${unsavedHint}`
+        );
+      } else {
+        onNotify(
+          `CT 日志扫描完成：覆盖 ${snaps.length} 个主域名，发现 ${shadows} 个未登记影子子域名${unsavedHint}`
+        );
+      }
       await loadOverview(true);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '执行 CT 日志扫描失败');
@@ -1799,7 +1869,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           </span>
                         </td>
                         <td style={{ fontSize: 12 }}>
-                          {dv.after_summary || dv.before_summary || '—'}
+                          <div>{dv.after_summary || dv.before_summary || '—'}</div>
+                          {dv.error && (
+                            <div className="text-danger" style={{ fontSize: 11.5, marginTop: 2 }}>
+                              采集异常：{dv.error}
+                            </div>
+                          )}
                         </td>
                         <td className="mono">
                           {dv.auto_resolved_events?.length
@@ -3009,7 +3084,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           <span className="biz-kv-label">最新备份龄期</span>
                           <strong
                             className={
-                              snap && snap.age_hours > (target.max_age_hours || 24)
+                              snap?.error || (snap && snap.age_hours > (target.max_age_hours || 24))
                                 ? 'text-danger'
                                 : ''
                             }
@@ -3017,7 +3092,9 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             {snap?.latest_file_mtime
                               ? `${snap.age_hours.toFixed(1)}h (上限 ${target.max_age_hours || 24}h)`
                               : snap?.error
-                              ? '未找到文件'
+                              ? '采集失败'
+                              : snap
+                              ? '无匹配文件'
                               : '—'}
                           </strong>
                         </div>
@@ -3071,7 +3148,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           <strong className={snap?.drill_overdue ? 'text-amber' : ''}>
                             {target.drill_interval_days
                               ? target.last_drill_at
-                                ? `${formatShortTime(target.last_drill_at)} (${
+                                ? `${formatDateTime(target.last_drill_at)} (${
                                     snap?.days_since_drill ?? 0
                                   }/${target.drill_interval_days}天${
                                     snap?.drill_overdue ? ' · 已逾期' : ''
@@ -3079,8 +3156,19 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                                 : `从未演练 (每 ${target.drill_interval_days} 天)`
                               : '未设定提醒'}
                           </strong>
+                          {target.last_drill_note && (
+                            <div className="muted-inline" style={{ fontSize: 11, marginTop: 2 }}>
+                              演练备注：{target.last_drill_note}
+                            </div>
+                          )}
                         </div>
                       </div>
+
+                      {snap?.error && (
+                        <div className="text-danger" style={{ fontSize: 12, marginTop: 6 }}>
+                          远端采集错误：{snap.error}
+                        </div>
+                      )}
 
                       {snap?.db_readonly_checked && (
                         <div style={{ fontSize: 12, marginTop: 6 }}>
@@ -3179,13 +3267,17 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 className="input input-sm"
                 value={eventScopeFilter}
                 onChange={(e) =>
-                  setEventScopeFilter(e.target.value as 'all' | 'business' | 'host' | 'attack_chain')
+                  setEventScopeFilter(
+                    e.target.value as 'all' | 'business' | 'host' | 'attack_chain' | 'backup' | 'ct'
+                  )
                 }
               >
                 <option value="all">全部范围</option>
                 <option value="attack_chain">跨层攻击链</option>
                 <option value="business">业务资产</option>
                 <option value="host">主机纵深边界</option>
+                <option value="backup">备份韧性</option>
+                <option value="ct">外部 CT 日志</option>
               </select>
               <select
                 className="input input-sm"
@@ -3238,7 +3330,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         {ev.severity.toUpperCase()}
                       </span>
                       <span className="pill pill-teal">
-                        {ev.scope === 'attack_chain' ? '跨层攻击链' : ev.scope === 'host' ? '主机边界' : ev.asset_name || '业务'}
+                        {ev.scope === 'attack_chain'
+                          ? '跨层攻击链'
+                          : ev.scope === 'host'
+                          ? '主机边界'
+                          : ev.scope === 'backup'
+                          ? '备份韧性'
+                          : ev.scope === 'ct'
+                          ? '外部 CT 日志'
+                          : ev.asset_name || '业务'}
                       </span>
                       <span className="pill pill-muted">
                         {RULE_CATEGORY_LABELS[ev.category] || ev.category}
@@ -3303,14 +3403,30 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         onClick={() =>
                           openDualVerifyModal({
                             title: `事件修复双复验 · ${ev.title}`,
-                            trigger_source: 'manual_event',
+                            trigger_source:
+                              ev.scope === 'backup'
+                                ? 'manual_backup'
+                                : ev.scope === 'ct'
+                                ? 'manual_ct'
+                                : 'manual_event',
                             event_ids: [ev.id],
-                            asset_ids: ev.asset_id ? [ev.asset_id] : undefined,
-                            server_ids: ev.server_id ? [ev.server_id] : undefined,
+                            asset_ids:
+                              ev.scope !== 'backup' && ev.scope !== 'ct' && ev.asset_id
+                                ? [ev.asset_id]
+                                : undefined,
+                            server_ids:
+                              ev.scope !== 'backup' && ev.scope !== 'ct' && ev.server_id
+                                ? [ev.server_id]
+                                : undefined,
                           })
                         }
                       >
-                        <ShieldCheck size={12} /> 修复后双复验
+                        <ShieldCheck size={12} />{' '}
+                        {ev.scope === 'ct'
+                          ? '重扫 CT 核验'
+                          : ev.scope === 'backup'
+                          ? '复测备份韧性'
+                          : '修复后双复验'}
                       </button>
                     )}
                     {ev.status !== 'resolved' && (
@@ -3665,11 +3781,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   className="input"
                   min={6}
                   max={168}
-                  value={policyDraft.ct_interval_hours || 24}
+                  value={policyDraft.ct_interval_hours ? policyDraft.ct_interval_hours : ''}
+                  placeholder="24"
                   onChange={(e) =>
                     setPolicyDraft({
                       ...policyDraft,
-                      ct_interval_hours: Number(e.target.value),
+                      ct_interval_hours: e.target.value === '' ? 0 : Number(e.target.value),
                     })
                   }
                 />
@@ -4471,19 +4588,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           MODAL: PRE-FLIGHT SECURITY GATE (READ-ONLY RELEASE CHECK)
       ================================================================ */}
       {gateModalOpen && (
-        <div className="modal-overlay" onClick={() => setGateModalOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={closeGateModal}
+        >
           <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">上线前安全门禁（Pre-Flight Security Gate）</h3>
                 <p className="modal-subtitle">
-                  严格只读检验公网 :443 黑洞、四方网络边界、敏感路径、XFF/TRUSTED_PROXIES、权限倒挂与 IMDSv1 基线
+                  严格只读检验公网 :443 黑洞、四方网络边界、敏感路径、XFF/TRUSTED_PROXIES、权限倒挂与 IMDSv1 基线（不修改运行态与告警）
                 </p>
               </div>
               <button
                 type="button"
                 className="btn btn-ghost btn-xs"
-                onClick={() => setGateModalOpen(false)}
+                onClick={closeGateModal}
               >
                 <X size={16} />
               </button>
@@ -4498,11 +4620,13 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     onChange={(e) => setGateAssetId(e.target.value)}
                   >
                     <option value="">全部已启用业务资产</option>
-                    {(overview?.settings?.assets || []).map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name} ({KIND_META[a.kind]?.shortLabel})
-                      </option>
-                    ))}
+                    {(overview?.settings?.assets || [])
+                      .filter((a) => a.enabled && a.kind !== 'retired')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({KIND_META[a.kind]?.shortLabel})
+                        </option>
+                      ))}
                   </select>
                 </div>
                 <div className="field">
@@ -4670,7 +4794,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           MODAL: POST-REMEDIATION POSITIVE + NEGATIVE DUAL VERIFICATION
       ================================================================ */}
       {verifyModal && (
-        <div className="modal-overlay" onClick={() => setVerifyModal(null)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={closeVerifyModal}
+        >
           <div className="na-modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
@@ -4682,7 +4811,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               <button
                 type="button"
                 className="btn btn-ghost btn-xs"
-                onClick={() => setVerifyModal(null)}
+                onClick={closeVerifyModal}
               >
                 <X size={16} />
               </button>
@@ -4762,6 +4891,21 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     </div>
                   </div>
 
+                  {verifyReport.error && (
+                    <div
+                      className="panel text-danger"
+                      style={{
+                        marginTop: 10,
+                        fontSize: 12,
+                        borderColor: 'var(--danger-border)',
+                        background: 'var(--danger-soft)',
+                      }}
+                    >
+                      <strong>采集/复验异常：</strong>
+                      {verifyReport.error}
+                    </div>
+                  )}
+
                   {(verifyReport.before_summary || verifyReport.after_summary) && (
                     <div className="biz-kv-grid" style={{ marginTop: 10 }}>
                       <div>
@@ -4839,7 +4983,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           MODAL: CREATE / EDIT DATA BACKUP RESILIENCE TARGET
       ================================================================ */}
       {backupModalOpen && (
-        <div className="modal-overlay" onClick={() => setBackupModalOpen(false)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setBackupModalOpen(false)}
+        >
           <div className="na-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
@@ -5069,7 +5218,12 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           MODAL: RECORD BACKUP RESTORE DRILL
       ================================================================ */}
       {drillModalTarget && (
-        <div className="modal-overlay" onClick={() => setDrillModalTarget(null)}>
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setDrillModalTarget(null)}
+        >
           <div className="na-modal" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>

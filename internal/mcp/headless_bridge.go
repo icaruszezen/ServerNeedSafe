@@ -791,6 +791,26 @@ func (b *HeadlessBridge) callHeadlessTool(c *mcpCallContext, binding *aiops.Head
 		}
 		return fmt.Sprintf("已生成全局 AGENTS.md 修订提案卡片（%s），等待管理员审阅 Diff 后一键合入。", prop.Summary), false
 
+	case "run_business_inspection", "run_business_dual_verification":
+		if binding.Mode == vault.AIModeSuggest {
+			return "当前处于「参谋模式」，禁止自动执行远端业务巡检、修复后双复验或自动闭环告警；请先向管理员说明核验建议，由管理员在 Web 端手动触发或切换至标准/自主模式。", true
+		}
+		return b.mcpServer.callTool(c, "Antigravity CLI", name, rawArgs)
+
+	case "run_business_preflight_gate":
+		if binding.Mode == vault.AIModeSuggest {
+			var args struct {
+				Refresh               *bool `json:"refresh"`
+				IncludeActiveMutation bool  `json:"include_active_mutation"`
+			}
+			_ = json.Unmarshal(rawArgs, &args)
+			wantsLive := args.Refresh == nil || *args.Refresh || args.IncludeActiveMutation
+			if wantsLive {
+				return "当前处于「参谋模式」，不允许自动发起远端实时探测；请传入 refresh:false 仅基于已缓存基线评估上线门禁，或切换至标准/自主模式。", true
+			}
+		}
+		return b.mcpServer.callTool(c, "Antigravity CLI", name, rawArgs)
+
 	default:
 		return b.mcpServer.callTool(c, "Antigravity CLI", name, rawArgs)
 	}

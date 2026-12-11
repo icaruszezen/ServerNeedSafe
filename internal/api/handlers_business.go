@@ -325,6 +325,29 @@ func (s *Server) handleRunBusinessDualVerification(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "BAD_JSON", "双复验参数格式错误")
 		return
 	}
+	// Restrict HTTP-originated TriggerSource to safe manual values (prevent spoofing "approval_auto" / "mcp").
+	switch strings.TrimSpace(req.TriggerSource) {
+	case "manual_business", "manual_event", "manual_chain", "manual_backup", "manual_ct", "approval_manual":
+		req.TriggerSource = strings.TrimSpace(req.TriggerSource)
+	default:
+		req.TriggerSource = "manual_business"
+	}
+	req.ApprovalID = strings.TrimSpace(req.ApprovalID)
+	if req.ApprovalID != "" {
+		if s.cfg.AI == nil {
+			writeError(w, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "审批服务尚未就绪")
+			return
+		}
+		ap, aErr := s.cfg.Store.GetExternalApproval(req.ApprovalID)
+		if aErr != nil {
+			writeDomainError(w, aErr)
+			return
+		}
+		if !vault.IsExternalApprovalVerifiable(ap.Status) {
+			writeError(w, http.StatusConflict, "APPROVAL_NOT_EXECUTED", "仅已完成或部分完成的审批单可挂载修复后双复验报告")
+			return
+		}
+	}
 	req.ClientIP = extractClientIP(r)
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
@@ -335,7 +358,10 @@ func (s *Server) handleRunBusinessDualVerification(w http.ResponseWriter, r *htt
 		return
 	}
 	if req.ApprovalID != "" && s.cfg.AI != nil {
-		_, _ = s.cfg.AI.AttachApprovalDualVerification(req.ApprovalID, report)
+		if _, aErr := s.cfg.AI.AttachApprovalDualVerification(req.ApprovalID, report); aErr != nil {
+			writeDomainError(w, aErr)
+			return
+		}
 	}
 	activeCnt, undiscCnt, chainCnt := s.cfg.Store.CountBusinessBadge()
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -361,7 +387,10 @@ func (s *Server) handleRunBusinessPreFlightGate(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req business.PreFlightGateRequest
-	_ = decodeJSON(r, &req, 64*1024)
+	if err := decodeOptionalJSON(r, &req, 64*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "上线前安全门禁参数格式错误")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
@@ -391,6 +420,10 @@ func (s *Server) handleVerifyExternalApproval(w http.ResponseWriter, r *http.Req
 		writeDomainError(w, err)
 		return
 	}
+	if !vault.IsExternalApprovalVerifiable(ap.Status) {
+		writeError(w, http.StatusConflict, "APPROVAL_NOT_EXECUTED", "审批单当前尚未执行完成，无法触发修复后双复验")
+		return
+	}
 	var req struct {
 		AssetIDs              []string `json:"asset_ids,omitempty"`
 		EventIDs              []string `json:"event_ids,omitempty"`
@@ -398,7 +431,10 @@ func (s *Server) handleVerifyExternalApproval(w http.ResponseWriter, r *http.Req
 		IncludeActiveMutation *bool    `json:"include_active_mutation,omitempty"`
 		AutoResolve           *bool    `json:"auto_resolve,omitempty"`
 	}
-	_ = decodeJSON(r, &req, 32*1024)
+	if err := decodeOptionalJSON(r, &req, 32*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "审批复验参数格式错误")
+		return
+	}
 
 	assetIDs := req.AssetIDs
 	if len(assetIDs) == 0 {
@@ -432,13 +468,18 @@ func (s *Server) handleVerifyExternalApproval(w http.ResponseWriter, r *http.Req
 		ChainIDs:              chainIDs,
 		IncludeActiveMutation: incActive,
 		AutoResolve:           autoResolve,
+		AllowedServerIDs:      ap.AllowedServerIDs,
 		ClientIP:              extractClientIP(r),
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	updatedAP, _ := s.cfg.AI.AttachApprovalDualVerification(ap.ID, report)
+	updatedAP, attachErr := s.cfg.AI.AttachApprovalDualVerification(ap.ID, report)
+	if attachErr != nil {
+		writeDomainError(w, attachErr)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"report":   report,
@@ -501,7 +542,10 @@ func (s *Server) handleRecordBackupRestoreDrill(w http.ResponseWriter, r *http.R
 	var req struct {
 		Note string `json:"note"`
 	}
-	_ = decodeJSON(r, &req, 16*1024)
+	if err := decodeOptionalJSON(r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "恢复演练参数格式错误")
+		return
+	}
 	saved, settingsView, err := s.cfg.Store.RecordBackupRestoreDrill(id, req.Note, extractClientIP(r))
 	if err != nil {
 		writeDomainError(w, err)
@@ -522,7 +566,10 @@ func (s *Server) handleInspectBusinessBackups(w http.ResponseWriter, r *http.Req
 	var req struct {
 		TargetID string `json:"target_id"`
 	}
-	_ = decodeJSON(r, &req, 16*1024)
+	if err := decodeOptionalJSON(r, &req, 16*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "备份巡检参数格式错误")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	snaps, err := s.cfg.Business.InspectBackupsNow(ctx, req.TargetID)
@@ -544,7 +591,10 @@ func (s *Server) handleRunBusinessCTScan(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Domains []string `json:"domains"`
 	}
-	_ = decodeJSON(r, &req, 32*1024)
+	if err := decodeOptionalJSON(r, &req, 32*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "CT 日志扫描参数格式错误")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	snaps, err := s.cfg.Business.RunCTScanNow(ctx, req.Domains)

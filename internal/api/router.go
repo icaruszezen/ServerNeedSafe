@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"slices"
@@ -135,16 +137,20 @@ func NewServer(cfg Config) *Server {
 				// Auto-run dual verification when approval explicitly links business targets OR targets servers
 				// that host enabled business assets / have active business security events.
 				hasTargets := len(ap.BusinessAssetIDs) > 0 || len(ap.BusinessEventIDs) > 0 || len(ap.AttackChainIDs) > 0
-				if !hasTargets && len(ap.ServerIDs) > 0 && storeRef != nil {
+				incActive := false
+				if storeRef != nil {
 					if bcfg, bErr := storeRef.GetBusinessSettings(); bErr == nil {
-						for _, a := range bcfg.Assets {
-							if a.Enabled && slices.Contains(ap.ServerIDs, a.ServerID) {
-								hasTargets = true
-								break
+						incActive = bcfg.ActiveMutationGlobalEnabled
+						if !hasTargets && len(ap.ServerIDs) > 0 {
+							for _, a := range bcfg.Assets {
+								if a.Enabled && slices.Contains(ap.ServerIDs, a.ServerID) {
+									hasTargets = true
+									break
+								}
 							}
 						}
 					}
-					if !hasTargets {
+					if !hasTargets && len(ap.ServerIDs) > 0 {
 						rt := storeRef.GetBusinessRuntimeState()
 						for _, ev := range rt.Events {
 							if ev.Status != vault.AlertStatusResolved && ev.ServerID != "" && slices.Contains(ap.ServerIDs, ev.ServerID) {
@@ -164,10 +170,13 @@ func NewServer(cfg Config) *Server {
 					ServerIDs:             ap.ServerIDs,
 					EventIDs:              ap.BusinessEventIDs,
 					ChainIDs:              ap.AttackChainIDs,
-					IncludeActiveMutation: true,
+					IncludeActiveMutation: incActive,
 					AutoResolve:           ap.AutoResolveOnPass,
+					AllowedServerIDs:      ap.AllowedServerIDs,
+					ClientIP:              "approval-auto",
 				})
 				if err != nil {
+					log.Printf("[ServerNeedSafe] 审批单 %s 执行后自动双复验失败: %v", ap.ID, err)
 					return nil
 				}
 				return rep
@@ -672,6 +681,17 @@ func decodeJSON(r *http.Request, dst any, maxBytes int64) error {
 	return dec.Decode(dst)
 }
 
+func decodeOptionalJSON(r *http.Request, dst any, maxBytes int64) error {
+	if r == nil || r.Body == nil {
+		return nil
+	}
+	err := decodeJSON(r, dst, maxBytes)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -708,6 +728,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
 	case errors.Is(err, vault.ErrNotFound):
 		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
+	case errors.Is(err, vault.ErrForbidden):
+		writeError(w, http.StatusForbidden, "FORBIDDEN", err.Error())
 	case errors.Is(err, vault.ErrCorruptedVault):
 		writeError(w, http.StatusBadRequest, "CORRUPTED_VAULT", err.Error())
 	default:

@@ -63,11 +63,26 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		triggerSrc = "manual_business"
 	}
 
-	// 1. Resolve target assets, servers, events, and attack chains
+	// Build allowed apex domain set for scoped CT event authorization
+	allowedApexes := make(map[string]bool)
+	for _, a := range cfg.Assets {
+		if len(req.AllowedServerIDs) > 0 && !assetWithinServerScope(a, req.AllowedServerIDs) {
+			continue
+		}
+		for _, d := range a.Domains {
+			if ap := ExtractApexDomain(d); ap != "" {
+				allowedApexes[ap] = true
+			}
+		}
+	}
+
+	// 1. Resolve target assets, servers, events, and attack chains (enforcing AllowedServerIDs across ALL dimensions)
 	targetAssetIDs := make([]string, 0, len(req.AssetIDs))
 	targetServerIDs := make([]string, 0, len(req.ServerIDs))
 	targetEventIDs := make([]string, 0, len(req.EventIDs))
 	targetChainIDs := make([]string, 0, len(req.ChainIDs))
+	explicitBackupTargetIDs := make([]string, 0)
+	explicitCTApexes := make([]string, 0)
 
 	addAsset := func(aid string) {
 		aid = strings.TrimSpace(aid)
@@ -97,6 +112,58 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		}
 	}
 
+	chainByIDBefore := make(map[string]vault.AttackChainFinding, len(rtBefore.AttackChains))
+	for _, ch := range rtBefore.AttackChains {
+		chainByIDBefore[ch.ID] = ch
+	}
+	chainWithinScope := func(ch vault.AttackChainFinding) bool {
+		if len(req.AllowedServerIDs) == 0 {
+			return true
+		}
+		for _, sid := range ch.ServerIDs {
+			if sid != "" && !slices.Contains(req.AllowedServerIDs, sid) {
+				return false
+			}
+		}
+		for _, aid := range ch.AssetIDs {
+			if a, ok := assetByID[aid]; ok && !assetWithinServerScope(a, req.AllowedServerIDs) {
+				return false
+			}
+		}
+		return true
+	}
+	eventWithinScope := func(ev vault.BusinessSecurityEvent) bool {
+		if len(req.AllowedServerIDs) == 0 {
+			return true
+		}
+		if ev.ServerID != "" && !slices.Contains(req.AllowedServerIDs, ev.ServerID) {
+			return false
+		}
+		if ev.AssetID != "" {
+			if a, ok := assetByID[ev.AssetID]; !ok || !assetWithinServerScope(a, req.AllowedServerIDs) {
+				return false
+			}
+		}
+		if ev.Scope == "ct" {
+			apex := strings.ToLower(strings.TrimSpace(ev.AssetName))
+			if apex == "" && strings.HasPrefix(ev.DedupKey, "bizct|") {
+				parts := strings.Split(ev.DedupKey, "|")
+				if len(parts) >= 2 {
+					apex = strings.ToLower(strings.TrimSpace(parts[1]))
+				}
+			}
+			return apex != "" && allowedApexes[apex]
+		}
+		if ev.Scope == "attack_chain" {
+			cid := strings.TrimPrefix(ev.DedupKey, "bizchain|")
+			if ch, ok := chainByIDBefore[cid]; ok {
+				return chainWithinScope(ch)
+			}
+			return false
+		}
+		return ev.ServerID != "" || ev.AssetID != ""
+	}
+
 	for _, id := range req.AssetIDs {
 		addAsset(id)
 	}
@@ -104,7 +171,7 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		addServer(id)
 	}
 
-	// Resolve events -> infer associated asset/server
+	// Resolve events -> infer associated asset/server/backup/ct target (rejecting unauthorized events)
 	eventByIDBefore := make(map[string]vault.BusinessSecurityEvent, len(rtBefore.Events))
 	for _, ev := range rtBefore.Events {
 		eventByIDBefore[ev.ID] = ev
@@ -112,26 +179,46 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 	for _, eid := range req.EventIDs {
 		eid = strings.TrimSpace(eid)
 		if ev, ok := eventByIDBefore[eid]; ok {
+			if !eventWithinScope(ev) {
+				return nil, fmt.Errorf("%w: 无权复验事件 %s（超出令牌作用域）", vault.ErrForbidden, eid)
+			}
 			if !slices.Contains(targetEventIDs, eid) {
 				targetEventIDs = append(targetEventIDs, eid)
 			}
-			if ev.AssetID != "" {
-				addAsset(ev.AssetID)
-			}
-			if ev.ServerID != "" {
-				addServer(ev.ServerID)
+			if ev.Scope == "backup" && strings.HasPrefix(ev.DedupKey, "bizbak|") {
+				parts := strings.Split(ev.DedupKey, "|")
+				if len(parts) >= 2 && parts[1] != "" && !slices.Contains(explicitBackupTargetIDs, parts[1]) {
+					explicitBackupTargetIDs = append(explicitBackupTargetIDs, parts[1])
+				}
+			} else if ev.Scope == "ct" {
+				apex := strings.ToLower(strings.TrimSpace(ev.AssetName))
+				if apex == "" && strings.HasPrefix(ev.DedupKey, "bizct|") {
+					parts := strings.Split(ev.DedupKey, "|")
+					if len(parts) >= 2 {
+						apex = strings.ToLower(strings.TrimSpace(parts[1]))
+					}
+				}
+				if apex != "" && !slices.Contains(explicitCTApexes, apex) {
+					explicitCTApexes = append(explicitCTApexes, apex)
+				}
+			} else {
+				if ev.AssetID != "" {
+					addAsset(ev.AssetID)
+				}
+				if ev.ServerID != "" {
+					addServer(ev.ServerID)
+				}
 			}
 		}
 	}
 
-	// Resolve attack chains -> infer associated assets/servers
-	chainByIDBefore := make(map[string]vault.AttackChainFinding, len(rtBefore.AttackChains))
-	for _, ch := range rtBefore.AttackChains {
-		chainByIDBefore[ch.ID] = ch
-	}
+	// Resolve attack chains -> infer associated assets/servers (rejecting unauthorized chains)
 	for _, cid := range req.ChainIDs {
 		cid = strings.TrimSpace(cid)
 		if ch, ok := chainByIDBefore[cid]; ok {
+			if !chainWithinScope(ch) {
+				return nil, fmt.Errorf("%w: 无权复验攻击链 %s（超出令牌作用域）", vault.ErrForbidden, cid)
+			}
 			if !slices.Contains(targetChainIDs, cid) {
 				targetChainIDs = append(targetChainIDs, cid)
 			}
@@ -153,11 +240,11 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		}
 	}
 
-	if len(targetAssetIDs) == 0 && len(targetServerIDs) == 0 {
+	if len(targetAssetIDs) == 0 && len(targetServerIDs) == 0 && len(explicitBackupTargetIDs) == 0 && len(explicitCTApexes) == 0 {
 		return nil, fmt.Errorf("%w: 请至少指定一个目标业务资产、服务器、事件或攻击链进行双复验", vault.ErrInvalidInput)
 	}
 
-	// Collect all active events within target scope BEFORE re-inspection (for Before vs After comparison & auto-resolve)
+	// Collect active events within target scope BEFORE re-inspection (excluding unrelated backup/ct events from implicit sweeps)
 	var scopedEventsBefore []vault.BusinessSecurityEvent
 	seenScopedEv := make(map[string]bool)
 	for _, eid := range targetEventIDs {
@@ -170,6 +257,12 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		if ev.Status == vault.AlertStatusResolved || seenScopedEv[ev.ID] {
 			continue
 		}
+		if ev.Scope == "backup" || ev.Scope == "ct" {
+			continue
+		}
+		if !eventWithinScope(ev) {
+			continue
+		}
 		if (ev.AssetID != "" && slices.Contains(targetAssetIDs, ev.AssetID)) ||
 			(ev.ServerID != "" && slices.Contains(targetServerIDs, ev.ServerID)) {
 			scopedEventsBefore = append(scopedEventsBefore, ev)
@@ -180,21 +273,35 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 	beforeSummary := fmt.Sprintf("复验前：涉及 %d 个业务资产、%d 台主机，活跃安全事件 %d 条，目标攻击链 %d 条",
 		len(targetAssetIDs), len(targetServerIDs), len(scopedEventsBefore), len(targetChainIDs))
 
-	// 2. Run fresh live inspections (host posture + asset posture + optional authorized active mutation + attack chains)
+	// 2. Run fresh live inspections (waiting on any in-flight sweep, surfacing real probe errors,
+	// and deferring stateful alert auto-closure strictly until Step 5 when BOTH Positive and Negative pass!)
+	verifyOpts := inspectOpts{
+		suppressStatefulClose: true,
+		waitInFlight:          true,
+		returnProbeError:      true,
+	}
 	var inspectErrors []string
 	for _, sid := range targetServerIDs {
+		if ctx.Err() != nil {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("主机巡检被超时/取消中断: %v", ctx.Err()))
+			break
+		}
 		srv := srvByID[sid]
-		if _, hErr := s.inspectHostInternal(ctx, srv, req.AllowedServerIDs); hErr != nil {
+		if hs, hErr := s.inspectHostWithOpts(ctx, srv, req.AllowedServerIDs, verifyOpts); hErr != nil {
 			inspectErrors = append(inspectErrors, fmt.Sprintf("主机 %s 巡检失败: %v", srv.Name, hErr))
+		} else if hs == nil || !hs.Reachable {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("主机 %s 不可达，无法完成实态复验", srv.Name))
 		}
 	}
 	for _, aid := range targetAssetIDs {
+		if ctx.Err() != nil {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("业务巡检被超时/取消中断: %v", ctx.Err()))
+			break
+		}
 		asset := assetByID[aid]
 		if !asset.Enabled {
 			continue
 		}
-		// Active mutation runs if caller requested it AND asset explicitly enabled ActiveMutationProbe
-		// (or if an active gateway bypass/XFF/CMS event is being verified on an asset with ActiveMutationProbe)
 		doActive := req.IncludeActiveMutation && asset.ActiveMutationProbe
 		if !doActive && asset.ActiveMutationProbe {
 			for _, ev := range scopedEventsBefore {
@@ -204,11 +311,42 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 				}
 			}
 		}
-		if _, aErr := s.inspectAssetInternal(ctx, asset, true, doActive, true, req.AllowedServerIDs); aErr != nil {
+		if asnap, aErr := s.inspectAssetWithOpts(ctx, asset, true, doActive, true, req.AllowedServerIDs, verifyOpts); aErr != nil {
 			inspectErrors = append(inspectErrors, fmt.Sprintf("业务 %s 巡检失败: %v", asset.Name, aErr))
+		} else if asnap != nil && asnap.Error != "" {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("业务 %s 采集存在异常: %s", asset.Name, asnap.Error))
 		}
 	}
-	freshChains := s.recomputeAndDispatchAttackChains()
+	for _, tid := range explicitBackupTargetIDs {
+		if ctx.Err() != nil {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("备份巡检超时中断: %v", ctx.Err()))
+			break
+		}
+		snaps, bErr := s.InspectBackupsNow(ctx, tid)
+		if bErr != nil {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("备份任务 %s 复测失败: %v", tid, bErr))
+		} else if len(snaps) > 0 && snaps[0].Status == "error" {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("备份任务 %s 采集报错: %s", snaps[0].TargetName, snaps[0].Error))
+		}
+	}
+	if len(explicitCTApexes) > 0 {
+		if ctx.Err() != nil {
+			inspectErrors = append(inspectErrors, fmt.Sprintf("CT 复测超时中断: %v", ctx.Err()))
+		} else {
+			ctSnaps, ctErr := s.RunCTScanNow(ctx, explicitCTApexes)
+			if ctErr != nil {
+				inspectErrors = append(inspectErrors, fmt.Sprintf("CT 日志复测失败: %v", ctErr))
+			} else {
+				for _, cs := range ctSnaps {
+					if cs != nil && cs.Error != "" {
+						inspectErrors = append(inspectErrors, fmt.Sprintf("域名 %s CT 日志拉取报错: %s", cs.ApexDomain, cs.Error))
+					}
+				}
+			}
+		}
+	}
+	// Evaluate fresh attack chains in-memory without prematurely auto-resolving chain alerts before verdict!
+	freshChains := s.recomputeAttackChainsWithOpts(true, nil, nil)
 	rtAfter := s.store.GetBusinessRuntimeState()
 
 	// 3. Evaluate POSITIVE checks (business normal pages / health endpoints / loopback / runtime -> zero regression)
@@ -279,11 +417,13 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 			})
 		}
 
-		// Container / Systemd runtime check
+		// Container / Systemd runtime check (must also fail when SSH collection errored!)
 		if asset.ContainerName != "" || asset.ServiceName != "" {
-			passed := asnap.FaultDomain != vault.BusinessFaultContainerDown && asnap.FaultDomain != vault.BusinessFaultServiceDown
+			passed := asnap.Error == "" && asnap.FaultDomain != vault.BusinessFaultContainerDown && asnap.FaultDomain != vault.BusinessFaultServiceDown
 			afterStr := string(asnap.FaultDomain)
-			if asnap.Container.Found {
+			if asnap.Error != "" {
+				afterStr = asnap.Error
+			} else if asnap.Container.Found {
 				afterStr = fmt.Sprintf("container=%s (running=%v)", asnap.Container.State, asnap.Container.Running)
 			}
 			posChecks = append(posChecks, vault.DualVerificationCheckItem{
@@ -293,32 +433,77 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 				Title:      fmt.Sprintf("[%s] 容器 / 守护进程运行态", asset.Name),
 				Passed:     passed,
 				AfterState: afterStr,
-				Detail:     asnap.FaultSummary,
+				Detail:     fallbackString(asnap.Error, asnap.FaultSummary),
 			})
 		}
 	}
 
-	// Ensure at least host-reachability positive check when no web/container asset was in scope
+	// ALWAYS verify host SSH reachability for every target server (even when web assets exist on the same host)
+	// so a remediation that locks out SSH can NEVER pass positive verification!
+	for _, sid := range targetServerIDs {
+		hs := rtAfter.HostSnapshots[sid]
+		srv := srvByID[sid]
+		passed := hs != nil && hs.Reachable
+		afterStr := "SSH 在线可达"
+		if !passed {
+			afterStr = "主机不可达"
+			if hs != nil && hs.Error != "" {
+				afterStr = hs.Error
+			}
+		}
+		posChecks = append(posChecks, vault.DualVerificationCheckItem{
+			Direction:  "positive",
+			Kind:       "host_reachability",
+			Target:     srv.Name,
+			Title:      fmt.Sprintf("[%s] 主机 SSH 与核心服务连通性", srv.Name),
+			Passed:     passed,
+			AfterState: afterStr,
+			Detail:     "确认修复变更后主机管理通道保持可达",
+		})
+	}
 	if len(posChecks) == 0 {
-		for _, sid := range targetServerIDs {
-			hs := rtAfter.HostSnapshots[sid]
-			srv := srvByID[sid]
-			passed := hs != nil && hs.Reachable
-			afterStr := "SSH 在线可达"
+		for _, tid := range explicitBackupTargetIDs {
+			bs := rtAfter.BackupSnapshots[tid]
+			passed := bs != nil && bs.Status != "error"
+			afterStr := "备份采集通道正常"
+			tName := tid
+			if bs != nil && bs.TargetName != "" {
+				tName = bs.TargetName
+			}
 			if !passed {
-				afterStr = "主机不可达"
-				if hs != nil && hs.Error != "" {
-					afterStr = hs.Error
+				afterStr = "备份采集失败"
+				if bs != nil && bs.Error != "" {
+					afterStr = bs.Error
 				}
 			}
 			posChecks = append(posChecks, vault.DualVerificationCheckItem{
 				Direction:  "positive",
-				Kind:       "host_reachability",
-				Target:     srv.Name,
-				Title:      fmt.Sprintf("[%s] 主机 SSH 与核心服务连通性", srv.Name),
+				Kind:       "backup_probe_health",
+				Target:     tName,
+				Title:      "备份任务实态采集通道连通性",
 				Passed:     passed,
 				AfterState: afterStr,
-				Detail:     "确认修复变更后主机管理通道保持可达",
+				Detail:     "确认备份主机 SSH 通道与目录巡检正常返回",
+			})
+		}
+		for _, apex := range explicitCTApexes {
+			cs := rtAfter.CTSnapshots[apex]
+			passed := cs != nil && cs.Error == ""
+			afterStr := "CT 日志接口可达"
+			if !passed {
+				afterStr = "CT 日志拉取失败"
+				if cs != nil && cs.Error != "" {
+					afterStr = cs.Error
+				}
+			}
+			posChecks = append(posChecks, vault.DualVerificationCheckItem{
+				Direction:  "positive",
+				Kind:       "ct_probe_health",
+				Target:     apex,
+				Title:      fmt.Sprintf("[%s] 外部 CT 日志查询可用性", apex),
+				Passed:     passed,
+				AfterState: afterStr,
+				Detail:     "确认 crt.sh 日志拉取与 JSON 解析成功",
 			})
 		}
 	}
@@ -337,21 +522,32 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 
 	// 4a. Check every scoped event's exact rule
 	for _, ev := range scopedEventsBefore {
-		item := evaluateNegativeRuleCheck(ev, rtBefore, rtAfter, freshChains)
+		item := evaluateNegativeRuleCheck(ev, rtBefore, rtAfter, freshChains, chainByIDBefore)
 		addNegCheck("ev|"+ev.DedupKey, item)
 	}
 
-	// 4b. Check explicitly requested attack chains
+	// 4b. Check explicitly requested attack chains (require every involved host to be reachable!)
 	activeChainSet := make(map[string]bool, len(freshChains))
 	for _, ch := range freshChains {
 		activeChainSet[ch.ID] = true
 	}
 	for _, cid := range targetChainIDs {
 		ch := chainByIDBefore[cid]
-		broken := !activeChainSet[cid]
+		allHostsReachable := true
+		for _, sid := range ch.ServerIDs {
+			hs := rtAfter.HostSnapshots[sid]
+			if hs == nil || !hs.Reachable {
+				allHostsReachable = false
+				break
+			}
+		}
+		broken := allHostsReachable && !activeChainSet[cid]
 		afterState := "攻击链已阻断清零"
 		detail := fmt.Sprintf("跨层攻击链「%s」在复验后已不再成立", ch.Title)
-		if !broken {
+		if !allHostsReachable {
+			afterState = "关联主机不可达，无法确认攻击链已阻断"
+			detail = fmt.Sprintf("跨层攻击链「%s」关联主机复验时不可达，拒绝判定为已阻断", ch.Title)
+		} else if activeChainSet[cid] {
 			afterState = "攻击链仍处于触发状态"
 			detail = fmt.Sprintf("跨层攻击链「%s」复验后仍然存在，请核对最优阻断点：%s", ch.Title, ch.ChokePoint)
 		}
@@ -373,6 +569,15 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 			hs := rtAfter.HostSnapshots[sid]
 			srv := srvByID[sid]
 			if hs == nil || !hs.Reachable {
+				addNegCheck("host|"+sid+"|unreach", vault.DualVerificationCheckItem{
+					Direction:  "negative",
+					Kind:       "host_posture_unreachable",
+					Target:     srv.Name,
+					Title:      fmt.Sprintf("[%s] 主机纵深负向基线采集", srv.Name),
+					Passed:     false,
+					AfterState: "主机不可达",
+					Detail:     "主机 SSH 不可达，无法验证端口/权限/黑洞等负向安全基线",
+				})
 				continue
 			}
 			if hs.Blackhole443.Checked {
@@ -381,7 +586,7 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 					Kind:       "biz_443_blackhole_missing",
 					Target:     srv.Name,
 					Title:      fmt.Sprintf("[%s] 公网 IP :443 无/随机 SNI 黑洞拦截", srv.Name),
-					Passed:     hs.Blackhole443.Status != "leaked",
+					Passed:     hs.Blackhole443.Status != "leaked" && hs.Blackhole443.Status != "error" && hs.Blackhole443.Status != "unchecked",
 					AfterState: hs.Blackhole443.Status,
 					Detail:     fallbackString(hs.Blackhole443.Detail, "443 黑洞已阻断无效 SNI 握手"),
 				})
@@ -439,9 +644,10 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 					Detail:     "验证直接向源站 IP 发送 Host 请求已被拦截",
 				})
 			}
-			if asnap.GatewayAudit != nil && asnap.GatewayAudit.Checked {
+			if asnap.GatewayAudit != nil && asnap.GatewayAudit.Checked && asnap.Error == "" {
 				gwOK := !asnap.GatewayAudit.XFFAppendRisk && !hasAnyMutationBypass(asnap.GatewayAudit.ActiveMutationResults) &&
-					len(asnap.GatewayAudit.SensitivePathsUnblocked) == 0 && !asnap.GatewayAudit.UploadExecRisk
+					len(asnap.GatewayAudit.SensitivePathsUnblocked) == 0 && !asnap.GatewayAudit.UploadExecRisk &&
+					len(asnap.GatewayAudit.CaseInsensitiveBypassRisk) == 0 && len(asnap.GatewayAudit.BaotaOverwriteRisk) == 0
 				addNegCheck("asset|"+aid+"|gw", vault.DualVerificationCheckItem{
 					Direction:  "negative",
 					Kind:       "biz_gateway_bypass_risk",
@@ -452,6 +658,18 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 					Detail:     "核验 .git/.env 拦截、XFF 覆写及主动变异拦截结果",
 				})
 			}
+		}
+		if len(negChecks) == 0 && len(inspectErrors) == 0 && len(targetAssetIDs) > 0 && len(targetServerIDs) == 0 {
+			addNegCheck("standalone|baseline", vault.DualVerificationCheckItem{
+				Direction:  "negative",
+				Kind:       "standalone_baseline",
+				Target:     assetByID[targetAssetIDs[0]].Name,
+				Title:      "纯外部站点基线核验（无关联主机与历史风险事件）",
+				Passed:     true,
+				Skipped:    true,
+				AfterState: "无活跃风险项",
+				Detail:     "该资产未绑定宿主机/CDN/白盒反代且无待清除安全事件",
+			})
 		}
 	}
 
@@ -492,6 +710,7 @@ func (s *Service) RunDualVerification(ctx context.Context, req DualVerifyRequest
 		if len(toResolve) > 0 {
 			autoResolved = s.store.ResolveBusinessEventsByIDs(toResolve, req.ClientIP)
 		}
+		s.recomputeAndDispatchAttackChains()
 	}
 
 	completed := time.Now().UTC()
@@ -542,6 +761,7 @@ func evaluateNegativeRuleCheck(
 	rtBefore *vault.BusinessRuntimeState,
 	rtAfter *vault.BusinessRuntimeState,
 	freshChains []vault.AttackChainFinding,
+	chainByIDBefore map[string]vault.AttackChainFinding,
 ) vault.DualVerificationCheckItem {
 	target := fallbackString(ev.AssetName, ev.ServerName)
 	beforeState := fallbackString(ev.MetricText, ev.Summary)
@@ -554,7 +774,8 @@ func evaluateNegativeRuleCheck(
 
 	switch ev.RuleKind {
 	case "biz_443_blackhole_missing":
-		passed := hsnapAfter != nil && hsnapAfter.Reachable && hsnapAfter.Blackhole443.Checked && hsnapAfter.Blackhole443.Status != "leaked" && hsnapAfter.Blackhole443.Status != "error"
+		passed := hsnapAfter != nil && hsnapAfter.Reachable && hsnapAfter.Blackhole443.Checked &&
+			hsnapAfter.Blackhole443.Status != "leaked" && hsnapAfter.Blackhole443.Status != "error" && hsnapAfter.Blackhole443.Status != "unchecked"
 		after := "未检测到"
 		if hsnapAfter != nil {
 			after = fmt.Sprintf("status=%s (%s)", hsnapAfter.Blackhole443.Status, hsnapAfter.Blackhole443.Detail)
@@ -580,14 +801,18 @@ func evaluateNegativeRuleCheck(
 		}
 
 	case "biz_gateway_bypass_risk":
-		passed := asnapAfter != nil && asnapAfter.GatewayAudit != nil &&
+		evidenceValid := asnapAfter != nil && asnapAfter.Error == "" && asnapAfter.GatewayAudit != nil &&
+			(asnapAfter.GatewayAudit.ConfigParsed || asnapAfter.ActiveProbeAt != nil)
+		passed := evidenceValid &&
 			!hasNonXFFMutationBypass(asnapAfter.GatewayAudit.ActiveMutationResults) &&
 			len(asnapAfter.GatewayAudit.SensitivePathsUnblocked) == 0 &&
 			!asnapAfter.GatewayAudit.UploadExecRisk &&
 			len(asnapAfter.GatewayAudit.CaseInsensitiveBypassRisk) == 0 &&
 			len(asnapAfter.GatewayAudit.BaotaOverwriteRisk) == 0
 		after := "网关配置/变异探针未检出绕过"
-		if !passed && asnapAfter != nil && asnapAfter.GatewayAudit != nil {
+		if !evidenceValid {
+			after = "未能采集到有效反代配置或主动变异探针结果，无法确认已修复"
+		} else if !passed && asnapAfter != nil && asnapAfter.GatewayAudit != nil {
 			after = fallbackString(asnapAfter.GatewayAudit.Summary, "仍存在绕过或敏感路径暴露")
 		}
 		return vault.DualVerificationCheckItem{
@@ -598,11 +823,15 @@ func evaluateNegativeRuleCheck(
 		}
 
 	case "biz_gateway_xff_spoof":
-		passed := asnapAfter != nil && asnapAfter.GatewayAudit != nil &&
+		evidenceValid := asnapAfter != nil && asnapAfter.Error == "" && asnapAfter.GatewayAudit != nil &&
+			(asnapAfter.GatewayAudit.ConfigParsed || asnapAfter.ActiveProbeAt != nil)
+		passed := evidenceValid &&
 			!asnapAfter.GatewayAudit.XFFAppendRisk &&
 			!hasMutationBypassKind(asnapAfter.GatewayAudit.ActiveMutationResults, "xff_spoof")
 		after := "XFF 链已强制覆写"
-		if !passed {
+		if !evidenceValid {
+			after = "未能采集到有效反代配置或主动探针结果，无法确认 XFF 风险已清除"
+		} else if !passed {
 			after = "仍检出 X-Forwarded-For 伪造风险"
 		}
 		return vault.DualVerificationCheckItem{
@@ -610,6 +839,25 @@ func evaluateNegativeRuleCheck(
 			Title: fmt.Sprintf("[%s] X-Forwarded-For 伪造阻断复测", target),
 			Passed: passed, BeforeState: beforeState, AfterState: after,
 			Detail: "核验边缘反代已覆写 XFF 头且不再透传客户端伪造值",
+		}
+
+	case "biz_trusted_proxies_mismatch":
+		var tp *vault.TrustedProxyAudit
+		if asnapAfter != nil && asnapAfter.GatewayAudit != nil {
+			tp = asnapAfter.GatewayAudit.TrustedProxyAudit
+		}
+		passed := asnapAfter != nil && asnapAfter.Error == "" && tp != nil && tp.Checked && len(tp.Issues) == 0
+		after := "TRUSTED_PROXIES 已与反代/网桥对齐"
+		if tp == nil || !tp.Checked {
+			after = "未成功采集容器/服务 TRUSTED_PROXIES"
+		} else if len(tp.Issues) > 0 {
+			after = strings.Join(tp.Issues, "；")
+		}
+		return vault.DualVerificationCheckItem{
+			Direction: "negative", Kind: ev.RuleKind, Target: target,
+			Title: fmt.Sprintf("[%s] TRUSTED_PROXIES 跨层对齐复测", target),
+			Passed: passed, BeforeState: beforeState, AfterState: after,
+			Detail: "核验后端信任代理变量已移除通配符并与实际反代/网桥一致",
 		}
 
 	case "biz_privilege_inversion":
@@ -656,9 +904,13 @@ func evaluateNegativeRuleCheck(
 		}
 
 	case "biz_imdsv1_exposed":
-		passed := hsnapAfter != nil && hsnapAfter.Reachable && !hsnapAfter.EgressAudit.IMDSv1Exposed
+		passed := hsnapAfter != nil && hsnapAfter.Reachable && hsnapAfter.EgressAudit.IMDSv1Checked && !hsnapAfter.EgressAudit.IMDSv1Exposed
 		after := "IMDSv1 已阻断"
-		if hsnapAfter != nil && hsnapAfter.EgressAudit.IMDSv1Exposed {
+		if hsnapAfter == nil || !hsnapAfter.Reachable {
+			after = "主机不可达，无法复测 IMDSv1"
+		} else if !hsnapAfter.EgressAudit.IMDSv1Checked {
+			after = "未成功执行 IMDSv1 探测（缺少 curl 或探测异常）"
+		} else if hsnapAfter.EgressAudit.IMDSv1Exposed {
 			after = "169.254.169.254 仍返回 HTTP 200"
 		}
 		return vault.DualVerificationCheckItem{
@@ -670,6 +922,20 @@ func evaluateNegativeRuleCheck(
 
 	case "biz_attack_chain_detected":
 		chainID := strings.TrimPrefix(ev.DedupKey, "bizchain|")
+		allHostsReachable := true
+		if prevCh, ok := chainByIDBefore[chainID]; ok {
+			for _, sid := range prevCh.ServerIDs {
+				hs := rtAfter.HostSnapshots[sid]
+				if hs == nil || !hs.Reachable {
+					allHostsReachable = false
+					break
+				}
+			}
+		} else if ev.ServerID != "" {
+			if hs := rtAfter.HostSnapshots[ev.ServerID]; hs == nil || !hs.Reachable {
+				allHostsReachable = false
+			}
+		}
 		stillActive := false
 		for _, ch := range freshChains {
 			if ch.ID == chainID {
@@ -677,23 +943,61 @@ func evaluateNegativeRuleCheck(
 				break
 			}
 		}
+		passed := allHostsReachable && !stillActive
 		after := "跨层攻击链已阻断"
-		if stillActive {
+		if !allHostsReachable {
+			after = "关联主机不可达，无法确认攻击链已阻断"
+		} else if stillActive {
 			after = "跨层攻击链仍成立"
 		}
 		return vault.DualVerificationCheckItem{
 			Direction: "negative", Kind: ev.RuleKind, Target: target,
 			Title: fmt.Sprintf("跨层攻击链阻断复测：%s", ev.Title),
-			Passed: !stillActive, BeforeState: beforeState, AfterState: after,
+			Passed: passed, BeforeState: beforeState, AfterState: after,
 			Detail: "确认修复阻断点后该组合攻击链不再被合成",
 		}
 
 	default:
-		// Generic rule check: verify whether the same DedupKey event is still active after the fresh sweep!
+		if ev.Scope == "backup" && strings.HasPrefix(ev.DedupKey, "bizbak|") {
+			parts := strings.Split(ev.DedupKey, "|")
+			if len(parts) >= 2 {
+				if bs := rtAfter.BackupSnapshots[parts[1]]; bs == nil || bs.Status == "error" {
+					return vault.DualVerificationCheckItem{
+						Direction: "negative", Kind: ev.RuleKind, Target: target,
+						Title: fmt.Sprintf("[%s] 规则定向复测：%s", target, fallbackString(ev.RuleName, ev.RuleKind)),
+						Passed: false, BeforeState: beforeState, AfterState: "备份采集异常，无法确认已恢复",
+						Detail: ev.Summary,
+					}
+				}
+			}
+		}
+		if ev.Scope == "ct" {
+			apex := strings.ToLower(strings.TrimSpace(ev.AssetName))
+			if cs := rtAfter.CTSnapshots[apex]; cs == nil || cs.Error != "" {
+				return vault.DualVerificationCheckItem{
+					Direction: "negative", Kind: ev.RuleKind, Target: target,
+					Title: fmt.Sprintf("[%s] 规则定向复测：%s", target, fallbackString(ev.RuleName, ev.RuleKind)),
+					Passed: false, BeforeState: beforeState, AfterState: "CT 日志拉取异常，无法确认影子域名已清除",
+					Detail: ev.Summary,
+				}
+			}
+		}
+		if ev.ServerID != "" && (hsnapAfter == nil || !hsnapAfter.Reachable) {
+			return vault.DualVerificationCheckItem{
+				Direction: "negative", Kind: ev.RuleKind, Target: target,
+				Title: fmt.Sprintf("[%s] 规则定向复测：%s", target, fallbackString(ev.RuleName, ev.RuleKind)),
+				Passed: false, BeforeState: beforeState, AfterState: "主机不可达，无法确认已恢复",
+				Detail: ev.Summary,
+			}
+		}
 		stillFiring := false
 		for _, cur := range rtAfter.Events {
 			if cur.DedupKey == ev.DedupKey && cur.Status != vault.AlertStatusResolved {
-				stillFiring = true
+				if ev.Scope == "backup" || ev.Scope == "ct" {
+					stillFiring = true
+				} else if cur.LastSeenAt.After(ev.LastSeenAt) {
+					stillFiring = true
+				}
 				break
 			}
 		}
@@ -711,7 +1015,8 @@ func evaluateNegativeRuleCheck(
 	}
 }
 
-// RunPreFlightGate performs a read-only pre-release security gate check across specified (or all) assets & hosts.
+// RunPreFlightGate performs a strictly read-only pre-release security gate check across specified (or all) assets & hosts.
+// When refresh=true, live read-only probes execute in-memory without mutating runtime state, AlertCenter, or dispatching notifications.
 func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest) (*vault.PreFlightGateReport, error) {
 	if s.store == nil || !s.store.IsReady() {
 		return nil, vault.ErrVaultNotInit
@@ -731,33 +1036,58 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 		assetByID[a.ID] = a
 	}
 
+	explicitFilter := len(req.AssetIDs) > 0 || len(req.ServerIDs) > 0
 	targetAssetIDs := make([]string, 0)
 	targetServerIDs := make([]string, 0)
 	for _, aid := range req.AssetIDs {
 		aid = strings.TrimSpace(aid)
-		if a, ok := assetByID[aid]; ok {
-			if len(req.AllowedServerIDs) > 0 && !assetWithinServerScope(a, req.AllowedServerIDs) {
-				continue
-			}
-			if !slices.Contains(targetAssetIDs, aid) {
-				targetAssetIDs = append(targetAssetIDs, aid)
-			}
-			if a.ServerID != "" && !slices.Contains(targetServerIDs, a.ServerID) {
-				targetServerIDs = append(targetServerIDs, a.ServerID)
-			}
+		if aid == "" {
+			continue
+		}
+		a, ok := assetByID[aid]
+		if !ok {
+			return nil, fmt.Errorf("%w: 未找到目标业务资产 %s", vault.ErrNotFound, aid)
+		}
+		if len(req.AllowedServerIDs) > 0 && !assetWithinServerScope(a, req.AllowedServerIDs) {
+			return nil, fmt.Errorf("%w: 无权检验业务资产 %s", vault.ErrForbidden, aid)
+		}
+		if !slices.Contains(targetAssetIDs, aid) {
+			targetAssetIDs = append(targetAssetIDs, aid)
+		}
+		if a.ServerID != "" && !slices.Contains(targetServerIDs, a.ServerID) {
+			targetServerIDs = append(targetServerIDs, a.ServerID)
 		}
 	}
 	for _, sid := range req.ServerIDs {
 		sid = strings.TrimSpace(sid)
-		if len(req.AllowedServerIDs) > 0 && !slices.Contains(req.AllowedServerIDs, sid) {
+		if sid == "" {
 			continue
 		}
-		if _, ok := srvByID[sid]; ok && !slices.Contains(targetServerIDs, sid) {
+		if len(req.AllowedServerIDs) > 0 && !slices.Contains(req.AllowedServerIDs, sid) {
+			return nil, fmt.Errorf("%w: 无权检验服务器 %s", vault.ErrForbidden, sid)
+		}
+		if _, ok := srvByID[sid]; !ok {
+			return nil, fmt.Errorf("%w: 未找到目标受管主机 %s", vault.ErrNotFound, sid)
+		}
+		if !slices.Contains(targetServerIDs, sid) {
 			targetServerIDs = append(targetServerIDs, sid)
 		}
 	}
-	// If neither assets nor servers specified, check all enabled assets & monitored servers within scope
-	if len(targetAssetIDs) == 0 && len(targetServerIDs) == 0 {
+	if len(req.ServerIDs) > 0 && len(req.AssetIDs) == 0 {
+		for _, sid := range targetServerIDs {
+			for _, a := range cfg.Assets {
+				if a.Enabled && a.Kind != vault.BusinessKindRetired && a.ServerID == sid {
+					if len(req.AllowedServerIDs) > 0 && !assetWithinServerScope(a, req.AllowedServerIDs) {
+						continue
+					}
+					if !slices.Contains(targetAssetIDs, a.ID) {
+						targetAssetIDs = append(targetAssetIDs, a.ID)
+					}
+				}
+			}
+		}
+	}
+	if !explicitFilter {
 		for _, a := range cfg.Assets {
 			if !a.Enabled || a.Kind == vault.BusinessKindRetired {
 				continue
@@ -782,24 +1112,68 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 			}
 		}
 	}
+	if len(targetAssetIDs) == 0 && len(targetServerIDs) == 0 {
+		return nil, fmt.Errorf("%w: 当前范围内没有可供安全门禁检验的业务资产或受管主机", vault.ErrInvalidInput)
+	}
+
+	rt := s.store.GetBusinessRuntimeState()
+	hostSnaps := make(map[string]*vault.HostDefenseSnapshot, len(targetServerIDs))
+	assetSnaps := make(map[string]*vault.BusinessAssetSnapshot, len(targetAssetIDs))
+	for _, sid := range targetServerIDs {
+		hostSnaps[sid] = rt.HostSnapshots[sid]
+	}
+	for _, aid := range targetAssetIDs {
+		assetSnaps[aid] = rt.AssetSnapshots[aid]
+	}
+	activeChains := rt.AttackChains
 
 	refresh := true
 	if req.Refresh != nil {
 		refresh = *req.Refresh
 	}
 	if refresh {
+		dryOpts := inspectOpts{dryRun: true, waitInFlight: true, returnProbeError: true}
 		for _, sid := range targetServerIDs {
-			_, _ = s.inspectHostInternal(ctx, srvByID[sid], req.AllowedServerIDs)
+			if ctx.Err() != nil {
+				hostSnaps[sid] = &vault.HostDefenseSnapshot{
+					ServerID: sid, ServerName: srvByID[sid].Name, Reachable: false,
+					Error: fmt.Sprintf("门禁实时巡检超时中止: %v", ctx.Err()),
+				}
+				continue
+			}
+			hs, hErr := s.inspectHostWithOpts(ctx, srvByID[sid], req.AllowedServerIDs, dryOpts)
+			if hs != nil {
+				hostSnaps[sid] = hs
+			} else if hErr != nil {
+				hostSnaps[sid] = &vault.HostDefenseSnapshot{
+					ServerID: sid, ServerName: srvByID[sid].Name, Reachable: false,
+					Error: hErr.Error(),
+				}
+			}
 		}
 		for _, aid := range targetAssetIDs {
 			a := assetByID[aid]
+			if ctx.Err() != nil {
+				assetSnaps[aid] = &vault.BusinessAssetSnapshot{
+					AssetID: aid, AssetName: a.Name,
+					Error: fmt.Sprintf("门禁实时巡检超时中止: %v", ctx.Err()),
+				}
+				continue
+			}
 			doActive := req.IncludeActiveMutation && a.ActiveMutationProbe
-			_, _ = s.inspectAssetInternal(ctx, a, true, doActive, false, req.AllowedServerIDs)
+			asnap, aErr := s.inspectAssetWithOpts(ctx, a, true, doActive, false, req.AllowedServerIDs, dryOpts)
+			if asnap != nil {
+				assetSnaps[aid] = asnap
+			} else if aErr != nil {
+				assetSnaps[aid] = &vault.BusinessAssetSnapshot{
+					AssetID: aid, AssetName: a.Name,
+					Error: aErr.Error(),
+				}
+			}
 		}
-		s.recomputeAndDispatchAttackChains()
+		activeChains = s.recomputeAttackChainsWithOpts(true, hostSnaps, assetSnaps)
 	}
 
-	rt := s.store.GetBusinessRuntimeState()
 	var checks []vault.PreFlightCheckItem
 	var blocking []string
 
@@ -816,24 +1190,42 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 	// Host-level Pre-Flight Gate Checks
 	for _, sid := range targetServerIDs {
 		srv := srvByID[sid]
-		hs := rt.HostSnapshots[sid]
+		hs := hostSnaps[sid]
 		if hs == nil || !hs.Reachable {
+			detail := "无法获取最新主机纵深基线快照（主机离线或尚未巡检）"
+			if hs != nil && hs.Error != "" {
+				detail = hs.Error
+			}
 			recordCheck(vault.PreFlightCheckItem{
 				Category: "host", RuleKind: "host_reachable", Target: srv.Name,
 				Title: "主机可达性与基线采集", Status: "fail", Severity: "critical",
-				Detail:      "无法获取最新主机纵深基线快照（主机离线或尚未巡检）",
+				Detail:      detail,
 				Remediation: "确认 SSH 连通性并执行一次主机纵深巡检",
 			})
 			continue
 		}
 
-		// 1. 443 blackhole
+		// 1. 443 blackhole (fail-closed on leaked/error; warn if public 443 unchecked)
+		hasPublic443 := false
+		for _, nb := range hs.NetworkBoundary {
+			if nb.Port == 443 && nb.PublicReachable != "closed" {
+				hasPublic443 = true
+				break
+			}
+		}
 		if hs.Blackhole443.Status == "leaked" {
 			recordCheck(vault.PreFlightCheckItem{
 				Category: "anti_osint", RuleKind: "biz_443_blackhole_missing", Target: srv.Name,
 				Title: "公网 IP :443 默认黑洞", Status: "fail", Severity: "critical",
 				Detail:      hs.Blackhole443.Detail,
 				Remediation: "在 Nginx/Caddy 配置 default_server 443 + ssl_reject_handshake on",
+			})
+		} else if hs.Blackhole443.Status == "error" || (isPublicOrRoutableHost(srv.Host) && hasPublic443 && (!hs.Blackhole443.Checked || hs.Blackhole443.Status == "unchecked" || hs.Blackhole443.Status == "")) {
+			recordCheck(vault.PreFlightCheckItem{
+				Category: "anti_osint", RuleKind: "biz_443_blackhole_missing", Target: srv.Name,
+				Title: "公网 IP :443 默认黑洞", Status: "warn", Severity: "warning",
+				Detail:      fallbackString(hs.Blackhole443.Detail, "公网 :443 黑洞探测未完成或出错，无法确认拦截状态"),
+				Remediation: "核查外网探测节点连通性并验证 443 default_server ssl_reject_handshake on",
 			})
 		} else {
 			recordCheck(vault.PreFlightCheckItem{
@@ -895,7 +1287,8 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 			if len(hs.SSHDPosture.WeakFindings) > 0 {
 				st := "warn"
 				sev := "warning"
-				if hs.SSHDPosture.PermitEmptyPasswords == "yes" || (hs.SSHDPosture.PermitRootLogin == "yes" && hs.SSHDPosture.PasswordAuth == "yes") {
+				if hs.SSHDPosture.PermitEmptyPasswords == "yes" ||
+					(hs.SSHDPosture.PermitRootLogin == "yes" && (hs.SSHDPosture.PasswordAuth == "yes" || hs.SSHDPosture.KbdInteractiveAuth == "yes")) {
 					st = "fail"
 					sev = "critical"
 				}
@@ -928,9 +1321,55 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 	// Asset-level Pre-Flight Gate Checks
 	for _, aid := range targetAssetIDs {
 		asset := assetByID[aid]
-		asnap := rt.AssetSnapshots[aid]
+		asnap := assetSnaps[aid]
 		if asnap == nil {
+			recordCheck(vault.PreFlightCheckItem{
+				Category: "availability", RuleKind: "asset_snapshot_missing", Target: asset.Name,
+				Title: "业务资产实时基线快照", Status: "fail", Severity: "critical",
+				Detail:      "未能获取到该业务资产的最新运行态与安全基线快照",
+				Remediation: "请确认宿主机与站点连通后重新触发门禁刷新",
+			})
 			continue
+		}
+		if asnap.Error != "" {
+			recordCheck(vault.PreFlightCheckItem{
+				Category: "availability", RuleKind: "asset_probe_error", Target: asset.Name,
+				Title: "业务资产实态采集完整性", Status: "fail", Severity: "critical",
+				Detail:      asnap.Error,
+				Remediation: "排查宿主机 SSH 连通性或业务巡检超时后重试门禁",
+			})
+		}
+		// 0. Site liveness, TLS validity & container/service runtime health
+		if asnap.Site.Configured {
+			if !asnap.Site.Reachable || !asnap.Site.APIStatusOK {
+				recordCheck(vault.PreFlightCheckItem{
+					Category: "availability", RuleKind: "biz_site_down", Target: asset.Name,
+					Title: "对外业务端点可达性与状态码", Status: "fail", Severity: "critical",
+					Detail:      fallbackString(asnap.Site.Error, fmt.Sprintf("HTTP %d (可达=%v)", asnap.Site.StatusCode, asnap.Site.Reachable)),
+					Remediation: "确认对外业务站点恢复 2xx/3xx 正常响应后再放行上线",
+				})
+			} else if asnap.Site.TLSEnabled && asnap.Site.TLSExpiryAt != nil && (!asnap.Site.TLSValid || asnap.Site.TLSDaysLeft <= 3) {
+				recordCheck(vault.PreFlightCheckItem{
+					Category: "availability", RuleKind: "biz_tls_expiring", Target: asset.Name,
+					Title: "业务 HTTPS 证书有效性", Status: "fail", Severity: "critical",
+					Detail:      fmt.Sprintf("TLS 证书校验失败或即将过期（有效=%v，剩余 %d 天）", asnap.Site.TLSValid, asnap.Site.TLSDaysLeft),
+					Remediation: "立即续签并重载有效 TLS 证书",
+				})
+			} else {
+				recordCheck(vault.PreFlightCheckItem{
+					Category: "availability", RuleKind: "biz_site_down", Target: asset.Name,
+					Title: "对外业务端点可达性与证书", Status: "pass", Severity: "info",
+					Detail: fmt.Sprintf("HTTP %d (%dms)", asnap.Site.StatusCode, asnap.Site.LatencyMs),
+				})
+			}
+		}
+		if asnap.FaultDomain == vault.BusinessFaultContainerDown || asnap.FaultDomain == vault.BusinessFaultServiceDown {
+			recordCheck(vault.PreFlightCheckItem{
+				Category: "availability", RuleKind: "biz_runtime_down", Target: asset.Name,
+				Title: "容器 / 守护进程运行态健康", Status: "fail", Severity: "critical",
+				Detail:      fallbackString(asnap.FaultSummary, string(asnap.FaultDomain)),
+				Remediation: "恢复目标容器或 systemd 守护进程至运行态",
+			})
 		}
 
 		// 1. Gateway sensitive paths & active mutations
@@ -944,12 +1383,22 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 					Detail:      fallbackString(asnap.GatewayAudit.Summary, "检出网关解析绕过或上传目录脚本执行风险"),
 					Remediation: "在反代补齐 .git/.env/uploads 严格阻断与路径归一化拦截",
 				})
-			} else if hasPathGap || len(asnap.GatewayAudit.CaseInsensitiveBypassRisk) > 0 {
+			} else if hasPathGap || len(asnap.GatewayAudit.CaseInsensitiveBypassRisk) > 0 || len(asnap.GatewayAudit.BaotaOverwriteRisk) > 0 {
+				var gapDetails []string
+				if len(asnap.GatewayAudit.SensitivePathsUnblocked) > 0 {
+					gapDetails = append(gapDetails, "未阻断敏感路径: "+strings.Join(asnap.GatewayAudit.SensitivePathsUnblocked, ", "))
+				}
+				if len(asnap.GatewayAudit.CaseInsensitiveBypassRisk) > 0 {
+					gapDetails = append(gapDetails, strings.Join(asnap.GatewayAudit.CaseInsensitiveBypassRisk, "；"))
+				}
+				if len(asnap.GatewayAudit.BaotaOverwriteRisk) > 0 {
+					gapDetails = append(gapDetails, strings.Join(asnap.GatewayAudit.BaotaOverwriteRisk, "；"))
+				}
 				recordCheck(vault.PreFlightCheckItem{
 					Category: "gateway_tls", RuleKind: "biz_gateway_bypass_risk", Target: asset.Name,
 					Title: "敏感路径阻断与解析一致性", Status: "warn", Severity: "warning",
-					Detail:      "存在未阻断敏感路径或大小写拦截风险：" + strings.Join(asnap.GatewayAudit.SensitivePathsUnblocked, ", "),
-					Remediation: "补充反代敏感路径拦截规则",
+					Detail:      strings.Join(gapDetails, "；"),
+					Remediation: "补充反代敏感路径拦截规则并避免面板覆写覆盖",
 				})
 			} else {
 				recordCheck(vault.PreFlightCheckItem{
@@ -1033,7 +1482,7 @@ func (s *Service) RunPreFlightGate(ctx context.Context, req PreFlightGateRequest
 	}
 
 	// Cross-layer attack chains affecting target assets or servers
-	for _, ch := range rt.AttackChains {
+	for _, ch := range activeChains {
 		matchesScope := false
 		for _, sid := range ch.ServerIDs {
 			if slices.Contains(targetServerIDs, sid) {

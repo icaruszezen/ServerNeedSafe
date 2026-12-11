@@ -116,6 +116,7 @@ func (s *Server) handleUpdateVulnConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.cfg.Vuln.Wake()
+	s.cfg.Vuln.SyncExploitableAlerts()
 	if len(newlyEnabled) > 0 {
 		s.cfg.Vuln.TriggerAsyncSync(newlyEnabled)
 	}
@@ -168,6 +169,7 @@ func (s *Server) handleDeleteCustomVulnApp(w http.ResponseWriter, r *http.Reques
 		writeDomainError(w, err)
 		return
 	}
+	s.cfg.Vuln.SyncExploitableAlerts()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"settings": view,

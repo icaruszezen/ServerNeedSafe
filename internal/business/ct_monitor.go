@@ -1,6 +1,7 @@
 package business
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -27,9 +28,21 @@ var multiLabelPublicSuffixes = map[string]bool{
 	"com.sg": true, "com.my": true, "co.kr": true, "com.br": true,
 }
 
-// ExtractApexDomain extracts the registrable apex domain from a hostname (ignoring raw IPs/localhost).
+// ExtractApexDomain extracts the registrable apex domain from a hostname/URL (ignoring raw IPs/localhost).
 func ExtractApexDomain(rawHost string) string {
 	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if strings.Contains(h, "://") {
+		if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+			h = strings.ToLower(u.Hostname())
+		}
+	} else if idx := strings.IndexByte(h, '/'); idx > 0 {
+		h = h[:idx]
+	}
+	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+		h = hostOnly
+	} else if idx := strings.IndexByte(h, ':'); idx > 0 && !strings.Contains(h, "]") {
+		h = h[:idx]
+	}
 	h = strings.TrimPrefix(h, "*.")
 	h = strings.Trim(h, ".[]")
 	if h == "" || h == "localhost" || net.ParseIP(h) != nil || !strings.Contains(h, ".") {
@@ -82,10 +95,14 @@ func matchesCTAllowlist(domain string, registered map[string]bool, allowPatterns
 	if registered[d] {
 		return true
 	}
-	if strings.HasPrefix(d, "*.") {
-		base := strings.TrimPrefix(d, "*.")
-		if registered[base] {
-			return true
+	// Support wildcard entries registered in BusinessAsset.Domains (e.g. "*.example.com" covers "api.example.com"),
+	// without automatically allowing an unregistered wildcard cert "*.example.com" just because bare "example.com" is registered.
+	for reg := range registered {
+		if strings.HasPrefix(reg, "*.") {
+			suffix := strings.TrimPrefix(reg, "*")
+			if strings.HasSuffix(d, suffix) && len(d) > len(suffix) {
+				return true
+			}
 		}
 	}
 	for _, rawPat := range allowPatterns {
@@ -136,9 +153,9 @@ func FetchCTDomainSnapshot(
 	if base == "" {
 		base = defaultCTBaseURL
 	}
-	endpoint := fmt.Sprintf("%s/?q=%s&output=json", base, url.QueryEscape("%."+apex))
+	endpoint := fmt.Sprintf("%s/?q=%s&output=json&exclude=expired", base, url.QueryEscape("%."+apex))
 
-	client := buildBusinessHTTPClient(baseClient, proxyURL, false, 12*time.Second, true)
+	client := buildBusinessHTTPClient(baseClient, proxyURL, false, 12*time.Second, false)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		snap.Error = err.Error()
@@ -159,14 +176,19 @@ func FetchCTDomainSnapshot(
 		return snap
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
 	if err != nil {
 		snap.Error = fmt.Sprintf("读取 CT 响应失败: %v", err)
 		return snap
 	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		snap.Error = "CT 日志接口未返回合法 JSON 数组"
+		return snap
+	}
 
 	var entries []crtShEntry
-	if err := json.Unmarshal(body, &entries); err != nil {
+	if err := json.Unmarshal(trimmed, &entries); err != nil {
 		snap.Error = fmt.Sprintf("解析 CT JSON 失败: %v", err)
 		return snap
 	}
@@ -256,11 +278,24 @@ func truncateCTIssuer(raw string) string {
 	return s
 }
 
-// RunCTScanNow scans CT logs for all registered apex domains (or specific requested domains).
+// RunCTScanNow scans CT logs for all registered apex domains (or specific requested registered domains).
 func (s *Service) RunCTScanNow(ctx context.Context, targetDomains []string) ([]*vault.CTDomainSnapshot, error) {
 	if s.store == nil || !s.store.IsReady() {
 		return nil, vault.ErrVaultNotInit
 	}
+	release, ok := s.acquireInFlight("ct:scan")
+	if !ok {
+		rt := s.store.GetBusinessRuntimeState()
+		var cached []*vault.CTDomainSnapshot
+		for _, snap := range rt.CTSnapshots {
+			if snap != nil {
+				cached = append(cached, snap)
+			}
+		}
+		return cached, nil
+	}
+	defer release()
+
 	cfg, err := s.store.GetBusinessSettings()
 	if err != nil {
 		return nil, err
@@ -269,6 +304,10 @@ func (s *Service) RunCTScanNow(ctx context.Context, targetDomains []string) ([]*
 	registered := make(map[string]bool)
 	apexSet := make(map[string]bool)
 	for _, a := range cfg.Assets {
+		// Deliberately do NOT allowlist RetiredTargets or retired assets so unexpected cert re-issuance triggers alerts!
+		if a.Kind == vault.BusinessKindRetired {
+			continue
+		}
 		for _, d := range a.Domains {
 			ld := strings.ToLower(strings.TrimSpace(d))
 			if ld != "" {
@@ -280,31 +319,47 @@ func (s *Service) RunCTScanNow(ctx context.Context, targetDomains []string) ([]*
 				}
 			}
 		}
-		for _, rt := range a.RetiredTargets {
-			clean := strings.ToLower(strings.TrimSpace(rt))
-			if strings.Contains(clean, "://") {
-				if u, uErr := url.Parse(clean); uErr == nil {
-					clean = strings.ToLower(u.Hostname())
-				}
-			}
-			if clean != "" {
-				registered[clean] = true
-			}
-		}
 	}
 
 	var apexes []string
 	if len(targetDomains) > 0 {
 		for _, raw := range targetDomains {
-			if apex := ExtractApexDomain(raw); apex != "" && !slices.Contains(apexes, apex) {
+			apex := ExtractApexDomain(raw)
+			if apex == "" {
+				continue
+			}
+			// Only allow scanning registered apex domains to prevent persisting arbitrary unowned domains.
+			if !apexSet[apex] {
+				return nil, fmt.Errorf("%w: 域名 %s 不在已纳管业务资产主域名列表中", vault.ErrInvalidInput, apex)
+			}
+			if !slices.Contains(apexes, apex) {
 				apexes = append(apexes, apex)
 			}
 		}
+		if len(apexes) == 0 {
+			return nil, fmt.Errorf("%w: 未指定有效的已纳管主域名", vault.ErrInvalidInput)
+		}
 	} else {
+		// Order by oldest CheckedAt first so large domain lists rotate fairly instead of starving later alphabetical apexes.
+		rt := s.store.GetBusinessRuntimeState()
 		for ap := range apexSet {
 			apexes = append(apexes, ap)
 		}
-		sort.Strings(apexes)
+		sort.Slice(apexes, func(i, j int) bool {
+			si := rt.CTSnapshots[apexes[i]]
+			sj := rt.CTSnapshots[apexes[j]]
+			var ti, tj time.Time
+			if si != nil {
+				ti = si.CheckedAt
+			}
+			if sj != nil {
+				tj = sj.CheckedAt
+			}
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return apexes[i] < apexes[j]
+		})
 	}
 	if len(apexes) > 10 {
 		apexes = apexes[:10]
@@ -321,6 +376,9 @@ func (s *Service) RunCTScanNow(ctx context.Context, targetDomains []string) ([]*
 	now := time.Now().UTC()
 	var results []*vault.CTDomainSnapshot
 	for idx, apex := range apexes {
+		if ctx.Err() != nil {
+			return results, ctx.Err()
+		}
 		if idx > 0 {
 			// Gentle spacing to avoid crt.sh rate limits
 			t := time.NewTimer(300 * time.Millisecond)
@@ -332,6 +390,9 @@ func (s *Service) RunCTScanNow(ctx context.Context, targetDomains []string) ([]*
 			}
 		}
 		snap := FetchCTDomainSnapshot(ctx, s.httpClient, s.ctBaseURL, cfg.GlobalHTTPProxyURL, apex, registered, cfg.CTAllowedSubdomains, now)
+		if ctx.Err() != nil && snap.Error != "" {
+			return results, ctx.Err()
+		}
 		var events []vault.BusinessSecurityEvent
 		if snap.Error == "" && ctRuleEnabled && (len(snap.ShadowSubdomains) > 0 || len(snap.RecentCerts) > 0) {
 			var summaryParts []string

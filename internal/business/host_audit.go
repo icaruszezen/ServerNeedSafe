@@ -205,31 +205,46 @@ if command -v tailscale >/dev/null 2>&1; then
     printf "TS_SELF_JSON=%s\n" "$(printf "%s" "$TS_ST" | tr -d '\r\n' | head -c 8192)"
   fi
 fi
+WG_LIVE_IFACES=""
 if command -v wg >/dev/null 2>&1; then
-  sns_low 2 wg show all dump | awk 'NF>=5 {print "WG_PEER=" $1 "|" substr($2,1,8) "|" $5}' | head -n 30
+  WG_AIP=$(sns_low 2 wg show all allowed-ips || true)
+  if [ -n "$WG_AIP" ]; then
+    printf "%s\n" "$WG_AIP" | awk 'NF>=3 {ips=$3; for(i=4;i<=NF;i++) ips=ips "," $i; print "WG_PEER=" $1 "|" substr($2,1,8) "|" ips}' | head -n 40
+    WG_LIVE_IFACES=$(printf "%s\n" "$WG_AIP" | awk 'NF>=1 {print $1}' | sort -u | tr '\n' ' ')
+  fi
 fi
 for wgcfg in /etc/wireguard/*.conf; do
   [ -r "$wgcfg" ] || continue
   wgbase=$(basename "$wgcfg" .conf)
-  sns_low 2 awk -v ifn="$wgbase" 'BEGIN{IGNORECASE=1} /^[[:space:]]*AllowedIPs[[:space:]]*=/ {sub(/^[[:space:]]*AllowedIPs[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, ""); print "WG_CONF=" ifn "|" $0}' "$wgcfg" | head -n 20
+  case " $WG_LIVE_IFACES " in *" $wgbase "*) continue ;; esac
+  sns_low 2 awk -v ifn="$wgbase" '{low=tolower($0)} low ~ /^[[:space:]]*allowedips[[:space:]]*=/ {sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*/, ""); print "WG_CONF=" ifn "|" $0}' "$wgcfg" | head -n 20
 done
 if command -v ip >/dev/null 2>&1; then
   sns_low 2 ip rule show | head -n 40 | sed 's/^/IP_RULE=/'
-  sns_low 2 ip route show table all | awk '/table[[:space:]]+/ && $0 !~ /table[[:space:]]+(local|main|default)([[:space:]]|$)/ {print "IP_RT=" $0}' | head -n 60
+  sns_low 2 ip route show table all | awk '/table[[:space:]]+/ && $0 !~ /table[[:space:]]+(local|main|default|253|254|255)([[:space:]]|$)/ {print "IP_RT=" $0}' | head -n 60
   sns_low 2 ip -4 -o addr show | awk '$2 ~ /^(docker|br-)/ {print "DOCKER_BR=" $2 "|" $4}' | head -n 16
 fi
 
 echo "===BIZ_HOST:EGRESS_IMDS==="
+echo "EG_CHECKED=1"
 if command -v curl >/dev/null 2>&1; then
-  IMDS_CODE=$(sns_low 2 curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 1 http://169.254.169.254/latest/meta-data/ || echo "000")
-  printf "IMDS_V1_CODE=%s\n" "${IMDS_CODE:-000}"
+  IMDS_CODE=$(sns_low 2 env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy -u ALL_PROXY curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 1 --max-time 1 http://169.254.169.254/latest/meta-data/ || true)
+  case "$IMDS_CODE" in
+    [0-9][0-9][0-9]) printf "IMDS_V1_CODE=%s\n" "$IMDS_CODE" ;;
+    *) echo "IMDS_V1_CODE=000" ;;
+  esac
 fi
 if command -v iptables >/dev/null 2>&1; then
-  sns_low 2 iptables -S OUTPUT | awk '/(DROP|REJECT)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_IPT=" $0}' | head -n 30
-  sns_low 2 iptables -S DOCKER-USER | awk '/(DROP|REJECT)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_DOCKER=" $0}' | head -n 30
+  sns_low 2 iptables -S OUTPUT | awk '/(DROP|REJECT)/ && /-d[[:space:]]+(127\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|169\.254\.)/ {print "EG_IPT=" $0}' | head -n 30
+  sns_low 2 iptables -S DOCKER-USER | awk '/(DROP|REJECT)/ && /-d[[:space:]]+(127\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|169\.254\.)/ {print "EG_DOCKER=" $0}' | head -n 30
 fi
 if command -v nft >/dev/null 2>&1; then
-  sns_low 2 nft list ruleset | awk '/(drop|reject)/ && /(127\.0\.0\.|10\.0\.0\.|172\.16\.|192\.168\.|169\.254\.169\.254)/ {print "EG_NFT=" $0}' | head -n 30
+  sns_low 2 nft list ruleset | awk '
+    /^[[:space:]]*chain[[:space:]]+/ {in_eg=0; ch=1; next}
+    ch && /hook[[:space:]]+(output|forward)/ {in_eg=1}
+    /^[[:space:]]*\}/ {in_eg=0; ch=0}
+    in_eg && /(drop|reject)/ && /daddr/ && /(127\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|192\.168\.|169\.254\.)/ {print "EG_NFT=" $0}
+  ' | head -n 30
 fi
 
 echo "===BIZ_HOST:COMPONENTS==="
@@ -681,6 +696,8 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 		case "EGRESS_IMDS":
 			res.EgressAudit.Checked = true
 			switch {
+			case line == "EG_CHECKED=1":
+				res.EgressAudit.Checked = true
 			case strings.HasPrefix(line, "IMDS_V1_CODE="):
 				res.EgressAudit.IMDSv1Checked = true
 				code, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "IMDS_V1_CODE=")))
@@ -690,16 +707,24 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 				}
 			case strings.HasPrefix(line, "EG_IPT=") || strings.HasPrefix(line, "EG_DOCKER=") || strings.HasPrefix(line, "EG_NFT="):
 				rule := line[strings.IndexByte(line, '=')+1:]
+				lowRule := strings.ToLower(rule)
+				// Reject source-only / inbound anti-spoofing rules that do not constrain destination egress.
+				if strings.HasPrefix(line, "EG_NFT=") && strings.Contains(lowRule, "saddr") && !strings.Contains(lowRule, "daddr") {
+					break
+				}
+				if (strings.HasPrefix(line, "EG_IPT=") || strings.HasPrefix(line, "EG_DOCKER=")) && strings.Contains(lowRule, " -s ") && !strings.Contains(lowRule, " -d ") {
+					break
+				}
 				if len(res.EgressAudit.EgressRulesFound) < 20 {
 					res.EgressAudit.EgressRulesFound = append(res.EgressAudit.EgressRulesFound, rule)
 				}
-				if strings.Contains(rule, "127.0.0.") {
+				if ruleMatchesEgressDest(lowRule, "loopback") {
 					res.EgressAudit.BlocksLoopback = true
 				}
-				if strings.Contains(rule, "10.0.0.") || strings.Contains(rule, "172.16.") || strings.Contains(rule, "192.168.") {
+				if ruleMatchesEgressDest(lowRule, "private") {
 					res.EgressAudit.BlocksPrivateNet = true
 				}
-				if strings.Contains(rule, "169.254.169.254") {
+				if ruleMatchesEgressDest(lowRule, "metadata") {
 					res.EgressAudit.BlocksMetadata = true
 				}
 			}
@@ -1678,7 +1703,7 @@ func BuildHostDefenseSnapshot(
 
 	// Event: Pillar 5 - Application Egress Unrestricted (noise-controlled: only when public Web/CMS co-locates with local SSRF jump targets)
 	if egressAudit.Checked && hasPublicWeb && (len(localHighRisk) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) &&
-		!(egressAudit.BlocksLoopback && egressAudit.BlocksPrivateNet && egressAudit.BlocksMetadata) {
+		!(egressAudit.BlocksPrivateNet && egressAudit.BlocksMetadata) {
 		var missingEg []string
 		if !egressAudit.BlocksMetadata {
 			missingEg = append(missingEg, "未封禁云元数据 169.254.169.254")
@@ -1687,7 +1712,7 @@ func BuildHostDefenseSnapshot(
 			missingEg = append(missingEg, "未封禁 RFC1918 私有网段")
 		}
 		if !egressAudit.BlocksLoopback {
-			missingEg = append(missingEg, "未限制回环 127.0.0.0/8 跨容器出网")
+			missingEg = append(missingEg, "未限制跨容器访问回环 127.0.0.0/8（可选加固）")
 		}
 		addHostEvent(
 			"biz_egress_unrestricted", "ssrf_colocation",
@@ -1715,22 +1740,16 @@ func BuildHostDefenseSnapshot(
 			meshAnomalies = append(meshAnomalies, "内核 ip_forward=1")
 		}
 	}
-	expectedMeshSubnets := make(map[string]bool)
+	var expectedMeshSubnets []string
 	for _, a := range hostedAssets {
 		for _, sn := range a.MeshExpectedSubnets {
-			expectedMeshSubnets[strings.ToLower(strings.TrimSpace(sn))] = true
+			if t := strings.TrimSpace(sn); t != "" && !slices.Contains(expectedMeshSubnets, t) {
+				expectedMeshSubnets = append(expectedMeshSubnets, t)
+			}
 		}
 	}
 	for _, wgBroad := range raw.TunnelMesh.WireGuardBroadPeers {
-		// Check whether the broad CIDR inside this finding is explicitly allowlisted
-		allowlisted := false
-		for exp := range expectedMeshSubnets {
-			if exp != "" && strings.Contains(strings.ToLower(wgBroad), exp) {
-				allowlisted = true
-				break
-			}
-		}
-		if !allowlisted {
+		if !isWireGuardFindingAllowlisted(wgBroad, expectedMeshSubnets) {
 			meshAnomalies = append(meshAnomalies, wgBroad)
 		}
 	}
@@ -1822,10 +1841,83 @@ func isNFTRuleSourceOrPrivateRestricted(nftLine string) bool {
 	return false
 }
 
+func ruleMatchesEgressDest(lowRule, kind string) bool {
+	// Extract destination portion after -d / daddr when present so source addresses never trigger false match.
+	scope := lowRule
+	if idx := strings.Index(lowRule, "daddr"); idx >= 0 {
+		scope = lowRule[idx:]
+	} else if idx := strings.Index(lowRule, " -d "); idx >= 0 {
+		scope = lowRule[idx:]
+	}
+	switch kind {
+	case "loopback":
+		return strings.Contains(scope, "127.0.0.") || strings.Contains(scope, "127.0.0.0/8")
+	case "metadata":
+		return strings.Contains(scope, "169.254.169.254") || strings.Contains(scope, "169.254.0.0/16")
+	case "private":
+		if strings.Contains(scope, "10.0.0.0/8") || strings.Contains(scope, "10.0.0.") ||
+			strings.Contains(scope, "192.168.0.0/16") || strings.Contains(scope, "192.168.") ||
+			strings.Contains(scope, "172.16.0.0/12") {
+			return true
+		}
+		for oct := 16; oct <= 31; oct++ {
+			if strings.Contains(scope, fmt.Sprintf("172.%d.", oct)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRFC1918RouteLine(low string) bool {
+	if strings.HasPrefix(low, "10.") || strings.HasPrefix(low, "192.168.") {
+		return true
+	}
+	for oct := 16; oct <= 31; oct++ {
+		if strings.HasPrefix(low, fmt.Sprintf("172.%d.", oct)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWireGuardFindingAllowlisted checks via parsed netip.Prefix whether the CIDR in a WireGuard
+// broad-peer finding is explicitly covered by the configured MeshExpectedSubnets allowlist.
+func isWireGuardFindingAllowlisted(finding string, expectedSubnets []string) bool {
+	if len(expectedSubnets) == 0 {
+		return false
+	}
+	var foundPfx netip.Prefix
+	hasPfx := false
+	for _, tok := range strings.Fields(finding) {
+		clean := strings.Trim(tok, "(),;[]（）：")
+		if p, err := netip.ParsePrefix(clean); err == nil {
+			foundPfx = p.Masked()
+			hasPfx = true
+			break
+		}
+	}
+	if !hasPfx {
+		return false
+	}
+	for _, rawExp := range expectedSubnets {
+		exp, err := netip.ParsePrefix(strings.TrimSpace(rawExp))
+		if err != nil {
+			continue
+		}
+		exp = exp.Masked()
+		if exp == foundPfx || (exp.Contains(foundPfx.Addr()) && foundPfx.Bits() >= exp.Bits()) {
+			return true
+		}
+	}
+	return false
+}
+
 // findBroadWireGuardAllowedIPs inspects a WireGuard peer's comma-separated AllowedIPs for overly broad
-// default routes (0.0.0.0/0, ::/0) or wide RFC1918 blocks (/8, /12, /16) that increase lateral-movement blast radius.
+// default routes (0.0.0.0/0, ::/0, split-default /1) or wide private/CGNAT blocks that increase lateral-movement blast radius.
 func findBroadWireGuardAllowedIPs(iface, peerHint, allowedCSV string) []string {
 	var out []string
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
 	for _, rawTok := range strings.Split(allowedCSV, ",") {
 		tok := strings.TrimSpace(rawTok)
 		if tok == "" || tok == "(none)" {
@@ -1835,12 +1927,17 @@ func findBroadWireGuardAllowedIPs(iface, peerHint, allowedCSV string) []string {
 		if err != nil {
 			continue
 		}
+		pfx = pfx.Masked()
 		bits := pfx.Bits()
 		addr := pfx.Addr().Unmap()
-		if bits == 0 {
-			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 包含全流量默认路由 %s", iface, peerHint, pfx.String()))
+		if bits == 0 || bits == 1 {
+			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 包含全流量/分半默认路由 %s", iface, peerHint, pfx.String()))
 		} else if addr.Is4() && bits <= 16 && addr.IsPrivate() {
 			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 授权过宽私网段 %s（建议收敛至精确 /24 或 /32）", iface, peerHint, pfx.String()))
+		} else if addr.Is4() && bits <= 12 && cgnat.Contains(addr) {
+			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 授权过宽 CGNAT 网段 %s（建议收敛至精确主机 /32）", iface, peerHint, pfx.String()))
+		} else if addr.Is6() && addr.IsPrivate() && bits <= 16 {
+			out = append(out, fmt.Sprintf("WireGuard %s (%s) AllowedIPs 授权过宽 IPv6 私网段 %s", iface, peerHint, pfx.String()))
 		}
 	}
 	return out
@@ -1863,21 +1960,24 @@ func detectPolicyRouteAnomalies(rules, routes []string, tailscaleRunning bool) [
 		}
 		if strings.HasPrefix(low, "default ") {
 			anomalies = append(anomalies, fmt.Sprintf("策略路由表存在非默认表缺省出口路由: %s", rt))
-		} else if !isTailscaleTable && (strings.HasPrefix(low, "10.") || strings.HasPrefix(low, "172.16.") || strings.HasPrefix(low, "192.168.")) &&
+		} else if !isTailscaleTable && isRFC1918RouteLine(low) &&
 			(strings.Contains(low, " dev wg") || strings.Contains(low, " dev tun") || strings.Contains(low, " dev tailscale")) {
 			anomalies = append(anomalies, fmt.Sprintf("虚拟组网策略路由表指向私有网段: %s", rt))
 		}
 	}
 	for _, r := range rules {
 		low := strings.ToLower(strings.TrimSpace(r))
-		if low == "" || strings.Contains(low, "lookup local") || strings.Contains(low, "lookup main") || strings.Contains(low, "lookup default") {
+		if low == "" ||
+			strings.Contains(low, "lookup local") || strings.Contains(low, "lookup main") || strings.Contains(low, "lookup default") ||
+			strings.HasSuffix(low, "lookup 255") || strings.HasSuffix(low, "lookup 254") || strings.HasSuffix(low, "lookup 253") ||
+			strings.Contains(low, "lookup 255 ") || strings.Contains(low, "lookup 254 ") || strings.Contains(low, "lookup 253 ") {
 			continue
 		}
 		if tailscaleRunning && (strings.Contains(low, "lookup 52") || strings.Contains(low, "fwmark 0x80000")) {
 			continue
 		}
-		if strings.Contains(low, "from all") && strings.Contains(low, "lookup ") {
-			anomalies = append(anomalies, fmt.Sprintf("检测到自定义全流量 Linux 策略路由规则: %s", r))
+		if strings.Contains(low, "lookup ") && (strings.Contains(low, "from ") || strings.Contains(low, "iif ")) {
+			anomalies = append(anomalies, fmt.Sprintf("检测到自定义 Linux 策略路由规则: %s", r))
 		}
 	}
 	if len(anomalies) > 10 {
@@ -1946,16 +2046,28 @@ func extractComponentVersion(componentID, raw string) string {
 	return s
 }
 
-// extractNginxLoadedModules parses `nginx -V` configure arguments to collect compiled/enabled optional modules.
+// extractNginxLoadedModules parses `nginx -V` configure arguments to collect statically compiled optional modules.
 func extractNginxLoadedModules(configureArgs string) []string {
 	var mods []string
+	ignoredFlags := map[string]bool{
+		"cc-opt": true, "ld-opt": true, "cpu-opt": true,
+		"openssl": true, "openssl-opt": true, "pcre": true, "pcre-opt": true, "pcre-jit": true,
+		"zlib": true, "zlib-opt": true, "libatomic": true,
+		"debug": true, "file-aio": true, "threads": true, "compat": true, "ipv6": true,
+		"poll_module": true, "select_module": true,
+	}
 	for _, tok := range strings.Fields(configureArgs) {
 		if strings.HasPrefix(tok, "--with-") {
-			mod := strings.TrimPrefix(tok, "--with-")
+			raw := strings.TrimPrefix(tok, "--with-")
+			// Dynamically compiled modules (`--with-foo=dynamic`) are not active unless loaded via load_module.
+			if strings.HasSuffix(strings.ToLower(raw), "=dynamic") {
+				continue
+			}
+			mod := raw
 			if idx := strings.IndexByte(mod, '='); idx > 0 {
 				mod = mod[:idx]
 			}
-			if mod != "" && !slices.Contains(mods, mod) {
+			if mod != "" && !ignoredFlags[strings.ToLower(mod)] && !slices.Contains(mods, mod) {
 				mods = append(mods, mod)
 			}
 		} else if strings.Contains(tok, "lua") && !slices.Contains(mods, "ngx_http_lua_module") {

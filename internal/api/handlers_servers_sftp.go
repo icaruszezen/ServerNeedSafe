@@ -147,6 +147,9 @@ func (s *Server) handleDeleteServer(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Monitor.EvictServerConnection(id)
 		s.cfg.Monitor.Wake()
 	}
+	if s.cfg.Vuln != nil {
+		s.cfg.Vuln.SyncExploitableAlerts()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

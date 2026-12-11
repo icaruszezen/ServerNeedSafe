@@ -111,17 +111,20 @@ type Service struct {
 	cfg Config
 
 	mu         sync.RWMutex
+	closed     bool
 	syncing    bool
 	nextSyncAt *time.Time
 	kevCache   map[string]cisaKEVEntry
 	kevEntries []cisaKEVEntry
 	kevAt      time.Time
 
-	syncMu  sync.Mutex // Serializes full/incremental sync executions
-	wakeCh  chan struct{}
-	stopCh  chan struct{}
-	closeMu sync.Once
-	wg      sync.WaitGroup
+	syncMu    sync.Mutex // Serializes full/incremental sync executions
+	svcCtx    context.Context
+	svcCancel context.CancelFunc
+	wakeCh    chan struct{}
+	stopCh    chan struct{}
+	closeMu   sync.Once
+	wg        sync.WaitGroup
 }
 
 // NewService constructs a vulnerability monitoring service. Call Start() to begin the 7x24 scheduler.
@@ -169,10 +172,13 @@ func NewService(cfg Config) *Service {
 		}
 	}
 
+	svcCtx, svcCancel := context.WithCancel(context.Background())
 	return &Service{
-		cfg:    cfg,
-		wakeCh: make(chan struct{}, 1),
-		stopCh: make(chan struct{}),
+		cfg:       cfg,
+		svcCtx:    svcCtx,
+		svcCancel: svcCancel,
+		wakeCh:    make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
 	}
 }
 
@@ -181,16 +187,28 @@ func (s *Service) Start() {
 	if s.cfg.DisableAutoLoop || s.cfg.Store == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
 	s.cfg.Store.RegisterOnReady(func() {
 		s.Wake()
 	})
-	s.wg.Add(1)
 	go s.schedulerLoop()
 }
 
-// Close stops the background loop and waits for active syncs to exit cleanly.
+// Close stops the background loop, cancels in-flight HTTP fetches immediately, and waits for active syncs to exit cleanly.
 func (s *Service) Close() {
 	s.closeMu.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		if s.svcCancel != nil {
+			s.svcCancel()
+		}
 		close(s.stopCh)
 		s.wg.Wait()
 	})
@@ -213,10 +231,20 @@ func (s *Service) TriggerAsyncSync(targetAppIDs []string) {
 		// Avoid unexpected external traffic inside isolated API tests unless a mock HTTPClient is provided.
 		return
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		baseCtx := s.svcCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
 		defer cancel()
 		_, _ = s.SyncNow(ctx, targetAppIDs)
 	}()
@@ -237,15 +265,29 @@ func (s *Service) schedulerLoop() {
 	}
 
 	for {
+		select {
+		case <-s.stopCh:
+			return
+		default:
+		}
 		if s.cfg.Store != nil && s.cfg.Store.IsReady() {
 			if cfg, err := s.cfg.Store.GetVulnSettings(); err == nil && cfg.Enabled {
 				rt := s.cfg.Store.GetVulnRuntimeSnapshot()
 				interval := time.Duration(max(10, cfg.SyncIntervalMinutes)) * time.Minute
 				needSync := rt.LastSyncAt == nil || time.Since(*rt.LastSyncAt) >= interval
 				if needSync {
-					ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+					baseCtx := s.svcCtx
+					if baseCtx == nil {
+						baseCtx = context.Background()
+					}
+					ctx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
 					_, _ = s.SyncNow(ctx, nil)
 					cancel()
+					select {
+					case <-s.stopCh:
+						return
+					default:
+					}
 				}
 				next := time.Now().UTC().Add(interval)
 				s.mu.Lock()
@@ -483,9 +525,12 @@ func (s *Service) SyncNow(ctx context.Context, targetAppIDs []string) (*SyncResu
 	)
 
 	// Re-evaluate real-world fleet exploitability & mirror exploitable_now Critical/High/KEV advisories to AlertCenter!
+	// Even if no host fingerprints exist anymore, sync with nil so stale vuln_exploitable|* alerts auto-resolve cleanly.
 	fc := BuildFleetContext(s.cfg.Store)
 	if fc.HasHostFingerprints() {
 		s.SyncExploitableAlertsWithContext(fc)
+	} else {
+		s.cfg.Store.SyncVulnExploitableAlerts(nil, time.Now().UTC())
 	}
 
 	// Optional Webhook / QQ Bot notification for truly new Critical/High/KEV advisories (never spam on cold first sync)
@@ -625,11 +670,16 @@ func mergeIntoAdvisory(dst *vault.VulnAdvisory, src vault.VulnAdvisory) {
 	}
 	if len(src.AffectedRanges) > 0 {
 		for _, r := range src.AffectedRanges {
-			if len(dst.AffectedRanges) >= 16 {
+			if len(dst.AffectedRanges) >= 64 {
 				break
 			}
 			dup := slices.ContainsFunc(dst.AffectedRanges, func(ex vault.VulnAffectedRange) bool {
-				return ex.PackageName == r.PackageName && ex.RangeText == r.RangeText && ex.Fixed == r.Fixed
+				return strings.EqualFold(ex.Ecosystem, r.Ecosystem) &&
+					strings.EqualFold(ex.PackageName, r.PackageName) &&
+					ex.Introduced == r.Introduced &&
+					ex.Fixed == r.Fixed &&
+					ex.LastAffected == r.LastAffected &&
+					ex.RangeText == r.RangeText
 			})
 			if !dup {
 				dst.AffectedRanges = append(dst.AffectedRanges, r)
@@ -1175,6 +1225,7 @@ func (s *Service) SyncExploitableAlerts() {
 	}
 	fc := BuildFleetContext(s.cfg.Store)
 	if !fc.HasHostFingerprints() {
+		s.cfg.Store.SyncVulnExploitableAlerts(nil, time.Now().UTC())
 		return
 	}
 	s.SyncExploitableAlertsWithContext(fc)
@@ -1221,8 +1272,8 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 		if hasFingerprints {
 			adv.Exploitability = EvaluateAdvisoryExploitability(adv, fc, now)
 		}
-		if settings.NotifyOnlyAffected && hasFingerprints {
-			if adv.Exploitability == nil ||
+		if settings.NotifyOnlyAffected {
+			if !hasFingerprints || adv.Exploitability == nil ||
 				(adv.Exploitability.Tier != vault.VulnTierExploitableNow &&
 					adv.Exploitability.Tier != vault.VulnTierMitigatedInternal) {
 				continue
@@ -1310,7 +1361,8 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 			}
 			fixHint := "暂无明确补丁"
 			if a.FixedVersion != "" {
-				fixHint = "修复版本: `" + a.FixedVersion + "`"
+				safeFix := strings.NewReplacer("`", "", "\r", " ", "\n", " ").Replace(a.FixedVersion)
+				fixHint = "修复版本: `" + truncateRunes(strings.TrimSpace(safeFix), 64) + "`"
 			}
 			md.WriteString(fmt.Sprintf("- **[%s]%s%s %s** (%s) — %s（%s）\n",
 				strings.ToUpper(string(a.Severity)), tierBadge, kevBadge, a.ID, strings.Join(a.AppNames, "/"), truncateRunes(a.Title, 90), fixHint))
@@ -1324,12 +1376,32 @@ func (s *Service) notifyNewAdvisories(ctx context.Context, settings vault.VulnSe
 		if exploitableCnt > 0 {
 			title = fmt.Sprintf("ServerNeedSafe · 发现 %d 条真实可打穿受管主机漏洞", exploitableCnt)
 		}
+		// Keep custom webhook payload compact & bounded (avoid dumping 6k-rune Details for dozens of advisories).
+		compactAdvs := make([]map[string]any, 0, min(20, len(hits)))
+		for i := 0; i < len(hits) && i < 20; i++ {
+			h := hits[i]
+			item := map[string]any{
+				"id":            h.ID,
+				"title":         truncateRunes(h.Title, 140),
+				"severity":      h.Severity,
+				"app_names":     h.AppNames,
+				"is_kev":        h.IsKEV,
+				"fixed_version": h.FixedVersion,
+				"official_url":  h.OfficialURL,
+			}
+			if h.Exploitability != nil {
+				item["exploitability_tier"] = h.Exploitability.Tier
+				item["affected_host_count"] = h.Exploitability.AffectedHostCount
+				item["exploitability_summary"] = h.Exploitability.Summary
+			}
+			compactAdvs = append(compactAdvs, item)
+		}
 		payload := map[string]any{
 			"source":     "ServerNeedSafe",
 			"event":      "vuln.new_advisories",
 			"count":      len(hits),
 			"timestamp":  time.Now().UTC().Format(time.RFC3339),
-			"advisories": hits,
+			"advisories": compactAdvs,
 			"markdown":   md.String(),
 		}
 
