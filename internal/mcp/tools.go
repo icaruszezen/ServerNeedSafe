@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -435,7 +436,7 @@ func (s *Server) readResource(tok *vault.MCPToken, uri string) (mime string, tex
 		if err != nil {
 			return "", "", err
 		}
-		ov = filterMonitorOverviewByToken(tok, ov)
+		ov = s.filterMonitorOverviewByToken(tok, ov)
 		return "application/json", mustMarshalPretty(ov), nil
 
 	case "serverneedsafe://business/overview":
@@ -446,7 +447,7 @@ func (s *Server) readResource(tok *vault.MCPToken, uri string) (mime string, tex
 		if err != nil {
 			return "", "", err
 		}
-		return "application/json", mustMarshalPretty(filterBusinessOverviewByToken(tok, ov)), nil
+		return "application/json", mustMarshalPretty(s.filterBusinessOverviewByToken(tok, ov)), nil
 
 	case "serverneedsafe://approvals/pending":
 		aps, _, err := s.store.ListExternalApprovals("pending", 0)
@@ -578,7 +579,7 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取 7×24 监控总览失败: " + err.Error(), true
 		}
-		ov = filterMonitorOverviewByToken(c.token, ov)
+		ov = s.filterMonitorOverviewByToken(c.token, ov)
 		return mustMarshalPretty(ov), false
 
 	case "get_server_detail":
@@ -598,6 +599,11 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取服务器监控详情失败: " + err.Error(), true
 		}
+		if c.token != nil && len(c.token.AllowedServers) > 0 && detail != nil {
+			cp := *detail
+			cp.Alerts = s.filterAndSanitizeMonitorAlerts(c.token, detail.Alerts)
+			return mustMarshalPretty(&cp), false
+		}
 		return mustMarshalPretty(detail), false
 
 	case "get_business_overview":
@@ -608,7 +614,7 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取业务安全监控总览失败: " + err.Error(), true
 		}
-		return mustMarshalPretty(filterBusinessOverviewByToken(c.token, ov)), false
+		return mustMarshalPretty(s.filterBusinessOverviewByToken(c.token, ov)), false
 
 	case "get_business_detail":
 		if s.business == nil {
@@ -626,8 +632,41 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取业务资产详情失败: " + err.Error(), true
 		}
-		if detail.Asset.ServerID != "" && !isServerAllowed(c.token, detail.Asset.ServerID) {
-			return fmt.Sprintf("当前 MCP 令牌无权访问绑定服务器 %s 的业务资产", detail.Asset.ServerID), true
+		if !isBusinessAssetAllowedByToken(c.token, detail.Asset) {
+			return fmt.Sprintf("当前 MCP 令牌无权访问该业务资产 (%s)", aid), true
+		}
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			var extraHosts []vault.HostDefenseSnapshot
+			if detail.HostSnapshot != nil {
+				extraHosts = []vault.HostDefenseSnapshot{*detail.HostSnapshot}
+			}
+			vantageScope := s.buildVantageScope(c.token, extraHosts)
+			disallowedAssets, disallowedChains := s.buildDisallowedBusinessScope(c.token)
+			cp := *detail
+			if detail.HostSnapshot != nil {
+				hs := sanitizeHostDefenseSnapshotForToken(*detail.HostSnapshot, vantageScope)
+				cp.HostSnapshot = &hs
+			}
+			cp.AttackChains = filterAttackChainsByToken(c.token, detail.AttackChains, disallowedAssets, vantageScope)
+			allowedChainDedup := make(map[string]bool, len(cp.AttackChains))
+			for _, ch := range cp.AttackChains {
+				allowedChainDedup["bizchain|"+ch.ID] = true
+			}
+			filteredEvents := make([]vault.BusinessSecurityEvent, 0, len(detail.Events))
+			for _, ev := range detail.Events {
+				if ev.ServerID != "" && !isServerAllowed(c.token, ev.ServerID) {
+					continue
+				}
+				if ev.AssetID != "" && disallowedAssets[ev.AssetID] {
+					continue
+				}
+				if ev.Scope == "attack_chain" && (disallowedChains[ev.DedupKey] || !allowedChainDedup[ev.DedupKey]) {
+					continue
+				}
+				filteredEvents = append(filteredEvents, sanitizeBusinessEventForToken(ev, vantageScope))
+			}
+			cp.Events = filteredEvents
+			return mustMarshalPretty(&cp), false
 		}
 		return mustMarshalPretty(detail), false
 
@@ -639,7 +678,7 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取跨层攻击链失败: " + err.Error(), true
 		}
-		filtered := filterBusinessOverviewByToken(c.token, ov)
+		filtered := s.filterBusinessOverviewByToken(c.token, ov)
 		return mustMarshalPretty(map[string]any{
 			"total":         len(filtered.AttackChains),
 			"attack_chains": filtered.AttackChains,
@@ -661,56 +700,75 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if sid != "" && !isServerAllowed(c.token, sid) {
 			return fmt.Sprintf("当前 MCP 令牌无权巡检服务器 %s", sid), true
 		}
+		includeActive := args.IncludeActiveMutation
 		if aid != "" {
-			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && det.Asset.ServerID != "" && !isServerAllowed(c.token, det.Asset.ServerID) {
-				return fmt.Sprintf("当前 MCP 令牌无权巡检绑定服务器 %s 的业务资产", det.Asset.ServerID), true
+			det, dErr := s.business.BuildAssetDetail(aid)
+			if dErr != nil {
+				return "获取目标业务资产失败: " + dErr.Error(), true
 			}
+			if !isBusinessAssetAllowedByToken(c.token, det.Asset) {
+				return fmt.Sprintf("当前 MCP 令牌无权巡检该业务资产 (%s)", aid), true
+			}
+			includeActive = args.IncludeActiveMutation && det.Asset.ActiveMutationProbe
 		}
 		incHost := true
 		if args.IncludeHostPosture != nil {
 			incHost = *args.IncludeHostPosture
 		}
-		if c.token != nil && len(c.token.AllowedServers) > 0 && sid == "" && aid == "" {
+		var allowedServers []string
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			allowedServers = c.token.AllowedServers
+		}
+		if len(allowedServers) > 0 && sid == "" && aid == "" {
 			var allChains []vault.AttackChainFinding
 			totalHosts := 0
-			for _, allowedSID := range c.token.AllowedServers {
+			totalAssets := 0
+			for _, allowedSID := range allowedServers {
 				r, rErr := s.business.InspectNow(c.reqCtx, business.InspectOptions{
 					ServerID:              allowedSID,
 					IncludeHostPosture:    incHost,
-					IncludeActiveMutation: args.IncludeActiveMutation,
+					IncludeActiveMutation: includeActive,
 					ForceAdminAPI:         true,
+					AllowedServerIDs:      allowedServers,
 				})
 				if rErr == nil && r != nil {
 					totalHosts += len(r.HostSnapshots)
+					totalAssets += len(r.AssetSnapshots)
 					allChains = r.AttackChains
 				}
 			}
-			ov, _ := s.business.BuildOverview()
-			filtered := filterBusinessOverviewByToken(c.token, ov)
-			if filtered != nil {
-				allChains = filtered.AttackChains
+			if ov, oErr := s.business.BuildOverview(); oErr == nil && ov != nil {
+				allChains = s.filterBusinessOverviewByToken(c.token, ov).AttackChains
+			} else {
+				disallowedAssets, _ := s.buildDisallowedBusinessScope(c.token)
+				allChains = filterAttackChainsByToken(c.token, allChains, disallowedAssets, s.buildVantageScope(c.token, nil))
 			}
 			return mustMarshalPretty(map[string]any{
-				"ok":                  true,
-				"audited_hosts_count": totalHosts,
-				"attack_chains_count": len(allChains),
-				"attack_chains":       allChains,
+				"ok":                   true,
+				"audited_assets_count": totalAssets,
+				"audited_hosts_count":  totalHosts,
+				"attack_chains_count":  len(allChains),
+				"attack_chains":        allChains,
 			}), false
 		}
 		res, err := s.business.InspectNow(c.reqCtx, business.InspectOptions{
 			AssetID:               aid,
 			ServerID:              sid,
 			IncludeHostPosture:    incHost,
-			IncludeActiveMutation: args.IncludeActiveMutation,
+			IncludeActiveMutation: includeActive,
 			ForceAdminAPI:         true,
+			AllowedServerIDs:      allowedServers,
 		})
 		if err != nil {
 			return "执行业务安全巡检失败: " + err.Error(), true
 		}
 		chains := res.AttackChains
-		if c.token != nil && len(c.token.AllowedServers) > 0 {
-			if ov, oErr := s.business.BuildOverview(); oErr == nil {
-				chains = filterBusinessOverviewByToken(c.token, ov).AttackChains
+		if len(allowedServers) > 0 {
+			if ov, oErr := s.business.BuildOverview(); oErr == nil && ov != nil {
+				chains = s.filterBusinessOverviewByToken(c.token, ov).AttackChains
+			} else {
+				disallowedAssets, _ := s.buildDisallowedBusinessScope(c.token)
+				chains = filterAttackChainsByToken(c.token, chains, disallowedAssets, s.buildVantageScope(c.token, nil))
 			}
 		}
 		return mustMarshalPretty(map[string]any{
@@ -738,12 +796,7 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 		if err != nil {
 			return "获取告警列表失败: " + err.Error(), true
 		}
-		filtered := make([]vault.MonitorAlert, 0, len(alerts))
-		for _, al := range alerts {
-			if isServerAllowed(c.token, al.ServerID) {
-				filtered = append(filtered, al)
-			}
-		}
+		filtered := s.filterAndSanitizeMonitorAlerts(c.token, alerts)
 		return mustMarshalPretty(map[string]any{
 			"count":  len(filtered),
 			"alerts": filtered,
@@ -1407,7 +1460,7 @@ func filterServersByToken(tok *vault.MCPToken, servers []vault.ServerView) []vau
 	return out
 }
 
-func filterMonitorOverviewByToken(tok *vault.MCPToken, ov *vault.MonitorOverviewData) *vault.MonitorOverviewData {
+func (s *Server) filterMonitorOverviewByToken(tok *vault.MCPToken, ov *vault.MonitorOverviewData) *vault.MonitorOverviewData {
 	if ov == nil || tok == nil || len(tok.AllowedServers) == 0 {
 		return ov
 	}
@@ -1418,15 +1471,47 @@ func filterMonitorOverviewByToken(tok *vault.MCPToken, ov *vault.MonitorOverview
 			nodes = append(nodes, n)
 		}
 	}
-	alerts := make([]vault.MonitorAlert, 0, len(ov.Alerts))
-	for _, al := range ov.Alerts {
-		if slices.Contains(tok.AllowedServers, al.ServerID) {
-			alerts = append(alerts, al)
+	cp.Nodes = nodes
+	cp.Alerts = s.filterAndSanitizeMonitorAlerts(tok, ov.Alerts)
+	return &cp
+}
+
+func (s *Server) filterAndSanitizeMonitorAlerts(tok *vault.MCPToken, alerts []vault.MonitorAlert) []vault.MonitorAlert {
+	if tok == nil || len(tok.AllowedServers) == 0 {
+		return alerts
+	}
+	vantageScope := s.buildVantageScope(tok, nil)
+	disallowedAssets, disallowedChains := s.buildDisallowedBusinessScope(tok)
+	filtered := make([]vault.MonitorAlert, 0, len(alerts))
+	for _, al := range alerts {
+		if !isServerAllowed(tok, al.ServerID) {
+			continue
+		}
+		if isDisallowedBusinessAlertDedup(al.DedupKey, disallowedAssets, disallowedChains) {
+			continue
+		}
+		al.Detail = redactRemoteVantageInText(al.Detail, vantageScope)
+		filtered = append(filtered, al)
+	}
+	return filtered
+}
+
+func isDisallowedBusinessAlertDedup(dedupKey string, disallowedAssets, disallowedChains map[string]bool) bool {
+	if dedupKey == "" {
+		return false
+	}
+	if strings.HasPrefix(dedupKey, "bizchain|") {
+		return disallowedChains[dedupKey]
+	}
+	for _, pfx := range []string{"biz|", "newapi|"} {
+		if strings.HasPrefix(dedupKey, pfx) {
+			rest := strings.TrimPrefix(dedupKey, pfx)
+			if sep := strings.IndexByte(rest, '|'); sep > 0 {
+				return disallowedAssets[rest[:sep]]
+			}
 		}
 	}
-	cp.Nodes = nodes
-	cp.Alerts = alerts
-	return &cp
+	return false
 }
 
 func filterSinglePatrolRecordByToken(tok *vault.MCPToken, rec vault.PatrolRecord) vault.PatrolRecord {
@@ -1536,21 +1621,363 @@ func filterApprovalsByToken(tok *vault.MCPToken, aps []vault.ExternalApproval) [
 	return out
 }
 
-func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewResponse) *business.OverviewResponse {
+func isBusinessAssetAllowedByToken(tok *vault.MCPToken, a vault.BusinessAssetView) bool {
+	if tok == nil || len(tok.AllowedServers) == 0 {
+		return true
+	}
+	if a.ServerID != "" && !isServerAllowed(tok, a.ServerID) {
+		return false
+	}
+	for _, pid := range a.PeerServerIDs {
+		if pid != "" && !isServerAllowed(tok, pid) {
+			return false
+		}
+	}
+	return true
+}
+
+type mcpVantageScope struct {
+	allowedLabels     map[string]bool
+	disallowedMarkers []string // "remote:<id>" / "remote:<name>" for unauthorized servers, longest-first
+}
+
+func (vs mcpVantageScope) active() bool {
+	return len(vs.allowedLabels) > 0 || len(vs.disallowedMarkers) > 0
+}
+
+func (s *Server) buildDisallowedBusinessScope(tok *vault.MCPToken) (map[string]bool, map[string]bool) {
+	if tok == nil || len(tok.AllowedServers) == 0 || s == nil || s.store == nil {
+		return nil, nil
+	}
+	disallowedAssets := make(map[string]bool)
+	if cfgView, err := s.store.GetBusinessSettingsView(); err == nil {
+		for _, av := range cfgView.Assets {
+			if !isBusinessAssetAllowedByToken(tok, av) {
+				disallowedAssets[av.ID] = true
+			}
+		}
+	}
+	disallowedChains := make(map[string]bool)
+	if rt := s.store.GetBusinessRuntimeState(); rt != nil {
+		for _, ch := range rt.AttackChains {
+			allowed := true
+			for _, sid := range ch.ServerIDs {
+				if sid != "" && !isServerAllowed(tok, sid) {
+					allowed = false
+					break
+				}
+			}
+			if allowed && len(disallowedAssets) > 0 {
+				for _, aid := range ch.AssetIDs {
+					if disallowedAssets[aid] {
+						allowed = false
+						break
+					}
+				}
+			}
+			if !allowed {
+				disallowedChains["bizchain|"+ch.ID] = true
+			}
+		}
+	}
+	return disallowedAssets, disallowedChains
+}
+
+func (s *Server) buildVantageScope(tok *vault.MCPToken, extraSnapshots []vault.HostDefenseSnapshot) mcpVantageScope {
+	if tok == nil || len(tok.AllowedServers) == 0 {
+		return mcpVantageScope{}
+	}
+	allowedIDs := make(map[string]bool, len(tok.AllowedServers))
+	allowedNames := make(map[string]bool, len(tok.AllowedServers))
+	disallowedNames := make(map[string]bool)
+	markerSet := make(map[string]bool)
+
+	for _, sid := range tok.AllowedServers {
+		if trimmed := strings.TrimSpace(sid); trimmed != "" {
+			allowedIDs[trimmed] = true
+		}
+	}
+	for _, hs := range extraSnapshots {
+		if isServerAllowed(tok, hs.ServerID) && strings.TrimSpace(hs.ServerName) != "" {
+			allowedNames[strings.TrimSpace(hs.ServerName)] = true
+		}
+	}
+	if s != nil && s.store != nil {
+		if servers, err := s.store.ListServers(); err == nil {
+			for _, srv := range servers {
+				trimmedID := strings.TrimSpace(srv.ID)
+				trimmedName := strings.TrimSpace(srv.Name)
+				if isServerAllowed(tok, srv.ID) {
+					if trimmedName != "" {
+						allowedNames[trimmedName] = true
+					}
+				} else {
+					if trimmedID != "" {
+						markerSet["remote:"+trimmedID] = true
+					}
+					if trimmedName != "" {
+						disallowedNames[trimmedName] = true
+						markerSet["remote:"+trimmedName] = true
+					}
+				}
+			}
+		}
+	}
+	// Fail closed if an unauthorized server shares the exact same display name as an allowed server.
+	for name := range disallowedNames {
+		delete(allowedNames, name)
+	}
+	allowed := make(map[string]bool, len(allowedIDs)+len(allowedNames))
+	for name := range allowedNames {
+		allowed[name] = true
+	}
+	for id := range allowedIDs {
+		allowed[id] = true
+	}
+	markers := make([]string, 0, len(markerSet))
+	for m := range markerSet {
+		markers = append(markers, m)
+	}
+	sort.Slice(markers, func(i, j int) bool {
+		if len(markers[i]) != len(markers[j]) {
+			return len(markers[i]) > len(markers[j])
+		}
+		return markers[i] < markers[j]
+	})
+	return mcpVantageScope{
+		allowedLabels:     allowed,
+		disallowedMarkers: markers,
+	}
+}
+
+func isRemoteVantageAllowed(vantage string, scope mcpVantageScope) bool {
+	if !strings.HasPrefix(vantage, "remote:") {
+		return true
+	}
+	label := strings.TrimSpace(strings.TrimPrefix(vantage, "remote:"))
+	return label != "" && scope.allowedLabels[label]
+}
+
+func isVantageTokenBoundary(rest string) bool {
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ' ', '\t', '\r', '\n', ')', ']', '}', ',', ';', ':', '.', '"', '\'', '|', '/':
+		return true
+	}
+	for _, p := range []string{"）", "，", "；", "：", "。", "、", "】", "》", "」", "”", "’"} {
+		if strings.HasPrefix(rest, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactRemoteVantageInText(text string, scope mcpVantageScope) string {
+	if text == "" || !scope.active() || !strings.Contains(text, "remote:") {
+		return text
+	}
+	out := text
+	if strings.Contains(out, "(remote:") {
+		var b strings.Builder
+		rest := out
+		for {
+			idx := strings.Index(rest, "(remote:")
+			if idx < 0 {
+				b.WriteString(rest)
+				break
+			}
+			end := -1
+			matchedDisallowed := false
+			afterOpen := rest[idx+1:]
+			for _, marker := range scope.disallowedMarkers {
+				if strings.HasPrefix(afterOpen, marker) && len(afterOpen) > len(marker) && afterOpen[len(marker)] == ')' {
+					end = idx + 1 + len(marker)
+					matchedDisallowed = true
+					break
+				}
+			}
+			if !matchedDisallowed {
+				depth := 0
+				for i := idx; i < len(rest); i++ {
+					if rest[i] == '(' {
+						depth++
+					} else if rest[i] == ')' {
+						depth--
+						if depth == 0 {
+							end = i
+							break
+						}
+					}
+				}
+			}
+			if end < 0 {
+				// Fallback for probe server names containing an unbalanced '('
+				if relEnd := strings.IndexByte(rest[idx+len("(remote:"):], ')'); relEnd >= 0 {
+					end = idx + len("(remote:") + relEnd
+				}
+			}
+			if end < 0 {
+				b.WriteString(rest[:idx])
+				b.WriteString("(remote)")
+				rest = ""
+				break
+			}
+			vantage := rest[idx+1 : end]
+			b.WriteString(rest[:idx])
+			if !matchedDisallowed && isRemoteVantageAllowed(vantage, scope) {
+				b.WriteString(rest[idx : end+1])
+			} else {
+				b.WriteString("(remote)")
+			}
+			rest = rest[end+1:]
+		}
+		out = b.String()
+	}
+	// Also redact unparenthesized "remote:<disallowed>" tokens on clear token boundaries.
+	if len(scope.disallowedMarkers) > 0 && strings.Contains(out, "remote:") {
+		for _, marker := range scope.disallowedMarkers {
+			if !strings.Contains(out, marker) {
+				continue
+			}
+			var b strings.Builder
+			rest := out
+			for {
+				idx := strings.Index(rest, marker)
+				if idx < 0 {
+					b.WriteString(rest)
+					break
+				}
+				after := rest[idx+len(marker):]
+				if isVantageTokenBoundary(after) {
+					b.WriteString(rest[:idx])
+					b.WriteString("remote")
+					rest = after
+				} else {
+					b.WriteString(rest[:idx+len(marker)])
+					rest = after
+				}
+			}
+			out = b.String()
+		}
+	}
+	return out
+}
+
+func sanitizeBusinessEventForToken(ev vault.BusinessSecurityEvent, scope mcpVantageScope) vault.BusinessSecurityEvent {
+	if !scope.active() {
+		return ev
+	}
+	ev.Summary = redactRemoteVantageInText(ev.Summary, scope)
+	if len(ev.EvidenceSamples) > 0 {
+		samples := slices.Clone(ev.EvidenceSamples)
+		for i := range samples {
+			samples[i] = redactRemoteVantageInText(samples[i], scope)
+		}
+		ev.EvidenceSamples = samples
+	}
+	return ev
+}
+
+func sanitizeHostDefenseSnapshotForToken(hs vault.HostDefenseSnapshot, scope mcpVantageScope) vault.HostDefenseSnapshot {
+	if !scope.active() {
+		return hs
+	}
+	if hs.Blackhole443.Vantage != "" && !isRemoteVantageAllowed(hs.Blackhole443.Vantage, scope) {
+		orig := hs.Blackhole443.Vantage
+		hs.Blackhole443.Vantage = "remote"
+		if hs.Blackhole443.Detail != "" {
+			hs.Blackhole443.Detail = strings.ReplaceAll(hs.Blackhole443.Detail, orig, "remote")
+		}
+	}
+	if hs.Blackhole443.Detail != "" {
+		hs.Blackhole443.Detail = redactRemoteVantageInText(hs.Blackhole443.Detail, scope)
+	}
+	if len(hs.NetworkBoundary) > 0 {
+		nbCopy := slices.Clone(hs.NetworkBoundary)
+		for i := range nbCopy {
+			if nbCopy[i].PublicProbeVantage != "" && !isRemoteVantageAllowed(nbCopy[i].PublicProbeVantage, scope) {
+				nbCopy[i].PublicProbeVantage = "remote"
+			}
+		}
+		hs.NetworkBoundary = nbCopy
+	}
+	return hs
+}
+
+func filterAttackChainsByToken(tok *vault.MCPToken, chains []vault.AttackChainFinding, disallowedAssetIDs map[string]bool, scope mcpVantageScope) []vault.AttackChainFinding {
+	if tok == nil || len(tok.AllowedServers) == 0 {
+		return chains
+	}
+	out := make([]vault.AttackChainFinding, 0, len(chains))
+	for _, ch := range chains {
+		allowed := true
+		for _, sid := range ch.ServerIDs {
+			if sid != "" && !isServerAllowed(tok, sid) {
+				allowed = false
+				break
+			}
+		}
+		if allowed && len(disallowedAssetIDs) > 0 {
+			for _, aid := range ch.AssetIDs {
+				if disallowedAssetIDs[aid] {
+					allowed = false
+					break
+				}
+			}
+		}
+		if allowed {
+			if scope.active() && len(ch.Steps) > 0 {
+				steps := slices.Clone(ch.Steps)
+				for i := range steps {
+					steps[i].Evidence = redactRemoteVantageInText(steps[i].Evidence, scope)
+				}
+				ch.Steps = steps
+			}
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+func (s *Server) filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewResponse) *business.OverviewResponse {
 	if ov == nil || tok == nil || len(tok.AllowedServers) == 0 {
 		return ov
 	}
+	vantageScope := s.buildVantageScope(tok, ov.HostSnapshots)
 	cp := *ov
+	cp.Runtime = ov.Runtime
+	if cp.Runtime.ProbeServerID != "" && !isServerAllowed(tok, cp.Runtime.ProbeServerID) {
+		cp.Runtime.ProbeServerID = ""
+	}
+	cp.Settings = ov.Settings
+	if cp.Settings.ProbeServerID != "" && !isServerAllowed(tok, cp.Settings.ProbeServerID) {
+		cp.Settings.ProbeServerID = ""
+	}
+	disallowedAssetIDs := make(map[string]bool)
+	filteredSettingsAssets := make([]vault.BusinessAssetView, 0, len(ov.Settings.Assets))
+	for _, av := range ov.Settings.Assets {
+		if isBusinessAssetAllowedByToken(tok, av) {
+			filteredSettingsAssets = append(filteredSettingsAssets, av)
+		} else {
+			disallowedAssetIDs[av.ID] = true
+		}
+	}
+	cp.Settings.Assets = filteredSettingsAssets
+
 	cp.Assets = make([]business.AssetCardItem, 0, len(ov.Assets))
 	for _, item := range ov.Assets {
-		if item.Asset.ServerID == "" || isServerAllowed(tok, item.Asset.ServerID) {
+		if isBusinessAssetAllowedByToken(tok, item.Asset) {
 			cp.Assets = append(cp.Assets, item)
+		} else {
+			disallowedAssetIDs[item.Asset.ID] = true
 		}
 	}
 	cp.HostSnapshots = make([]vault.HostDefenseSnapshot, 0, len(ov.HostSnapshots))
 	for _, hs := range ov.HostSnapshots {
 		if isServerAllowed(tok, hs.ServerID) {
-			cp.HostSnapshots = append(cp.HostSnapshots, hs)
+			cp.HostSnapshots = append(cp.HostSnapshots, sanitizeHostDefenseSnapshotForToken(hs, vantageScope))
 		}
 	}
 	cp.Discoveries = make([]vault.BusinessDiscoveredCandidate, 0, len(ov.Discoveries))
@@ -1559,25 +1986,123 @@ func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewRes
 			cp.Discoveries = append(cp.Discoveries, d)
 		}
 	}
+	cp.AttackChains = filterAttackChainsByToken(tok, ov.AttackChains, disallowedAssetIDs, vantageScope)
+	allowedChainDedup := make(map[string]bool, len(cp.AttackChains))
+	for _, ch := range cp.AttackChains {
+		allowedChainDedup["bizchain|"+ch.ID] = true
+	}
 	cp.Events = make([]vault.BusinessSecurityEvent, 0, len(ov.Events))
 	for _, ev := range ov.Events {
-		if ev.ServerID == "" || isServerAllowed(tok, ev.ServerID) {
-			cp.Events = append(cp.Events, ev)
+		if ev.ServerID != "" && !isServerAllowed(tok, ev.ServerID) {
+			continue
+		}
+		if ev.AssetID != "" && disallowedAssetIDs[ev.AssetID] {
+			continue
+		}
+		if ev.Scope == "attack_chain" && !allowedChainDedup[ev.DedupKey] {
+			continue
+		}
+		cp.Events = append(cp.Events, sanitizeBusinessEventForToken(ev, vantageScope))
+	}
+
+	// Recompute KPI & TopAttackers strictly from token-authorized enabled scope so unauthorized or disabled assets never skew counters.
+	kpi := business.OverviewKPI{
+		TotalAssets:       len(cp.Assets),
+		UndiscoveredCount: len(cp.Discoveries),
+		AttackChainCount:  len(cp.AttackChains),
+	}
+	for _, ch := range cp.AttackChains {
+		if ch.Severity == vault.SeverityCritical {
+			kpi.CriticalChainCount++
 		}
 	}
-	cp.AttackChains = make([]vault.AttackChainFinding, 0, len(ov.AttackChains))
-	for _, ch := range ov.AttackChains {
-		allowed := len(ch.ServerIDs) == 0
-		for _, sid := range ch.ServerIDs {
-			if isServerAllowed(tok, sid) {
-				allowed = true
-				break
+	scoreSum := 0
+	scoreCnt := 0
+	attackerAgg := make(map[string]*vault.NewAPIAttackerStat)
+	for _, item := range cp.Assets {
+		if !item.Asset.Enabled {
+			continue
+		}
+		kpi.EnabledAssets++
+		if snap := item.Snapshot; snap != nil {
+			scoreSum += snap.DefenseScore
+			scoreCnt++
+			kpi.WindowRequests += snap.WindowRequests
+			kpi.WindowAttackHits += snap.WindowAttackHits
+			if snap.FaultDomain == vault.BusinessFaultHealthy && snap.ThreatLevel != vault.BusinessThreatCritical && snap.ThreatLevel != vault.BusinessThreatUnderAttack {
+				kpi.HealthyAssets++
+			} else {
+				kpi.AbnormalAssets++
+			}
+			if snap.Site.TLSEnabled && snap.Site.TLSExpiryAt != nil && (!snap.Site.TLSValid || snap.Site.TLSDaysLeft <= 14) {
+				kpi.ExpiringTLSCount++
+			}
+			for _, a := range snap.TopAttackers {
+				cur, exists := attackerAgg[a.IP]
+				if !exists {
+					ac := a
+					attackerAgg[a.IP] = &ac
+				} else {
+					cur.TotalHits += a.TotalHits
+					cur.AttackHits += a.AttackHits
+					cur.LoginFails += a.LoginFails
+					cur.APIKeyFails += a.APIKeyFails
+					cur.ScanHits += a.ScanHits
+					cur.PortAttempts += a.PortAttempts
+					cur.RateLimited429 += a.RateLimited429
+					if a.MaxSeverity == vault.SeverityCritical {
+						cur.MaxSeverity = vault.SeverityCritical
+					}
+				}
 			}
 		}
-		if allowed {
-			cp.AttackChains = append(cp.AttackChains, ch)
+	}
+	for _, hs := range cp.HostSnapshots {
+		if hs.Reachable {
+			kpi.AuditedHosts++
+			scoreSum += hs.DefenseScore
+			scoreCnt++
+			kpi.HostRedlineFindings += hs.ActiveIssueCount
 		}
 	}
+	if scoreCnt > 0 {
+		kpi.AvgDefenseScore = scoreSum / scoreCnt
+	} else {
+		kpi.AvgDefenseScore = 100
+	}
+	for _, ev := range cp.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			kpi.ActiveEvents++
+			if ev.Status == vault.AlertStatusFiring {
+				kpi.FiringEvents++
+			}
+			if ev.Severity == vault.SeverityCritical {
+				kpi.CriticalEvents++
+			}
+		}
+	}
+	topAttackers := make([]vault.NewAPIAttackerStat, 0, len(attackerAgg))
+	for _, a := range attackerAgg {
+		topAttackers = append(topAttackers, *a)
+	}
+	sort.Slice(topAttackers, func(i, j int) bool {
+		if topAttackers[i].MaxSeverity != topAttackers[j].MaxSeverity {
+			return topAttackers[i].MaxSeverity == vault.SeverityCritical
+		}
+		if topAttackers[i].AttackHits != topAttackers[j].AttackHits {
+			return topAttackers[i].AttackHits > topAttackers[j].AttackHits
+		}
+		if topAttackers[i].TotalHits != topAttackers[j].TotalHits {
+			return topAttackers[i].TotalHits > topAttackers[j].TotalHits
+		}
+		return topAttackers[i].IP < topAttackers[j].IP
+	})
+	kpi.UniqueAttackerIPs = len(topAttackers)
+	if len(topAttackers) > 20 {
+		topAttackers = topAttackers[:20]
+	}
+	cp.TopAttackers = topAttackers
+	cp.KPI = kpi
 	return &cp
 }
 

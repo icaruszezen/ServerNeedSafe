@@ -2,6 +2,7 @@ package vault
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -264,16 +265,16 @@ type BusinessAssetView struct {
 // BusinessSettings configures the unified 7x24 Business & Defense-in-Depth Security Monitor inside secrets.enc.
 type BusinessSettings struct {
 	Enabled                     bool            `json:"enabled"`
-	IntervalSec                 int             `json:"interval_sec"`                   // Fast tier: 20..3600, default 60
-	PostureIntervalMin          int             `json:"posture_interval_min"`           // Deep posture & host boundary tier: 5..1440, default 30
-	ActiveProbeIntervalMin      int             `json:"active_probe_interval_min"`      // Opt-in active mutation probe tier: 30..10080, default 360
-	AdminAPIIntervalSec         int             `json:"admin_api_interval_sec"`         // NewAPI admin telemetry: 60..3600, default 180
-	DiscoveryIntervalMin        int             `json:"discovery_interval_min"`         // Full-stack discovery: 5..1440, default 30
-	MaxLogLinesPerSweep         int             `json:"max_log_lines_per_sweep"`        // 200..10000, default 2000
-	OverloadCPUThreshold        float64         `json:"overload_cpu_threshold"`         // 50..99, default 85
-	RetentionPoints             int             `json:"retention_points"`               // 30..2000, default 360
-	MaxEvents                   int             `json:"max_events"`                     // 100..5000, default 1500
-	ProbeServerID               string          `json:"probe_server_id,omitempty"`      // Optional external SSH vantage node
+	IntervalSec                 int             `json:"interval_sec"`                    // Fast tier: 20..3600, default 60
+	PostureIntervalMin          int             `json:"posture_interval_min"`            // Deep posture & host boundary tier: 5..1440, default 30
+	ActiveProbeIntervalMin      int             `json:"active_probe_interval_min"`       // Opt-in active mutation probe tier: 30..10080, default 360
+	AdminAPIIntervalSec         int             `json:"admin_api_interval_sec"`          // NewAPI admin telemetry: 60..3600, default 180
+	DiscoveryIntervalMin        int             `json:"discovery_interval_min"`          // Full-stack discovery: 5..1440, default 30
+	MaxLogLinesPerSweep         int             `json:"max_log_lines_per_sweep"`         // 200..10000, default 2000
+	OverloadCPUThreshold        float64         `json:"overload_cpu_threshold"`          // 50..99, default 85
+	RetentionPoints             int             `json:"retention_points"`                // 30..2000, default 360
+	MaxEvents                   int             `json:"max_events"`                      // 100..5000, default 1500
+	ProbeServerID               string          `json:"probe_server_id,omitempty"`       // Optional external SSH vantage node
 	GlobalHTTPProxyURL          string          `json:"global_http_proxy_url,omitempty"` // encrypted at rest
 	ProbeAllowHeaderName        string          `json:"probe_allow_header_name,omitempty"`
 	ProbeAllowHeaderValue       string          `json:"probe_allow_header_value,omitempty"` // encrypted at rest
@@ -514,13 +515,13 @@ type HostDefenseSnapshot struct {
 
 // OriginDirectResult records whether a CDN-fronted domain's origin IP directly serves content via Host header.
 type OriginDirectResult struct {
-	Checked       bool   `json:"checked"`
-	OriginIP      string `json:"origin_ip,omitempty"`
-	Domain        string `json:"domain,omitempty"`
-	DirectBypass  bool   `json:"direct_bypass"`
-	StatusCode    int    `json:"status_code,omitempty"`
-	Vantage       string `json:"vantage,omitempty"`
-	Detail        string `json:"detail,omitempty"`
+	Checked      bool   `json:"checked"`
+	OriginIP     string `json:"origin_ip,omitempty"`
+	Domain       string `json:"domain,omitempty"`
+	DirectBypass bool   `json:"direct_bypass"`
+	StatusCode   int    `json:"status_code,omitempty"`
+	Vantage      string `json:"vantage,omitempty"`
+	Detail       string `json:"detail,omitempty"`
 }
 
 // BusinessSiteProbeStatus extends external HTTP/HTTPS probing with TLS protocol/0-RTT/SAN/CDN/HTTP80 checks.
@@ -792,6 +793,7 @@ type BusinessRuntimeState struct {
 	LastDiscoveryAt    *time.Time                        `json:"last_discovery_at,omitempty"`
 	LastDiscoveryError string                            `json:"last_discovery_error,omitempty"`
 	LastPostureSweepAt *time.Time                        `json:"last_posture_sweep_at,omitempty"`
+	MigratedFromNewAPI bool                              `json:"migrated_from_newapi,omitempty"`
 }
 
 // DefaultBusinessRules defines the complete unified deterministic rule policy covering
@@ -1328,7 +1330,7 @@ func NormalizeBusinessAsset(in BusinessAsset) BusinessAsset {
 	out.LoopbackURL = strings.TrimSpace(out.LoopbackURL)
 	out.OriginIP = strings.TrimSpace(out.OriginIP)
 	out.CDNProvider = strings.ToLower(strings.TrimSpace(out.CDNProvider))
-	if out.CDNProvider == "" && out.BehindCDN {
+	if (out.CDNProvider == "" || out.CDNProvider == "none") && out.BehindCDN {
 		out.CDNProvider = "cloudflare"
 	}
 	out.ContainerID = strings.TrimSpace(out.ContainerID)
@@ -1395,8 +1397,10 @@ func NormalizeBusinessAsset(in BusinessAsset) BusinessAsset {
 		if idx := strings.IndexByte(clean, '/'); idx >= 0 {
 			clean = clean[:idx]
 		}
-		if idx := strings.IndexByte(clean, ':'); idx >= 0 {
-			clean = clean[:idx]
+		if host, _, splitErr := net.SplitHostPort(clean); splitErr == nil {
+			clean = host
+		} else {
+			clean = strings.Trim(clean, "[]")
 		}
 		if clean != "" {
 			domains = append(domains, clean)
@@ -1739,7 +1743,7 @@ func MigrateNewAPISettingsIntoBusiness(cur BusinessSettings, legacy NewAPISettin
 // MigrateNewAPIRuntimeIntoBusiness copies historical snapshots, time-series, events, and cursors
 // from legacy newapi_runtime.json into business_runtime.json when business runtime is empty.
 func MigrateNewAPIRuntimeIntoBusiness(dst *BusinessRuntimeState, legacy *NewAPIRuntimeState) bool {
-	if dst == nil || legacy == nil {
+	if dst == nil || legacy == nil || dst.MigratedFromNewAPI {
 		return false
 	}
 	ensureBusinessRuntimeDefaults(dst)
@@ -1753,21 +1757,21 @@ func MigrateNewAPIRuntimeIntoBusiness(dst *BusinessRuntimeState, legacy *NewAPIR
 			continue
 		}
 		dst.AssetSnapshots[id] = &BusinessAssetSnapshot{
-			AssetID:          snap.InstanceID,
-			AssetName:        snap.InstanceName,
-			Kind:             BusinessKindNewAPI,
-			SensitivityGroup: SensitivityCore,
-			ServerID:         snap.ServerID,
-			ServerName:       snap.ServerName,
-			ServerHost:       snap.ServerHost,
-			CollectedAt:      snap.CollectedAt,
+			AssetID:           snap.InstanceID,
+			AssetName:         snap.InstanceName,
+			Kind:              BusinessKindNewAPI,
+			SensitivityGroup:  SensitivityCore,
+			ServerID:          snap.ServerID,
+			ServerName:        snap.ServerName,
+			ServerHost:        snap.ServerHost,
+			CollectedAt:       snap.CollectedAt,
 			CollectDurationMs: snap.CollectDurationMs,
-			ThreatLevel:      BusinessThreatLevel(snap.ThreatLevel),
-			ThreatScore:      snap.ThreatScore,
-			DefenseScore:     max(0, 100-snap.ThreatScore),
-			FaultDomain:      BusinessFaultDomain(snap.FaultDomain),
-			FaultSummary:     snap.FaultSummary,
-			Container:        snap.Container,
+			ThreatLevel:       BusinessThreatLevel(snap.ThreatLevel),
+			ThreatScore:       snap.ThreatScore,
+			DefenseScore:      max(0, 100-snap.ThreatScore),
+			FaultDomain:       BusinessFaultDomain(snap.FaultDomain),
+			FaultSummary:      snap.FaultSummary,
+			Container:         snap.Container,
 			Site: BusinessSiteProbeStatus{
 				Configured:  snap.Site.Configured,
 				URL:         snap.Site.URL,
@@ -1879,6 +1883,11 @@ func MigrateNewAPIRuntimeIntoBusiness(dst *BusinessRuntimeState, legacy *NewAPIR
 				ResolvedAt:       ev.ResolvedAt,
 			})
 		}
+		changed = true
+	}
+
+	if changed || len(legacy.Snapshots) > 0 || len(legacy.HistoryByInstance) > 0 || len(legacy.LogCursors) > 0 || len(legacy.Events) > 0 {
+		dst.MigratedFromNewAPI = true
 		changed = true
 	}
 
@@ -2153,6 +2162,7 @@ func cloneBusinessRuntimeState(in *BusinessRuntimeState) *BusinessRuntimeState {
 		AttackChains:       make([]AttackChainFinding, len(in.AttackChains)),
 		LogCursors:         make(map[string]NewAPILogCursor, len(in.LogCursors)),
 		LastDiscoveryError: in.LastDiscoveryError,
+		MigratedFromNewAPI: in.MigratedFromNewAPI,
 	}
 	for i, d := range in.Discoveries {
 		cp.Discoveries[i] = cloneBusinessDiscovery(d)

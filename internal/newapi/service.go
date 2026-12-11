@@ -369,9 +369,17 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]va
 	}
 
 	now := time.Now().UTC()
-	// Start from zero-SSH passive discoveries
+	// Start from zero-SSH passive discoveries; when serverIDs is scoped, preserve other servers' existing discoveries.
+	byKey := make(map[string]vault.NewAPIDiscoveredCandidate)
+	if len(serverIDs) > 0 {
+		rtPrev := s.store.GetNewAPIRuntimeState()
+		for _, prev := range rtPrev.Discoveries {
+			if !slices.Contains(serverIDs, prev.ServerID) {
+				byKey[strings.ToLower(prev.Key)] = prev
+			}
+		}
+	}
 	passive := DiscoverFromMonitorSnapshots(targets, s.store.GetLatestMonitorSnapshots(), now)
-	byKey := make(map[string]vault.NewAPIDiscoveredCandidate, len(passive))
 	for _, p := range passive {
 		byKey[strings.ToLower(p.Key)] = p
 	}
@@ -535,18 +543,33 @@ func (s *Service) InspectInstanceNow(ctx context.Context, instanceID string, for
 		}
 	}
 
+	prevRT := s.store.GetNewAPIRuntimeState()
+	prevSnap := prevRT.Snapshots[inst.ID]
+
 	// Step 4: Optional low-frequency read-only NewAPI Admin API telemetry (skipped under overload!)
 	var bizStatus vault.NewAPIBusinessTelemetry
+	var cachedBizDisplay *vault.NewAPIBusinessTelemetry
+	adminPolled := false
 	if loadShedding {
+		if prevSnap != nil && prevSnap.Business.Enabled {
+			cp := prevSnap.Business
+			cachedBizDisplay = &cp
+		}
+		// Pass unpolled telemetry (PolledAt == nil) to EvaluateInspection so cached admin API
+		// data does NOT re-trigger already-resolved business events every 60s.
 		bizStatus = vault.NewAPIBusinessTelemetry{
 			Enabled:       strings.TrimSpace(inst.AdminToken) != "",
-			PolledAt:      prevCursor.LastAdminPollAt,
 			BaselineQuota: prevCursor.BaselineQuotaAvg,
 		}
 	} else {
-		var polled bool
-		bizStatus, nextCursor, polled = PollBusinessTelemetry(ctx, s.httpClient, *inst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
-		_ = polled
+		bizStatus, nextCursor, adminPolled = PollBusinessTelemetry(ctx, s.httpClient, *inst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
+		if !adminPolled {
+			if prevSnap != nil && prevSnap.Business.Enabled {
+				cp := prevSnap.Business
+				cachedBizDisplay = &cp
+			}
+			bizStatus.PolledAt = nil
+		}
 	}
 
 	// Step 5: Evaluate all enabled security, availability, container, port, and business rules
@@ -555,11 +578,32 @@ func (s *Service) InspectInstanceNow(ctx context.Context, instanceID string, for
 		*inst, srv, cfg, hostRes, siteStatus, bizStatus,
 		loadShedding, loadShedReason, hostCPU, durationMs, now,
 	)
+	if !adminPolled && cachedBizDisplay != nil {
+		snap.Business = *cachedBizDisplay
+	}
 	if remoteErrMsg != "" {
 		snap.Error = "远端主机采集受限: " + remoteErrMsg
 	}
 
-	triggered, resolved, recErr := s.store.RecordNewAPIInspection(snap, sample, nextCursor, events, StatefulNewAPIRuleKinds())
+	// Only auto-resolve stateful rules that were actually evaluated on this sweep.
+	statefulResolve := map[string]bool{
+		"newapi_site_down":    siteStatus.Configured,
+		"newapi_site_slow":    siteStatus.Configured && siteStatus.Reachable,
+		"newapi_tls_expiring": siteStatus.Configured && siteStatus.TLSEnabled && siteStatus.TLSExpiryAt != nil,
+	}
+	if hostRes != nil && hostRes.Complete {
+		statefulResolve["newapi_container_down"] = true
+		statefulResolve["newapi_container_restarting"] = true
+		statefulResolve["newapi_port_public_exposure"] = true
+		if !loadShedding {
+			statefulResolve["newapi_container_resource"] = true
+		}
+	}
+	if adminPolled && bizStatus.Enabled && bizStatus.Error == "" {
+		statefulResolve["newapi_channel_abnormal"] = true
+	}
+
+	triggered, resolved, recErr := s.store.RecordNewAPIInspection(snap, sample, nextCursor, events, statefulResolve)
 	if recErr != nil {
 		return nil, recErr
 	}

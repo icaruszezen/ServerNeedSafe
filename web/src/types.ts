@@ -3084,6 +3084,7 @@ export interface BusinessOverviewKPI {
   attack_chain_count: number;
   critical_chain_count: number;
   active_events: number;
+  firing_events?: number;
   critical_events: number;
   undiscovered_count: number;
   unique_attacker_ips: number;

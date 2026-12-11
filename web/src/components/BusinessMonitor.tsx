@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -355,7 +355,10 @@ interface AssetFormState {
   protected_paths_text: string;
   http_proxy_url: string;
   clear_http_proxy: boolean;
+  custom_user_agent: string;
+  container_id: string;
   container_name: string;
+  container_image: string;
   container_port: number;
   service_name: string;
   reverse_proxy_type: string;
@@ -366,6 +369,7 @@ interface AssetFormState {
   auth_hardening: string[];
   tunnel_tech: string;
   tunnel_control_port: number;
+  tunnel_dashboard_port: number;
   tunnel_config_path: string;
   tunnel_client_config_path: string;
   tunnel_allowed_ports_text: string;
@@ -407,7 +411,10 @@ function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): 
     protected_paths_text: kind === 'private_admin' ? '/admin' : '',
     http_proxy_url: '',
     clear_http_proxy: false,
+    custom_user_agent: '',
+    container_id: '',
     container_name: '',
+    container_image: '',
     container_port: kind === 'newapi' ? 3000 : 0,
     service_name: '',
     reverse_proxy_type: 'auto',
@@ -418,6 +425,7 @@ function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): 
     auth_hardening: [],
     tunnel_tech: kind === 'tunnel_mesh' ? 'frp' : '',
     tunnel_control_port: kind === 'tunnel_mesh' ? 7000 : 0,
+    tunnel_dashboard_port: 0,
     tunnel_config_path: '',
     tunnel_client_config_path: '',
     tunnel_allowed_ports_text: '',
@@ -445,7 +453,9 @@ function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]
   f.server_id = c.server_id;
   f.domains_text = (c.domains || []).join(', ');
   f.site_url = c.inferred_site_url || '';
+  f.container_id = c.container_id || '';
   f.container_name = c.container_name || '';
+  f.container_image = c.container_image || '';
   f.container_port = c.detected_port || (c.kind === 'newapi' ? 3000 : 0);
   f.service_name = c.service_name || '';
   f.reverse_proxy_type = c.inferred_proxy || 'auto';
@@ -461,7 +471,27 @@ function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]
   return f;
 }
 
-function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormState {
+export function normalizeCDNProviderForForm(raw?: string): string {
+  const val = (raw || '').trim().toLowerCase();
+  if (!val || val === 'none') {
+    return 'cloudflare';
+  }
+  return val;
+}
+
+export function applyBehindCDNToggle(form: AssetFormState, behindCDN: boolean): AssetFormState {
+  return {
+    ...form,
+    behind_cdn: behindCDN,
+    cdn_provider: behindCDN ? normalizeCDNProviderForForm(form.cdn_provider) : form.cdn_provider,
+  };
+}
+
+export function resolveCDNProviderForPayload(behindCDN: boolean, cdnProvider: string): string {
+  return behindCDN ? normalizeCDNProviderForForm(cdnProvider) : 'none';
+}
+
+export function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormState {
   const f = emptyAssetForm(servers, a.kind);
   f.id = a.id;
   f.name = a.name;
@@ -475,12 +505,15 @@ function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormSt
   f.loopback_url = a.loopback_url || '';
   f.origin_ip = a.origin_ip || '';
   f.behind_cdn = a.behind_cdn;
-  f.cdn_provider = a.cdn_provider || 'cloudflare';
+  f.cdn_provider = normalizeCDNProviderForForm(a.cdn_provider);
   f.check_homepage = a.check_homepage;
   f.skip_tls_verify = a.skip_tls_verify;
   f.active_mutation_probe = a.active_mutation_probe;
   f.protected_paths_text = (a.protected_paths || []).join(', ');
+  f.custom_user_agent = a.custom_user_agent || '';
+  f.container_id = a.container_id || '';
   f.container_name = a.container_name || '';
+  f.container_image = a.container_image || '';
   f.container_port = a.container_port || 0;
   f.service_name = a.service_name || '';
   f.reverse_proxy_type = a.reverse_proxy_type || 'auto';
@@ -491,6 +524,7 @@ function formFromAsset(a: BusinessAssetView, servers: ServerView[]): AssetFormSt
   f.auth_hardening = [...(a.auth_hardening || [])];
   f.tunnel_tech = a.tunnel_tech || 'frp';
   f.tunnel_control_port = a.tunnel_control_port || 0;
+  f.tunnel_dashboard_port = a.tunnel_dashboard_port || 0;
   f.tunnel_config_path = a.tunnel_config_path || '';
   f.tunnel_client_config_path = a.tunnel_client_config_path || '';
   f.tunnel_allowed_ports_text = (a.tunnel_allowed_ports || []).join(', ');
@@ -569,7 +603,14 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     return m;
   }, [servers]);
 
+  const policyHydratedRef = useRef(false);
+  const onBadgeChangeRef = useRef(onBadgeChange);
+  const onNotifyRef = useRef(onNotify);
+  onBadgeChangeRef.current = onBadgeChange;
+  onNotifyRef.current = onNotify;
+
   const hydratePolicy = useCallback((settings: BusinessSettingsView) => {
+    policyHydratedRef.current = true;
     setPolicyDraft(settings);
     setPolicyTrustedText((settings.trusted_ips || []).join('\n'));
     setPolicyCDNText((settings.trusted_cdn_cidrs || []).join('\n'));
@@ -587,40 +628,40 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
       try {
         const res = await api.getBusinessOverview();
         setOverview(res);
-        if (!policyDraft) {
+        if (!policyHydratedRef.current) {
           hydratePolicy(res.settings);
         }
-        onBadgeChange?.(
-          res.kpi.active_events || 0,
+        const firingCount =
+          res.kpi.firing_events ??
+          (res.events || []).filter((ev) => ev.status === 'firing').length;
+        onBadgeChangeRef.current?.(
+          firingCount,
           res.kpi.undiscovered_count || 0,
           res.kpi.attack_chain_count || 0
         );
       } catch (err) {
         if (!silent) {
-          onNotify(err instanceof Error ? err.message : '加载业务监控数据失败');
+          onNotifyRef.current(err instanceof Error ? err.message : '加载业务监控数据失败');
         }
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [hydratePolicy, onBadgeChange, onNotify, policyDraft]
+    [hydratePolicy]
   );
 
-  const loadAssetDetail = useCallback(
-    async (id: string) => {
-      if (!id) return;
-      setDetailLoading(true);
-      try {
-        const det = await api.getBusinessAssetDetail(id);
-        setAssetDetail(det);
-      } catch (err) {
-        onNotify(err instanceof Error ? err.message : '加载业务详情失败');
-      } finally {
-        setDetailLoading(false);
-      }
-    },
-    [onNotify]
-  );
+  const loadAssetDetail = useCallback(async (id: string) => {
+    if (!id) return;
+    setDetailLoading(true);
+    try {
+      const det = await api.getBusinessAssetDetail(id);
+      setAssetDetail(det);
+    } catch (err) {
+      onNotifyRef.current(err instanceof Error ? err.message : '加载业务详情失败');
+    } finally {
+      setDetailLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void loadOverview(false);
@@ -740,14 +781,17 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         loopback_url: form.loopback_url.trim() || undefined,
         origin_ip: form.origin_ip.trim() || undefined,
         behind_cdn: form.behind_cdn,
-        cdn_provider: form.behind_cdn ? form.cdn_provider : 'none',
+        cdn_provider: resolveCDNProviderForPayload(form.behind_cdn, form.cdn_provider),
         check_homepage: form.check_homepage,
         skip_tls_verify: form.skip_tls_verify,
         active_mutation_probe: form.active_mutation_probe,
         protected_paths: parseCSVStrings(form.protected_paths_text),
         http_proxy_url: form.http_proxy_url.trim() || undefined,
         clear_http_proxy: form.clear_http_proxy,
+        custom_user_agent: form.custom_user_agent.trim() || undefined,
+        container_id: form.container_id.trim() || undefined,
         container_name: form.container_name.trim() || undefined,
+        container_image: form.container_image.trim() || undefined,
         container_port: form.container_port || undefined,
         service_name: form.service_name.trim() || undefined,
         reverse_proxy_type: form.reverse_proxy_type,
@@ -758,6 +802,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         auth_hardening: form.auth_hardening,
         tunnel_tech: form.tunnel_tech || undefined,
         tunnel_control_port: form.tunnel_control_port || undefined,
+        tunnel_dashboard_port: form.tunnel_dashboard_port || undefined,
         tunnel_config_path: form.tunnel_config_path.trim() || undefined,
         tunnel_client_config_path: form.tunnel_client_config_path.trim() || undefined,
         tunnel_allowed_ports: parseCSVStrings(form.tunnel_allowed_ports_text),
@@ -832,7 +877,12 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   const handleAddWhitelist = async (ip: string, assetId = '') => {
     try {
-      await api.addBusinessWhitelist(ip, assetId);
+      const res = await api.addBusinessWhitelist(ip, assetId);
+      if (!assetId && res?.settings) {
+        const nextTrusted = res.settings.trusted_ips || [];
+        setPolicyTrustedText(nextTrusted.join('\n'));
+        setPolicyDraft((prev) => (prev ? { ...prev, trusted_ips: nextTrusted } : res.settings));
+      }
       onNotify(`已将 ${ip} 加入${assetId ? '该业务' : '全局'}可信白名单`);
       await loadOverview(true);
     } catch (err) {
@@ -1499,7 +1549,9 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           <span className="biz-kv-label">TLS 协议与有效期</span>
                           <strong>
                             {assetDetail.snapshot.site.tls_enabled
-                              ? `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 剩 ${assetDetail.snapshot.site.tls_days_left} 天`
+                              ? assetDetail.snapshot.site.tls_expiry_at
+                                ? `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 剩 ${assetDetail.snapshot.site.tls_days_left} 天`
+                                : `${assetDetail.snapshot.site.tls_version || 'HTTPS'} · 证书未获取`
                               : '未启用 HTTPS'}
                             {assetDetail.snapshot.site.weak_tls_detected && (
                               <span className="pill pill-danger" style={{ marginLeft: 6 }}>弱 TLS</span>
@@ -1677,8 +1729,18 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         <div>
                           <span className="biz-kv-label">强制 TLS / 端口白名单</span>
                           <strong>
-                            ForceTLS: {assetDetail.snapshot.tunnel_audit.force_tls ? '已开启' : '未开启'} ·
-                            allowPorts: {assetDetail.snapshot.tunnel_audit.allow_ports_configured ? assetDetail.snapshot.tunnel_audit.allow_ports_value : '未配置!'}
+                            ForceTLS:{' '}
+                            {assetDetail.snapshot.tunnel_audit.force_tls === undefined
+                              ? '未检测'
+                              : assetDetail.snapshot.tunnel_audit.force_tls
+                              ? '已开启'
+                              : '未开启'}{' '}
+                            · allowPorts:{' '}
+                            {assetDetail.snapshot.tunnel_audit.allow_ports_configured
+                              ? assetDetail.snapshot.tunnel_audit.allow_ports_value
+                              : assetDetail.snapshot.tunnel_audit.config_path
+                              ? '未配置!'
+                              : '—'}
                           </strong>
                         </div>
                         <div>
@@ -2497,8 +2559,21 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   className="input"
                   placeholder="留空保持不变，例如 http://127.0.0.1:7890"
                   value={policyProxyInput}
-                  onChange={(e) => setPolicyProxyInput(e.target.value)}
+                  onChange={(e) => {
+                    setPolicyProxyInput(e.target.value);
+                    if (e.target.value.trim()) setPolicyClearProxy(false);
+                  }}
                 />
+                {policyDraft.has_global_http_proxy && (
+                  <label className="field-check" style={{ marginTop: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={policyClearProxy}
+                      onChange={(e) => setPolicyClearProxy(e.target.checked)}
+                    />
+                    <span>清空已保存的全局 HTTP 代理</span>
+                  </label>
+                )}
               </div>
               <div className="field">
                 <label>
@@ -2518,9 +2593,22 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     type="password"
                     placeholder={policyDraft.has_probe_allow_header_value ? '已加密保存，留空保持' : '可选密钥值'}
                     value={policyHeaderValInput}
-                    onChange={(e) => setPolicyHeaderValInput(e.target.value)}
+                    onChange={(e) => {
+                      setPolicyHeaderValInput(e.target.value);
+                      if (e.target.value.trim()) setPolicyClearHeaderVal(false);
+                    }}
                   />
                 </div>
+                {policyDraft.has_probe_allow_header_value && (
+                  <label className="field-check" style={{ marginTop: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={policyClearHeaderVal}
+                      onChange={(e) => setPolicyClearHeaderVal(e.target.checked)}
+                    />
+                    <span>清空已保存的加白请求头密钥</span>
+                  </label>
+                )}
               </div>
             </div>
 
@@ -2614,7 +2702,10 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     : '可选独立 Webhook URL (https://...)'
                 }
                 value={policyWebhookInput}
-                onChange={(e) => setPolicyWebhookInput(e.target.value)}
+                onChange={(e) => {
+                  setPolicyWebhookInput(e.target.value);
+                  if (e.target.value.trim()) setPolicyClearWebhook(false);
+                }}
               />
               <button
                 type="button"
@@ -2625,6 +2716,16 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 <Bell size={13} /> {testingWebhook ? '发送中…' : '测试推送'}
               </button>
             </div>
+            {policyDraft.has_custom_webhook && (
+              <label className="field-check" style={{ marginTop: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={policyClearWebhook}
+                  onChange={(e) => setPolicyClearWebhook(e.target.checked)}
+                />
+                <span>清空已保存的独立 Webhook URL</span>
+              </label>
+            )}
           </div>
 
           {/* Unified Rules Matrix */}
@@ -2884,6 +2985,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       />
                     </div>
                     <div className="field">
+                      <label>反代配置文件路径（可选，留空自动执行 nginx -T / Caddyfile）</label>
+                      <input
+                        className="input"
+                        value={form.proxy_config_path}
+                        onChange={(e) => setForm({ ...form, proxy_config_path: e.target.value })}
+                        placeholder="/etc/nginx/sites-enabled/site.conf"
+                      />
+                    </div>
+                    <div className="field">
                       <label>受保护敏感路由（逗号分隔，用于主动变异绕过测试）</label>
                       <input
                         className="input"
@@ -2898,7 +3008,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <input
                         type="checkbox"
                         checked={form.behind_cdn}
-                        onChange={(e) => setForm({ ...form, behind_cdn: e.target.checked })}
+                        onChange={(e) => setForm(applyBehindCDNToggle(form, e.target.checked))}
                       />
                       <span>已接入 CDN / WAF（启用源站 IP 携带 Host 头直连绕过检测）</span>
                     </label>
@@ -2910,7 +3020,50 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       />
                       <span>允许对该业务执行主动无害变异探测（大小写 / 双斜杠 / 编码 / XFF / .git/.env）</span>
                     </label>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.check_homepage}
+                        onChange={(e) => setForm({ ...form, check_homepage: e.target.checked })}
+                      />
+                      <span>同时拨测站点首页根路径（/）可用性</span>
+                    </label>
+                    <label className="field-check">
+                      <input
+                        type="checkbox"
+                        checked={form.skip_tls_verify}
+                        onChange={(e) => setForm({ ...form, skip_tls_verify: e.target.checked })}
+                      />
+                      <span>跳过自签 TLS 证书链校验（仅内网自签场景勾选）</span>
+                    </label>
                   </div>
+                  {form.behind_cdn && (
+                    <div className="na-form-grid" style={{ marginTop: 8 }}>
+                      <div className="field">
+                        <label>源站真实 IP（可选，留空自动使用主绑定服务器 IP）</label>
+                        <input
+                          className="input"
+                          value={form.origin_ip}
+                          onChange={(e) => setForm({ ...form, origin_ip: e.target.value })}
+                          placeholder="203.0.113.10"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>CDN / WAF 提供商</label>
+                        <select
+                          className="input"
+                          value={form.cdn_provider}
+                          onChange={(e) => setForm({ ...form, cdn_provider: e.target.value })}
+                        >
+                          <option value="auto">自动 / 其他</option>
+                          <option value="cloudflare">Cloudflare</option>
+                          <option value="aliyun">阿里云 CDN / ESA</option>
+                          <option value="tencent">腾讯云 EdgeOne / CDN</option>
+                          <option value="custom">自定义反代 / WAF</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
 
@@ -2944,9 +3097,25 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         className="input"
                         type="password"
                         value={form.admin_token}
-                        onChange={(e) => setForm({ ...form, admin_token: e.target.value })}
+                        onChange={(e) =>
+                          setForm({
+                            ...form,
+                            admin_token: e.target.value,
+                            clear_admin_token: e.target.value.trim() ? false : form.clear_admin_token,
+                          })
+                        }
                         placeholder={form.has_admin_token ? '已加密保存，留空保持' : '可选'}
                       />
+                      {form.has_admin_token && (
+                        <label className="field-check" style={{ marginTop: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={form.clear_admin_token}
+                            onChange={(e) => setForm({ ...form, clear_admin_token: e.target.checked })}
+                          />
+                          <span>清空已保存的管理员 Token</span>
+                        </label>
+                      )}
                     </div>
                     <div className="field">
                       <label>New-Api-User ID</label>
@@ -3105,12 +3274,21 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       />
                     </div>
                     <div className="field">
-                      <label>关联容器名或 Systemd 服务名（可选）</label>
+                      <label>关联容器名（可选）</label>
                       <input
                         className="input"
-                        value={form.container_name || form.service_name}
+                        value={form.container_name}
                         onChange={(e) => setForm({ ...form, container_name: e.target.value })}
                         placeholder="mysql-prod"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>关联 Systemd 服务名（可选）</label>
+                      <input
+                        className="input"
+                        value={form.service_name}
+                        onChange={(e) => setForm({ ...form, service_name: e.target.value })}
+                        placeholder="mysql / redis-server"
                       />
                     </div>
                   </div>
@@ -3155,14 +3333,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   />
                 </div>
               </div>
-              <label className="field-check" style={{ marginTop: 8 }}>
-                <input
-                  type="checkbox"
-                  checked={form.inspect_now}
-                  onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
-                />
-                <span>保存后立即执行一次纵深安全巡检</span>
-              </label>
+              <div className="na-check-list" style={{ marginTop: 8 }}>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={form.enabled}
+                    onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
+                  />
+                  <span>启用该业务的 7×24 自动巡检与告警</span>
+                </label>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={form.inspect_now}
+                    onChange={(e) => setForm({ ...form, inspect_now: e.target.checked })}
+                  />
+                  <span>保存后立即执行一次纵深安全巡检</span>
+                </label>
+              </div>
 
               <div className="modal-footer" style={{ marginTop: 14 }}>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
@@ -3195,21 +3383,43 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
               </button>
             </div>
             <div className="na-modal-body">
+              {servers.length > 0 && (
+                <div className="field" style={{ marginBottom: 10 }}>
+                  <label>目标执行服务器（发送至终端时将带入该主机，不自动执行）</label>
+                  <select
+                    className="input input-sm"
+                    value={blockModal.serverId || ''}
+                    onChange={(e) => setBlockModal({ ...blockModal, serverId: e.target.value })}
+                  >
+                    <option value="">仅复制命令（不指定主机）</option>
+                    {servers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.host})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="na-cmd-list">
-                {[
-                  {
-                    label: 'UFW 置顶拒绝（推荐）',
-                    cmd: `sudo ufw insert 1 deny from ${blockModal.ip} to any comment 'sns-business-block'`,
-                  },
-                  {
-                    label: 'iptables / DOCKER-USER 阻断（含容器流量）',
-                    cmd: `sudo iptables -I INPUT 1 -s ${blockModal.ip} -j DROP && sudo iptables -I DOCKER-USER 1 -s ${blockModal.ip} -j DROP 2>/dev/null || true`,
-                  },
-                  {
-                    label: '只读核查该 IP 近期反代访问记录',
-                    cmd: `grep -F '${blockModal.ip}' /var/log/nginx/access.log /www/wwwlogs/*.log 2>/dev/null | tail -n 30`,
-                  },
-                ].map((item) => (
+                {(() => {
+                  const safeIP = blockModal.ip.replace(/[^0-9a-fA-F:./]/g, '');
+                  const isIPv6 = safeIP.includes(':');
+                  const iptBin = isIPv6 ? 'ip6tables' : 'iptables';
+                  return [
+                    {
+                      label: 'UFW 置顶拒绝（推荐）',
+                      cmd: `sudo ufw insert 1 deny from ${safeIP} to any comment 'sns-business-block'`,
+                    },
+                    {
+                      label: `${iptBin} / DOCKER-USER 阻断（含容器流量）`,
+                      cmd: `sudo ${iptBin} -I INPUT 1 -s ${safeIP} -j DROP && sudo ${iptBin} -I DOCKER-USER 1 -s ${safeIP} -j DROP 2>/dev/null || true`,
+                    },
+                    {
+                      label: '只读核查该 IP 近期反代访问记录',
+                      cmd: `grep -F -- '${safeIP}' /var/log/nginx/access.log /www/wwwlogs/*.log 2>/dev/null | tail -n 30`,
+                    },
+                  ];
+                })().map((item) => (
                   <div key={item.label} className="na-cmd-card">
                     <div className="na-cmd-card-head">
                       <strong>{item.label}</strong>

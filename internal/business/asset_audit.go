@@ -2,10 +2,12 @@ package business
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +22,12 @@ var (
 	frpDashboardPortRe  = regexp.MustCompile(`(?i)(?:webServer\.port|dashboard_port)\s*=\s*(\d+)`)
 	frpDashboardAddrRe  = regexp.MustCompile(`(?i)(?:webServer\.addr|dashboard_addr)\s*=\s*["']?([^"'\s#]+)["']?`)
 	frpAllowPortsRe     = regexp.MustCompile(`(?i)(?:allowPorts|allow_ports)\s*=\s*(.+)`)
+	frpForceTLSInlineRe = regexp.MustCompile(`(?i)(?:transport\.tls\.force|tls_only)\s*=\s*true\b`)
+	frpForceValRe       = regexp.MustCompile(`(?i)^\s*force\s*=\s*true\b`)
+	frpTablePortRe      = regexp.MustCompile(`(?i)^\s*port\s*=\s*(\d+)`)
+	frpTableAddrRe      = regexp.MustCompile(`(?i)^\s*addr\s*=\s*["']?([^"'\s#]+)["']?`)
+	frpAllowPortFieldRe = regexp.MustCompile(`(?i)^\s*(?:start|end|single)\s*=\s*(\d+)`)
+	frpUseEncryptionRe  = regexp.MustCompile(`(?i)(?:transport\.)?(?:useencryption|use_encryption)\s*=\s*true\b`)
 	frpLocalTargetRe    = regexp.MustCompile(`(?i)(?:localIP|local_ip)\s*=\s*["']?([^"'\s#]+)["']?`)
 	frpLocalPortRe      = regexp.MustCompile(`(?i)(?:localPort|local_port)\s*=\s*(\d+)`)
 )
@@ -131,7 +139,7 @@ elif command -v nginx >/dev/null 2>&1; then
   NGT=$(sns_low 4 nginx -T || true)
   if [ -n "$NGT" ]; then
     echo "GW_PARSED=1"
-    printf "%%s\n" "$NGT" | grep -iE '(listen[[:space:]]+.*443|default_server|ssl_reject_handshake|return[[:space:]]+444|ssl_protocols|ssl_ciphers|ssl_early_data|X-Forwarded-For|proxy_add_x_forwarded_for|limit_req|location.*\.(git|env|sql|bak)|uploads|map[[:space:]]+\$)' | head -n 180 | sed 's/^/GW_LINE=/'
+    printf "%%s\n" "$NGT" | grep -v '^[[:space:]]*#' | grep -iE '(listen[[:space:]]+.*443|default_server|ssl_reject_handshake|return[[:space:]]+444|ssl_protocols|ssl_ciphers|ssl_early_data|X-Forwarded-For|proxy_add_x_forwarded_for|set_real_ip_from|real_ip_header|limit_req|location[[:space:]]+~.*/\\\.|location.*\.(git|env|sql|bak)|xmlrpc|uploads|map[[:space:]]+\$)' | head -n 220 | sed 's/^/GW_LINE=/'
   fi
   if [ -d /www/server/panel/vhost/nginx ]; then
     ls -1 /www/server/panel/vhost/nginx/*.conf 2>/dev/null | head -n 40 | sed 's/^/BT_CONF=/'
@@ -168,10 +176,10 @@ if command -v journalctl >/dev/null 2>&1; then
 fi
 [ -r /proc/sys/net/ipv4/ip_forward ] && printf "MESH_IP_FWD=%%s\n" "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
 if command -v tailscale >/dev/null 2>&1; then
-  TS_S=$(sns_low 3 tailscale status --json || true)
+  TS_S=$(sns_low 3 tailscale status --json --peers=false || true)
   if [ -n "$TS_S" ]; then
     echo "TS_ACTIVE=1"
-    printf "%%s\n" "$TS_S" | grep -E '"PrimaryRoutes"|"ExitNodeOption"' | head -n 20 | sed 's/^/TS_LINE=/'
+    printf "TS_SELF_JSON=%%s\n" "$(printf "%%s" "$TS_S" | tr -d '\r\n' | head -c 8192)"
   fi
 fi
 `, tcfg)
@@ -221,15 +229,17 @@ if [ -n "$LOG_F" ] && [ -r "$LOG_F" ]; then
   printf "LOG_STAT=%%s\n" "$CUR_ST"
   CUR_INO=$(printf "%%s" "$CUR_ST" | cut -d'|' -f1)
   CUR_SZ=$(printf "%%s" "$CUR_ST" | cut -d'|' -f2)
-  if [ -n "$CUR_INO" ] && [ "$CUR_INO" = '%s' ] && [ "${CUR_SZ:-0}" -gt %d ] 2>/dev/null; then
-    DELTA=$((CUR_SZ - %d))
+  PREV_INO='%s'
+  PREV_OFF=%d
+  if [ -n "$CUR_INO" ] && [ -n "$PREV_INO" ] && [ "$CUR_INO" = "$PREV_INO" ] && [ "${CUR_SZ:-0}" -gt "$PREV_OFF" ] 2>/dev/null; then
+    DELTA=$((CUR_SZ - PREV_OFF))
     [ "$DELTA" -gt 1048576 ] && DELTA=1048576
     sns_low 3 tail -c "$DELTA" "$LOG_F" | tail -n %d | sed 's/^/ALOG=/'
-  else
+  elif [ -z "$PREV_INO" ] || [ "$CUR_INO" != "$PREV_INO" ] || [ "${CUR_SZ:-0}" -lt "$PREV_OFF" ] 2>/dev/null; then
     sns_low 3 tail -n %d "$LOG_F" | sed 's/^/ALOG=/'
   fi
 fi
-`, logPath, dom, prevInode, prevOffset, prevOffset, maxLines, min(maxLines, 600))
+`, logPath, dom, prevInode, prevOffset, maxLines, min(maxLines, 600))
 	}
 
 	b.WriteString("echo \"===SNS_BIZ_ASSET_END===\"\ntrue\n")
@@ -314,8 +324,11 @@ func EvaluateGenericAsset(
 	// Parse remote script sections
 	var svcState string
 	var gwLines, btConfs, frpCfgLines, frpListenLines, tsLines []string
+	var tsSelfJSON string
 	var gwProxy string
 	gwParsed := false
+	hasRuntimeSection := strings.Contains(stdout, "===BIZ_SEC:RUNTIME===")
+	ctrMissingExplicit := false
 	frpCfgPath := ""
 	frpNonTLSHits := 0
 	meshIPFwd := false
@@ -355,6 +368,7 @@ func EvaluateGenericAsset(
 					snap.Container.Health = parts[9]
 				}
 			} else if line == "CTR_MISSING=1" {
+				ctrMissingExplicit = true
 				snap.Container.Found = false
 				snap.Container.State = "missing"
 			} else if strings.HasPrefix(line, "SVC_STATE=") {
@@ -403,6 +417,8 @@ func EvaluateGenericAsset(
 				meshIPFwd = strings.TrimPrefix(line, "MESH_IP_FWD=") == "1"
 			case line == "TS_ACTIVE=1":
 				tsActive = true
+			case strings.HasPrefix(line, "TS_SELF_JSON="):
+				tsSelfJSON = strings.TrimPrefix(line, "TS_SELF_JSON=")
 			case strings.HasPrefix(line, "TS_LINE="):
 				tsLines = append(tsLines, strings.TrimPrefix(line, "TS_LINE="))
 			}
@@ -503,7 +519,17 @@ func EvaluateGenericAsset(
 	}
 
 	// --- 1. Container / Service Runtime Health ---
-	if asset.ContainerName != "" && (!snap.Container.Found || !snap.Container.Running || snap.Container.OOMKilled) {
+	ctrDown := hasRuntimeSection && asset.ContainerName != "" && (ctrMissingExplicit || (snap.Container.Found && (!snap.Container.Running || snap.Container.OOMKilled)))
+	svcDown := hasRuntimeSection && asset.ServiceName != "" && svcState != "" && svcState != "active"
+	if ctrDown && svcDown {
+		snap.FaultDomain = vault.BusinessFaultContainerDown
+		snap.FaultSummary = fmt.Sprintf("关联容器 %s (%s) 与守护服务 %s (%s) 均异常", asset.ContainerName, snap.Container.State, asset.ServiceName, svcState)
+		addEvent("biz_runtime_down", "availability", vault.SeverityCritical,
+			fmt.Sprintf("业务容器 %s 与守护服务 %s 均异常停止", asset.ContainerName, asset.ServiceName),
+			fmt.Sprintf("容器状态=%s (OOMKilled=%v, ExitCode=%d)；systemctl is-active %s=%s", snap.Container.State, snap.Container.OOMKilled, snap.Container.ExitCode, asset.ServiceName, svcState),
+			fmt.Sprintf("%s / %s", snap.Container.State, svcState), "running / active", "runtime_inspect", "inside_out",
+			"排查容器退出原因/OOM 内存限额与 journalctl 服务日志并恢复运行", "", nil, nil, nil, nil, 1)
+	} else if ctrDown {
 		snap.FaultDomain = vault.BusinessFaultContainerDown
 		snap.FaultSummary = fmt.Sprintf("关联容器 %s 状态异常 (%s)", asset.ContainerName, snap.Container.State)
 		addEvent("biz_runtime_down", "availability", vault.SeverityCritical,
@@ -511,8 +537,7 @@ func EvaluateGenericAsset(
 			fmt.Sprintf("容器状态=%s，OOMKilled=%v，ExitCode=%d", snap.Container.State, snap.Container.OOMKilled, snap.Container.ExitCode),
 			snap.Container.State, "running", "container_inspect", "inside_out",
 			"排查容器退出原因/OOM 内存限额并恢复服务", "", nil, nil, nil, nil, 1)
-	}
-	if asset.ServiceName != "" && svcState != "" && svcState != "active" {
+	} else if svcDown {
 		snap.FaultDomain = vault.BusinessFaultServiceDown
 		snap.FaultSummary = fmt.Sprintf("关联服务 %s 状态为 %s", asset.ServiceName, svcState)
 		addEvent("biz_runtime_down", "availability", vault.SeverityCritical,
@@ -524,7 +549,7 @@ func EvaluateGenericAsset(
 
 	// --- 2. Outside-In Site Availability, Latency, TLS, SAN, CDN Origin, Stacktrace ---
 	if site.Configured {
-		if !site.Reachable || !site.APIStatusOK {
+		if !site.Reachable || !site.APIStatusOK || (asset.CheckHomepage && !site.HomepageOK) {
 			if snap.FaultDomain == vault.BusinessFaultHealthy {
 				if snap.Loopback.Checked && snap.Loopback.APIStatusOK {
 					snap.FaultDomain = vault.BusinessFaultProxyOrNetwork
@@ -607,13 +632,7 @@ func EvaluateGenericAsset(
 				"源站防火墙仅放行 CDN 回源网段或开启 Authenticated Origin Pulls 双向校验", "", nil, nil, []int{443}, []string{site.OriginDirect.Detail}, 1)
 		}
 
-		// Pillar 3: Weak TLS / HTTP :80 cleartext
-		if site.WeakTLSDetected {
-			addEvent("biz_tls_weak_or_0rtt", "gateway_tls", vault.SeverityWarning,
-				"检测到过时弱 TLS 协议或弱加密套件",
-				site.WeakTLSDetail, site.TLSVersion, "TLS 1.2+", "site_probe", "outside_in",
-				"在反代禁用 TLSv1/TLSv1.1 与 3DES/RC4/CBC 弱套件，仅保留 TLSv1.2 TLSv1.3", "", nil, nil, []int{443}, []string{site.WeakTLSDetail}, 1)
-		}
+		// Pillar 3: HTTP :80 cleartext & stacktrace (Weak TLS / 0-RTT consolidated below to avoid duplicate events)
 		if site.HTTP80CleartextOpen && (asset.SensitivityGroup == vault.SensitivityCore || asset.SensitivityGroup == vault.SensitivityPrivateAdmin) {
 			addEvent("biz_http_cleartext_open", "gateway_tls", vault.SeverityWarning,
 				"高敏业务明文 HTTP :80 直接返回内容未跳转 HTTPS",
@@ -630,17 +649,37 @@ func EvaluateGenericAsset(
 	}
 
 	// --- 3. Pillar 3: Gateway White-box + Active Mutation Probes ---
+	var tlsWeakReasons []string
+	var tlsWeakSamples []string
+	tlsWeakDataSrc := "site_probe"
+	tlsWeakLayer := "outside_in"
+	if site.Configured && site.WeakTLSDetected {
+		tlsWeakReasons = append(tlsWeakReasons, fallbackString(site.WeakTLSDetail, "外部探测到弱 TLS 协议/套件"))
+		if site.WeakTLSDetail != "" {
+			tlsWeakSamples = append(tlsWeakSamples, site.WeakTLSDetail)
+		}
+	}
+
 	if includePosture || len(activeMutations) > 0 {
 		gw := analyzeGatewayConfig(asset, gwProxy, gwParsed, gwLines, btConfs, activeMutations)
 		if gw != nil {
 			snap.GatewayAudit = gw
+			if len(gw.WeakTLSConfig) > 0 && !(site.Configured && site.WeakTLSDetected) {
+				tlsWeakReasons = append(tlsWeakReasons, gw.WeakTLSConfig...)
+				tlsWeakSamples = append(tlsWeakSamples, gw.WeakTLSConfig...)
+				tlsWeakDataSrc = "gateway_config"
+				tlsWeakLayer = "inside_out"
+			}
 			if gw.EarlyDataEnabled && (asset.SensitivityGroup == vault.SensitivityCore || asset.SensitivityGroup == vault.SensitivityPrivateAdmin) {
 				snap.Site.EarlyData0RTT = true
-				addEvent("biz_tls_weak_or_0rtt", "gateway_tls", vault.SeverityWarning,
-					"关键鉴权/核心业务反代启用了 TLS 1.3 0-RTT (ssl_early_data)",
-					"开启 ssl_early_data 可能导致非幂等鉴权/交易请求遭遇 0-RTT 重放攻击",
-					"0-RTT ON", "ssl_early_data off", "gateway_config", "inside_out",
-					"在核心业务与管理面反代配置中关闭 ssl_early_data off", "", nil, nil, []int{443}, nil, 1)
+				tlsWeakReasons = append(tlsWeakReasons, "关键业务反代启用了 TLS 1.3 0-RTT (ssl_early_data on)，存在非幂等请求重放风险")
+				tlsWeakSamples = append(tlsWeakSamples, "ssl_early_data on")
+				if len(tlsWeakReasons) == 1 {
+					tlsWeakDataSrc = "gateway_config"
+					tlsWeakLayer = "inside_out"
+				} else {
+					tlsWeakLayer = "cross_layer"
+				}
 			}
 			if gw.XFFAppendRisk || hasMutationBypassKind(activeMutations, "xff_spoof") {
 				addEvent("biz_gateway_xff_spoof", "gateway_tls", vault.SeverityCritical,
@@ -669,7 +708,7 @@ func EvaluateGenericAsset(
 			}
 			if len(bypassSamples) > 0 {
 				sev := vault.SeverityWarning
-				if hasAnyMutationBypass(activeMutations) || gw.UploadExecRisk {
+				if hasNonXFFMutationBypass(activeMutations) || gw.UploadExecRisk {
 					sev = vault.SeverityCritical
 				}
 				addEvent("biz_gateway_bypass_risk", "gateway_tls", sev,
@@ -679,6 +718,19 @@ func EvaluateGenericAsset(
 					"在反代补齐严格区分大小写/归一化路径拦截、.git/.env 阻断及上传目录禁脚本执行", "", nil, nil, nil, bypassSamples[:min(6, len(bypassSamples))], 1)
 			}
 		}
+	}
+	if len(tlsWeakReasons) > 0 {
+		title := "检测到弱 TLS 协议/套件或 0-RTT 重放风险"
+		metric := fallbackString(site.TLSVersion, "弱 TLS / 0-RTT")
+		if snap.Site.EarlyData0RTT && !site.WeakTLSDetected && (snap.GatewayAudit == nil || len(snap.GatewayAudit.WeakTLSConfig) == 0) {
+			title = "关键鉴权/核心业务反代启用了 TLS 1.3 0-RTT (ssl_early_data)"
+			metric = "0-RTT ON"
+		}
+		addEvent("biz_tls_weak_or_0rtt", "gateway_tls", vault.SeverityWarning,
+			title,
+			strings.Join(tlsWeakReasons, "；"),
+			metric, "TLS 1.2+ 且关闭 0-RTT", tlsWeakDataSrc, tlsWeakLayer,
+			"在反代禁用 TLSv1/TLSv1.1 与 3DES/RC4 弱套件，仅保留 TLSv1.2 TLSv1.3，并在核心业务关闭 ssl_early_data off", "", nil, nil, []int{443}, tlsWeakSamples, 1)
 	}
 
 	// --- 4. Pillar 4: Private Admin Plane Exposure Baseline ---
@@ -700,7 +752,7 @@ func EvaluateGenericAsset(
 
 	// --- 5. Pillar 6: Intranet Tunnel & Mesh Cross-Node Audit ---
 	if asset.Kind == vault.BusinessKindTunnelMesh {
-		ta := analyzeTunnelMeshAudit(asset, frpCfgPath, frpCfgLines, frpListenLines, frpNonTLSHits, tsActive, tsLines, meshIPFwd, peerOutputs)
+		ta := analyzeTunnelMeshAudit(asset, frpCfgPath, frpCfgLines, frpListenLines, frpNonTLSHits, tsActive, tsSelfJSON, tsLines, meshIPFwd, peerOutputs)
 		snap.TunnelAudit = ta
 		var cryptoIssues, policyIssues, meshIssues []string
 		if ta.ForceTLS != nil && !*ta.ForceTLS {
@@ -769,13 +821,15 @@ func EvaluateGenericAsset(
 
 	// --- 6. Pillar 4 & 8/9: CMS / Edge Audit ---
 	if asset.Kind == vault.BusinessKindCMSEdge && (cmsRoot != "" || len(activeMutations) > 0) {
+		gwBlocksXMLRPC := strings.Contains(strings.ToLower(strings.Join(gwLines, "\n")), "xmlrpc")
+		xmlrpcExposed := hasMutationBypassKind(activeMutations, "xmlrpc") || (cmsXMLRPCFile && !gwBlocksXMLRPC && !hasActiveProbeChecked(activeMutations, "xmlrpc"))
 		cmsAud := &vault.CMSAuditResult{
 			Checked:               true,
 			CMSType:               fallbackString(cmsDetected, asset.CMSType),
 			WebRoot:               cmsRoot,
 			PluginCount:           len(cmsPlugins),
 			Plugins:               cmsPlugins,
-			XMLRPCExposed:         cmsXMLRPCFile || hasMutationBypassKind(activeMutations, "xmlrpc"),
+			XMLRPCExposed:         xmlrpcExposed,
 			RestUsersExposed:      hasMutationBypassKind(activeMutations, "cms_rest"),
 			BackupResidues:        cmsBaks,
 			RecentModifiedScripts: cmsRecent,
@@ -876,46 +930,98 @@ func analyzeGatewayConfig(
 		ConfigParsed:          parsed || len(lines) > 0,
 		ActiveMutationResults: activeMutations,
 	}
-	joined := strings.ToLower(strings.Join(lines, "\n"))
+	// Strip comment-only lines so commented-out directives (e.g. `# ssl_protocols TLSv1;`)
+	// or nginx -T file header comments (`# configuration file ...`) do not cause false positives.
+	var activeLines []string
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		activeLines = append(activeLines, t)
+	}
+	joined := strings.ToLower(strings.Join(activeLines, "\n"))
 
 	if res.ConfigParsed {
-		// 1. 443 default_server blackhole
-		has443 := strings.Contains(joined, "443")
-		hasBlackhole := strings.Contains(joined, "ssl_reject_handshake on") ||
-			(strings.Contains(joined, "default_server") && strings.Contains(joined, "return 444"))
-		if has443 && !hasBlackhole {
-			res.Missing443Blackhole = true
-			res.Issues = append(res.Issues, "反代配置未检出 443 default_server 黑洞（ssl_reject_handshake on / return 444）")
+		isCaddy := strings.EqualFold(res.ProxyType, "caddy")
+		// 1. 443 default_server blackhole (Nginx/OpenResty/BaoTa/1Panel specific)
+		if !isCaddy {
+			has443 := strings.Contains(joined, "443")
+			hasBlackhole := strings.Contains(joined, "ssl_reject_handshake on") ||
+				(strings.Contains(joined, "default_server") && strings.Contains(joined, "return 444"))
+			if has443 && !hasBlackhole {
+				res.Missing443Blackhole = true
+				res.Issues = append(res.Issues, "反代配置未检出 443 default_server 黑洞（ssl_reject_handshake on / return 444）")
+			}
 		}
 
-		// 2. Weak TLS protocols/ciphers & 0-RTT
-		if strings.Contains(joined, "tlsv1 ") || strings.Contains(joined, "tlsv1;") || strings.Contains(joined, "tlsv1.1") {
-			res.WeakTLSConfig = append(res.WeakTLSConfig, "ssl_protocols 包含过时的 TLSv1 / TLSv1.1")
+		// 2. Weak TLS protocols/ciphers & 0-RTT (respecting OpenSSL cipher negations like !RC4 / !3DES)
+		weakProtoFound := false
+		weakCipherFound := false
+		for _, al := range activeLines {
+			lowLine := strings.ToLower(al)
+			if strings.HasPrefix(lowLine, "ssl_protocols") || strings.HasPrefix(lowLine, "protocols") {
+				for _, tok := range strings.Fields(strings.TrimRight(lowLine, ";")) {
+					tok = strings.Trim(tok, `"'`)
+					if tok == "tlsv1" || tok == "tlsv1.0" || tok == "tlsv1.1" || tok == "tls1.0" || tok == "tls1.1" {
+						weakProtoFound = true
+						break
+					}
+				}
+			}
+			if strings.HasPrefix(lowLine, "ssl_ciphers") || strings.HasPrefix(lowLine, "ciphers") {
+				rest := strings.TrimRight(lowLine, ";")
+				if idx := strings.IndexAny(rest, " \t"); idx > 0 {
+					rest = strings.TrimSpace(rest[idx+1:])
+				}
+				rest = strings.Trim(rest, `"'`)
+				for _, tok := range strings.FieldsFunc(rest, func(r rune) bool {
+					return r == ':' || r == ' ' || r == '\t' || r == ',' || r == ';'
+				}) {
+					tok = strings.Trim(tok, `"'`)
+					if tok == "" || strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, "-") {
+						continue // explicitly excluded cipher
+					}
+					if strings.Contains(tok, "3des") || strings.Contains(tok, "rc4") {
+						weakCipherFound = true
+						break
+					}
+				}
+			}
 		}
-		if strings.Contains(joined, "3des") || strings.Contains(joined, "rc4") {
+		if weakProtoFound {
+			res.WeakTLSConfig = append(res.WeakTLSConfig, "ssl_protocols 包含过时的 TLSv1 / TLSv1.1")
+			res.Issues = append(res.Issues, "ssl_protocols 包含过时的 TLSv1 / TLSv1.1")
+		}
+		if weakCipherFound {
 			res.WeakTLSConfig = append(res.WeakTLSConfig, "ssl_ciphers 包含弱加密套件 (3DES/RC4)")
+			res.Issues = append(res.Issues, "ssl_ciphers 包含弱加密套件 (3DES/RC4)")
 		}
 		if strings.Contains(joined, "ssl_early_data on") {
 			res.EarlyDataEnabled = true
 			res.Issues = append(res.Issues, "开启了 ssl_early_data on (TLS 1.3 0-RTT 重放风险)")
 		}
 
-		// 3. X-Forwarded-For blind append risk
-		if strings.Contains(joined, "$proxy_add_x_forwarded_for") && !strings.Contains(joined, "set_real_ip_from") && !strings.Contains(joined, "proxy_set_header x-forwarded-for $remote_addr") {
+		// 3. X-Forwarded-For blind append risk (Nginx)
+		if !isCaddy && strings.Contains(joined, "$proxy_add_x_forwarded_for") && !strings.Contains(joined, "set_real_ip_from") && !strings.Contains(joined, "proxy_set_header x-forwarded-for $remote_addr") {
 			res.XFFAppendRisk = true
 			res.Issues = append(res.Issues, "反代使用 $proxy_add_x_forwarded_for 拼接且未配置可信来源校验，公网客户端可伪造 XFF 头")
 		}
 
 		// 4. Rate limit detection
-		res.RateLimitDetected = strings.Contains(joined, "limit_req")
+		res.RateLimitDetected = strings.Contains(joined, "limit_req") || strings.Contains(joined, "rate_limit")
 
-		// 5. Sensitive path blocks
-		if !strings.Contains(joined, ".git") && !strings.Contains(joined, `\.(`) {
-			res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
-		}
-		if asset.Kind == vault.BusinessKindCMSEdge && !strings.Contains(joined, "uploads") {
-			res.UploadExecRisk = true
-			res.Issues = append(res.Issues, "CMS 反代配置未检出 uploads 上传目录禁止脚本执行规则")
+		// 5. Sensitive path blocks (Nginx)
+		if !isCaddy {
+			blocksDotfiles := strings.Contains(joined, ".git") || strings.Contains(joined, `\.(`) ||
+				strings.Contains(joined, `/\.`) || strings.Contains(joined, `\.env`)
+			if !blocksDotfiles {
+				res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
+			}
+			if asset.Kind == vault.BusinessKindCMSEdge && !strings.Contains(joined, "uploads") {
+				res.UploadExecRisk = true
+				res.Issues = append(res.Issues, "CMS 反代配置未检出 uploads 上传目录禁止脚本执行规则")
+			}
 		}
 
 		// 6. Case-insensitive map trap check
@@ -1003,6 +1109,7 @@ func analyzeTunnelMeshAudit(
 	listenLines []string,
 	nonTLSHits int,
 	tsActive bool,
+	tsSelfJSON string,
 	tsLines []string,
 	meshIPFwd bool,
 	peerOutputs map[string]string,
@@ -1041,10 +1148,35 @@ func analyzeTunnelMeshAudit(
 			res.DefaultControlPort = true
 		}
 
-		forceTLS := strings.Contains(low, "transport.tls.force = true") ||
-			strings.Contains(low, "transport.tls.force=true") ||
-			strings.Contains(low, "tls_only = true") ||
-			strings.Contains(low, "tls_only=true")
+		forceTLS := frpForceTLSInlineRe.MatchString(joined)
+		dashPortFound := false
+		dashAddr := ""
+		var allowPortParts []string
+		section := ""
+		for _, cl := range cfgLines {
+			tl := strings.ToLower(strings.TrimSpace(cl))
+			if strings.HasPrefix(tl, "[") {
+				section = tl
+				continue
+			}
+			switch section {
+			case "[transport.tls]":
+				if frpForceValRe.MatchString(cl) {
+					forceTLS = true
+				}
+			case "[webserver]":
+				if m := frpTablePortRe.FindStringSubmatch(cl); len(m) == 2 {
+					dashPortFound = true
+				}
+				if m := frpTableAddrRe.FindStringSubmatch(cl); len(m) == 2 {
+					dashAddr = strings.TrimSpace(m[1])
+				}
+			case "[[allowports]]":
+				if m := frpAllowPortFieldRe.FindStringSubmatch(cl); len(m) == 2 {
+					allowPortParts = append(allowPortParts, m[1])
+				}
+			}
+		}
 		res.ForceTLS = &forceTLS
 
 		if m := frpAllowPortsRe.FindStringSubmatch(joined); len(m) == 2 {
@@ -1053,14 +1185,22 @@ func analyzeTunnelMeshAudit(
 				res.AllowPortsConfigured = true
 				res.AllowPortsValue = val
 			}
+		} else if len(allowPortParts) > 0 {
+			res.AllowPortsConfigured = true
+			res.AllowPortsValue = strings.Join(allowPortParts, ",")
 		}
 
 		if m := frpDashboardPortRe.FindStringSubmatch(joined); len(m) == 2 {
-			dashAddr := "0.0.0.0"
+			dashPortFound = true
 			if am := frpDashboardAddrRe.FindStringSubmatch(joined); len(am) == 2 {
 				dashAddr = strings.TrimSpace(am[1])
 			}
-			if dashAddr == "" || dashAddr == "0.0.0.0" || dashAddr == "::" {
+		}
+		if dashPortFound {
+			if dashAddr == "" {
+				dashAddr = "0.0.0.0"
+			}
+			if dashAddr == "0.0.0.0" || dashAddr == "::" {
 				res.DashboardExposed = true
 			}
 		}
@@ -1082,7 +1222,13 @@ func analyzeTunnelMeshAudit(
 	if len(peerOutputs) > 0 {
 		allEncrypted := true
 		sawProxy := false
-		for peerName, pout := range peerOutputs {
+		peerNames := make([]string, 0, len(peerOutputs))
+		for pn := range peerOutputs {
+			peerNames = append(peerNames, pn)
+		}
+		sort.Strings(peerNames)
+		for _, peerName := range peerNames {
+			pout := peerOutputs[peerName]
 			res.PeerNodesChecked = append(res.PeerNodesChecked, peerName)
 			peerListenPorts := make(map[int]bool)
 			var peerCfgLines []string
@@ -1120,8 +1266,19 @@ func analyzeTunnelMeshAudit(
 			}
 			for _, pl := range peerCfgLines {
 				low := strings.ToLower(strings.TrimSpace(pl))
-				if strings.HasPrefix(low, "[[proxies]]") || (strings.HasPrefix(low, "[") && strings.HasSuffix(low, "]") && low != "[common]") {
+				if strings.HasPrefix(low, "[[proxies]]") {
 					flushProxy()
+					continue
+				}
+				// TOML sub-tables of the current proxy block (e.g. [proxies.transport], [proxies.plugin])
+				// belong to the active proxy and must NOT flush it prematurely.
+				if strings.HasPrefix(low, "[proxies.") && strings.HasSuffix(low, "]") {
+					continue
+				}
+				if strings.HasPrefix(low, "[") && strings.HasSuffix(low, "]") {
+					if low != "[common]" {
+						flushProxy()
+					}
 					continue
 				}
 				if m := frpLocalTargetRe.FindStringSubmatch(pl); len(m) == 2 {
@@ -1130,8 +1287,7 @@ func analyzeTunnelMeshAudit(
 				if m := frpLocalPortRe.FindStringSubmatch(pl); len(m) == 2 {
 					curPort, _ = strconv.Atoi(m[1])
 				}
-				if strings.Contains(low, "useencryption = true") || strings.Contains(low, "useencryption=true") ||
-					strings.Contains(low, "use_encryption = true") || strings.Contains(low, "use_encryption=true") {
+				if frpUseEncryptionRe.MatchString(pl) {
 					curEnc = true
 				}
 			}
@@ -1142,14 +1298,20 @@ func analyzeTunnelMeshAudit(
 		}
 	}
 
-	// Tailscale mesh lines
+	// Tailscale mesh lines (prefer Self-only JSON to avoid matching remote peers in the tailnet)
 	if tsActive {
-		for _, tl := range tsLines {
-			if strings.Contains(tl, `"ExitNodeOption": true`) {
-				res.MeshExitNode = true
-			}
-			if strings.Contains(tl, `"PrimaryRoutes"`) && !strings.Contains(tl, "null") && !strings.Contains(tl, "[]") {
-				res.MeshSubnetRoutes = append(res.MeshSubnetRoutes, tl)
+		if tsSelfJSON != "" {
+			exitOpt, routes := parseTailscaleSelfJSON(tsSelfJSON)
+			res.MeshExitNode = exitOpt
+			res.MeshSubnetRoutes = append(res.MeshSubnetRoutes, routes...)
+		} else {
+			for _, tl := range tsLines {
+				if strings.Contains(tl, `"ExitNodeOption": true`) {
+					res.MeshExitNode = true
+				}
+				if strings.Contains(tl, `"PrimaryRoutes"`) && !strings.Contains(tl, "null") && !strings.Contains(tl, "[]") {
+					res.MeshSubnetRoutes = append(res.MeshSubnetRoutes, tl)
+				}
 			}
 		}
 	}
@@ -1166,10 +1328,8 @@ func analyzeGenericAccessLogs(
 	addEvent func(ruleKind, cat string, sev vault.AlertSeverity, title, summary, metric, thresh, dataSrc, layer, choke, hint string, ips, paths []string, ports []int, samples []string, hits int),
 	now time.Time,
 ) {
-	trusted := make(map[string]bool)
-	for _, ip := range append(slices.Clone(cfg.TrustedIPs), asset.TrustedIPs...) {
-		trusted[strings.TrimSpace(ip)] = true
-	}
+	isTrusted := buildIPOrCIDRMatcher(cfg.TrustedIPs, asset.TrustedIPs)
+	isCustomCDN := buildIPOrCIDRMatcher(cfg.TrustedCDNCIDRs)
 
 	type ipAgg struct {
 		stat    vault.NewAPIAttackerStat
@@ -1186,10 +1346,15 @@ func analyzeGenericAccessLogs(
 		if len(m) != 5 {
 			continue
 		}
-		ip := strings.TrimSpace(m[1])
+		rawIP := strings.TrimSpace(m[1])
+		parsedIP, ipErr := netip.ParseAddr(rawIP)
+		if ipErr != nil {
+			continue
+		}
+		ip := parsedIP.Unmap().String()
 		reqPath := strings.TrimSpace(m[3])
 		code, _ := strconv.Atoi(m[4])
-		if trusted[ip] {
+		if isTrusted(ip) {
 			continue
 		}
 
@@ -1208,9 +1373,10 @@ func analyzeGenericAccessLogs(
 		if !ok {
 			agg = &ipAgg{
 				stat: vault.NewAPIAttackerStat{
-					IP:          ip,
-					MaxSeverity: vault.SeverityInfo,
-					LastSeenAt:  now,
+					IP:             ip,
+					MaxSeverity:    vault.SeverityInfo,
+					IsPrivateOrCDN: newapi.IsPrivateOrCDNIP(ip) || isCustomCDN(ip),
+					LastSeenAt:     now,
 				},
 			}
 			byIP[ip] = agg
@@ -1269,8 +1435,22 @@ func analyzeGenericAccessLogs(
 				agg.stat.MaxSeverity = vault.SeverityCritical
 			}
 			snap.TopAttackers = append(snap.TopAttackers, agg.stat)
-			attackerIPs = append(attackerIPs, agg.stat.IP)
 		}
+	}
+	sort.Slice(snap.TopAttackers, func(i, j int) bool {
+		if snap.TopAttackers[i].MaxSeverity != snap.TopAttackers[j].MaxSeverity {
+			return snap.TopAttackers[i].MaxSeverity == vault.SeverityCritical
+		}
+		if snap.TopAttackers[i].AttackHits != snap.TopAttackers[j].AttackHits {
+			return snap.TopAttackers[i].AttackHits > snap.TopAttackers[j].AttackHits
+		}
+		return snap.TopAttackers[i].IP < snap.TopAttackers[j].IP
+	})
+	if len(snap.TopAttackers) > 15 {
+		snap.TopAttackers = snap.TopAttackers[:15]
+	}
+	for _, a := range snap.TopAttackers {
+		attackerIPs = append(attackerIPs, a.IP)
 	}
 
 	totalAttack := bruteHits + scanHits
@@ -1322,6 +1502,51 @@ func analyzeGenericAccessLogs(
 	}
 }
 
+func hasActiveProbeChecked(results []vault.ActiveMutationProbeResult, kind string) bool {
+	for _, r := range results {
+		if r.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func buildIPOrCIDRMatcher(lists ...[]string) func(string) bool {
+	addrs := make(map[netip.Addr]bool)
+	var prefixes []netip.Prefix
+	for _, list := range lists {
+		for _, raw := range list {
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				continue
+			}
+			if pfx, err := netip.ParsePrefix(t); err == nil {
+				prefixes = append(prefixes, pfx)
+				continue
+			}
+			if addr, err := netip.ParseAddr(t); err == nil {
+				addrs[addr.Unmap()] = true
+			}
+		}
+	}
+	return func(ipStr string) bool {
+		addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
+		if err != nil {
+			return false
+		}
+		addr = addr.Unmap()
+		if addrs[addr] {
+			return true
+		}
+		for _, pfx := range prefixes {
+			if pfx.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func hasMutationBypassKind(results []vault.ActiveMutationProbeResult, kind string) bool {
 	for _, r := range results {
 		if r.Bypassed && r.Kind == kind {
@@ -1334,6 +1559,15 @@ func hasMutationBypassKind(results []vault.ActiveMutationProbeResult, kind strin
 func hasAnyMutationBypass(results []vault.ActiveMutationProbeResult) bool {
 	for _, r := range results {
 		if r.Bypassed {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonXFFMutationBypass(results []vault.ActiveMutationProbeResult) bool {
+	for _, r := range results {
+		if r.Bypassed && r.Kind != "xff_spoof" {
 			return true
 		}
 	}

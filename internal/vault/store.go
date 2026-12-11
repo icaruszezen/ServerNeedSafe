@@ -2168,6 +2168,19 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 						normalizeServerJumpConfig(&sec.Servers[j])
 					}
 				}
+				// Clean references to the deleted server inside BusinessSettings
+				if sec.BusinessSettings.ProbeServerID == id {
+					sec.BusinessSettings.ProbeServerID = ""
+				}
+				for j := range sec.BusinessSettings.Assets {
+					a := &sec.BusinessSettings.Assets[j]
+					if slices.Contains(a.PeerServerIDs, id) {
+						a.PeerServerIDs = slices.DeleteFunc(a.PeerServerIDs, func(pid string) bool { return pid == id })
+					}
+					if a.ServerID == id {
+						a.ServerID = ""
+					}
+				}
 				return nil
 			}
 		}
@@ -2212,6 +2225,80 @@ func (s *Store) DeleteServer(id, clientIP string) error {
 		})
 		if len(s.aiopsRT.PatrolBaselines) != prevBaseLen || len(s.aiopsRT.HostMemories) != prevHostMemLen {
 			s.dirtyAIOps = true
+		}
+	}
+	if s.businessRT != nil {
+		now := time.Now().UTC()
+		bizDirty := false
+		removedChainKeys := make(map[string]bool)
+		if _, hadHost := s.businessRT.HostSnapshots[id]; hadHost {
+			delete(s.businessRT.HostSnapshots, id)
+			bizDirty = true
+		}
+		prevDiscLen := len(s.businessRT.Discoveries)
+		s.businessRT.Discoveries = slices.DeleteFunc(s.businessRT.Discoveries, func(d BusinessDiscoveredCandidate) bool {
+			return d.ServerID == id
+		})
+		if len(s.businessRT.Discoveries) != prevDiscLen {
+			bizDirty = true
+		}
+		prevChainLen := len(s.businessRT.AttackChains)
+		s.businessRT.AttackChains = slices.DeleteFunc(s.businessRT.AttackChains, func(c AttackChainFinding) bool {
+			if slices.Contains(c.ServerIDs, id) {
+				removedChainKeys["bizchain|"+c.ID] = true
+				return true
+			}
+			return false
+		})
+		if len(s.businessRT.AttackChains) != prevChainLen {
+			bizDirty = true
+		}
+		touchedAssets := make(map[string]bool)
+		for i := range s.businessRT.Events {
+			ev := &s.businessRT.Events[i]
+			if (ev.ServerID == id || removedChainKeys[ev.DedupKey]) && ev.Status != AlertStatusResolved {
+				t := now
+				ev.Status = AlertStatusResolved
+				ev.ResolvedAt = &t
+				if ev.AssetID != "" {
+					touchedAssets[ev.AssetID] = true
+				}
+				bizDirty = true
+			}
+		}
+		for aid := range touchedAssets {
+			if snap := s.businessRT.AssetSnapshots[aid]; snap != nil {
+				cnt := 0
+				for _, ev := range s.businessRT.Events {
+					if ev.AssetID == aid && ev.Status != AlertStatusResolved {
+						cnt++
+					}
+				}
+				snap.ActiveEventCount = cnt
+			}
+		}
+		if len(removedChainKeys) > 0 && s.monitorRT != nil {
+			for i := range s.monitorRT.Alerts {
+				al := &s.monitorRT.Alerts[i]
+				if removedChainKeys[al.DedupKey] && al.Status != AlertStatusResolved {
+					t := now
+					al.Status = AlertStatusResolved
+					al.ResolvedAt = &t
+					s.dirtyMonitor = true
+				}
+			}
+		}
+		if bizDirty {
+			s.dirtyBusiness = true
+		}
+	}
+	if s.newapiRT != nil {
+		prevDiscLen := len(s.newapiRT.Discoveries)
+		s.newapiRT.Discoveries = slices.DeleteFunc(s.newapiRT.Discoveries, func(d NewAPIDiscoveredCandidate) bool {
+			return d.ServerID == id
+		})
+		if len(s.newapiRT.Discoveries) != prevDiscLen {
+			s.dirtyNewAPI = true
 		}
 	}
 	s.appendAuditRuntimeLocked("server.delete", deletedTarget, "删除服务器配置", clientIP, true)

@@ -2,6 +2,7 @@ package newapi
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -272,7 +273,15 @@ if command -v journalctl >/dev/null 2>&1; then
   sns_low 3 journalctl -k --since "5 minutes ago" --no-pager -q -n 200 | grep -Ei "UFW BLOCK|IPTABLES|NFT|DPT=(%s)\b" | tail -n 120 | awk '{s=$0; if(length(s)>320) s=substr(s,1,320); print "FWLOG=" s}'
 fi
 if [ -r /var/log/fail2ban.log ]; then
-  sns_low 2 tail -n 120 /var/log/fail2ban.log | grep -Ei "Ban |Found " | tail -n 80 | awk '{s=$0; if(length(s)>320) s=substr(s,1,320); print "F2B=" s}'
+  F2B_RECENT=1
+  if command -v find >/dev/null 2>&1; then
+    F2B_MCHECK=$(find /var/log/fail2ban.log -mmin -6 2>/dev/null)
+    if [ $? -eq 0 ] && [ -z "$F2B_MCHECK" ]; then F2B_RECENT=0; fi
+  fi
+  if [ "$F2B_RECENT" = "1" ]; then
+    F2B_CUTOFF=$(date -d '5 minutes ago' '+%%Y-%%m-%%d %%H:%%M:%%S' 2>/dev/null || date -d "@$(( $(date +%%s) - 300 ))" '+%%Y-%%m-%%d %%H:%%M:%%S' 2>/dev/null || true)
+    sns_low 2 tail -n 120 /var/log/fail2ban.log | grep -Ei "Ban |Found " | awk -v cut="$F2B_CUTOFF" '{if (cut != "" && $1 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && substr($2,1,8) ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) { ts=$1 " " substr($2,1,8); if (ts < cut) next; } s=$0; if(length(s)>320) s=substr(s,1,320); print "F2B=" s}' | tail -n 80
+  fi
 fi
 if command -v docker >/dev/null 2>&1; then
   for dbctr in $(sns_low 2 docker ps --format '{{.Names}}|{{.Image}}' | awk -F'|' 'tolower($1 $2) ~ /(mysql|mariadb|postgres|redis|mongo)/ {print $1}' | head -n 6); do
@@ -396,7 +405,7 @@ func ParseInspectionOutput(
 					if entry == "" {
 						continue
 					}
-					if strings.Contains(entry, "0.0.0.0:") || strings.Contains(entry, "[::]:") || strings.Contains(entry, "::: ") {
+					if strings.Contains(entry, "0.0.0.0:") || strings.Contains(entry, "[::]:") || strings.Contains(entry, ":::") {
 						res.Container.ExposedPublicly = true
 						pubBindings = append(pubBindings, entry)
 					}
@@ -609,15 +618,25 @@ func splitHostPort(raw string) (string, int) {
 
 func isPublicBindAddr(bind string) bool {
 	b := strings.TrimSpace(strings.Trim(bind, "[]"))
+	if idx := strings.IndexByte(b, '%'); idx > 0 {
+		b = b[:idx]
+	}
 	switch b {
 	case "", "0.0.0.0", "*", "::":
 		return true
 	case "127.0.0.1", "::1", "localhost":
 		return false
-	default:
-		if strings.HasPrefix(b, "127.") || strings.HasPrefix(b, "fe80:") || strings.HasPrefix(b, "100.64.") {
-			return false
-		}
-		return true
 	}
+	addr, err := netip.ParseAddr(b)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsPrivate() {
+		return false
+	}
+	if cgnat, err := netip.ParsePrefix("100.64.0.0/10"); err == nil && cgnat.Contains(addr) {
+		return false
+	}
+	return true
 }

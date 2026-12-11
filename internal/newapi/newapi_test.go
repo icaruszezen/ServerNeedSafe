@@ -3,8 +3,12 @@ package newapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -417,5 +421,239 @@ LP=tcp|127.0.0.1:3000|users:(("new-api",pid=100))
 	}
 	if !resolvedMirrored {
 		t.Fatalf("expected ResolveMonitorAlert to mirror resolved status back into NewAPI events")
+	}
+}
+
+func TestRegression_NewAPIPrivateBind_SSHUnavailableFault_SingleTopup(t *testing.T) {
+	// 1. Private/Docker/Tailscale bind addresses must NOT be classified as public exposure
+	for _, priv := range []string{"127.0.0.1", "172.17.0.1", "10.0.0.8", "192.168.1.50", "100.100.5.6", "127.0.0.53%lo"} {
+		if isPublicBindAddr(priv) {
+			t.Fatalf("expected %s to NOT be classified as public bind addr", priv)
+		}
+	}
+	for _, pub := range []string{"0.0.0.0", "::", "*", "203.0.113.10"} {
+		if !isPublicBindAddr(pub) {
+			t.Fatalf("expected %s to be classified as public bind addr", pub)
+		}
+	}
+
+	// 2. SSH failure (hostRes == nil) must NOT classify a healthy external site as container_down
+	inst := vault.NewAPIInstance{
+		ID:            "na-ssh-err",
+		Name:          "NewAPI",
+		ServerID:      "srv-1",
+		Enabled:       true,
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		SiteURL:       "https://ai.example.com",
+	}
+	cfg := vault.DefaultNewAPISettings()
+	now := time.Now().UTC()
+	siteOK := vault.NewAPISiteProbeStatus{Configured: true, Reachable: true, StatusCode: 200, APIStatusOK: true, HomepageOK: true, LatencyMs: 45}
+	snap, pt, _ := EvaluateInspection(inst, vault.ServerConfig{ID: "srv-1", Name: "S1"}, cfg, nil, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 10, 50, now)
+	if snap.FaultDomain == vault.NewAPIFaultContainerDown || !pt.ContainerOK {
+		t.Fatalf("SSH failure (hostRes==nil) must not falsely report container_down, got fault=%s ctrOK=%v", snap.FaultDomain, pt.ContainerOK)
+	}
+
+	// 3. Single normal HTTP 200 POST /api/user/topup must NOT mark user as attacker or increment WindowAttackHits
+	hostRes := &HostInspectionResult{
+		Complete: true,
+		Container: vault.NewAPIContainerStatus{Found: true, Running: true, State: "running"},
+		AccessLogLines: []string{
+			`198.51.100.9 - - [11/Dec/2026:05:00:00 +0000] "POST /api/user/topup HTTP/1.1" 200 42 "-" "Mozilla/5.0"`,
+		},
+	}
+	snapTopup, _, _ := EvaluateInspection(inst, vault.ServerConfig{ID: "srv-1", Name: "S1"}, cfg, hostRes, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 10, 50, now)
+	if snapTopup.WindowAttackHits != 0 || len(snapTopup.TopAttackers) != 0 {
+		t.Fatalf("single legitimate HTTP 200 topup must not flag attacker, got hits=%d attackers=%+v", snapTopup.WindowAttackHits, snapTopup.TopAttackers)
+	}
+}
+
+func TestRegression_BaselineQuotaCritical_CachedAdminNoRefire_CaddyXFF_Fail2banWindow_SiteURLPath(t *testing.T) {
+	// 1. Baseline quota spike math: 8.5x spike against prior baseline MUST trigger CRITICAL (previously mathematically impossible)
+	now := time.Now().UTC()
+	var currentQuota int64 = 100000
+	var seenPaths []string
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		switch {
+		case r.URL.Path == "/":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>ok</html>"))
+		case r.URL.Path == "/api/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"version": "v0.9.0"}})
+		case strings.HasPrefix(r.URL.Path, "/api/log/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"created_at": now.Unix(), "quota": currentQuota, "type": 2},
+					},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/api/channel/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 1, "status": 3}}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []any{}})
+		}
+	}))
+	defer mockSrv.Close()
+
+	// Also verify SiteURL containing /api/status does NOT probe /api/status/ or /api/status/api/log/
+	inst := vault.NewAPIInstance{
+		ID:            "na-quota",
+		Name:          "Quota NewAPI",
+		ServerID:      "srv-1",
+		Enabled:       true,
+		ContainerName: "new-api",
+		SiteURL:       mockSrv.URL + "/api/status",
+		CheckHomepage: true,
+		AdminToken:    "tok",
+		AdminUserID:   1,
+	}
+	siteSt := ProbeExternalSite(context.Background(), mockSrv.Client(), inst, now)
+	if !siteSt.APIStatusOK || !siteSt.HomepageOK {
+		t.Fatalf("expected SiteURL with /api/status to probe /api/status and /, got %+v (paths=%v)", siteSt, seenPaths)
+	}
+	for _, p := range seenPaths {
+		if strings.HasPrefix(p, "/api/status/") {
+			t.Fatalf("double-concatenated path probed: %s (all=%v)", p, seenPaths)
+		}
+	}
+
+	// Sample 1 establishes baseline=100,000 without triggering ratio spike on itself
+	tel1, cur1, polled1 := PollBusinessTelemetry(context.Background(), mockSrv.Client(), inst, vault.NewAPILogCursor{}, 180, now, true)
+	if !polled1 || tel1.BaselineQuota != 0 || cur1.BaselineQuotaAvg != 100000 {
+		t.Fatalf("expected sample 1 to establish baseline 100000 and report prior baseline 0, got tel=%+v cur=%+v", tel1, cur1)
+	}
+	// Sample 2 spikes to 850,000 (8.5x prior baseline, below absolute 2,000,000 critical threshold)
+	currentQuota = 850000
+	tel2, cur2, polled2 := PollBusinessTelemetry(context.Background(), mockSrv.Client(), inst, cur1, 180, now.Add(4*time.Minute), false)
+	if !polled2 || tel2.BaselineQuota != 100000 || cur2.BaselineQuotaAvg != 120000 {
+		t.Fatalf("expected prior baseline 100000 and damped next baseline 120000, got tel=%+v cur=%+v", tel2, cur2)
+	}
+	cfg := vault.DefaultNewAPISettings()
+	// Raise absolute thresholds so only ratio-based detection (>=8x baseline) triggers critical
+	for i := range cfg.Rules {
+		if cfg.Rules[i].Kind == "newapi_quota_burn_spike" {
+			cfg.Rules[i].WarningThreshold = 5000000
+			cfg.Rules[i].CriticalThreshold = 10000000
+		}
+	}
+	_, _, evs := EvaluateInspection(inst, vault.ServerConfig{ID: "srv-1", Name: "S1"}, cfg, nil, siteSt, tel2, false, "", 10, 50, now.Add(4*time.Minute))
+	foundCritQuota := false
+	for _, ev := range evs {
+		if ev.RuleKind == "newapi_quota_burn_spike" && ev.Severity == vault.SeverityCritical {
+			foundCritQuota = true
+		}
+	}
+	if !foundCritQuota {
+		t.Fatalf("expected CRITICAL newapi_quota_burn_spike on 8.5x baseline spike, got events=%+v", evs)
+	}
+
+	// 2. Cached !adminPolled sweep MUST NOT re-fire resolved admin API events while preserving display telemetry
+	st, srv := setupTestStoreWithServer(t)
+	tok := "tok"
+	instView, _, err := st.UpsertNewAPIInstance(vault.NewAPIInstanceMutationInput{
+		Name:          "Cached Admin Test",
+		ServerID:      srv.ID,
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		SiteURL:       mockSrv.URL,
+		AdminToken:    &tok,
+		AdminUserID:   1,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertNewAPIInstance: %v", err)
+	}
+	svc := NewService(ServiceConfig{
+		Store:           st,
+		HTTPClient:      mockSrv.Client(),
+		DisableAutoLoop: true,
+		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			return `NOW_UTC=2026-12-11T05:00:00Z
+===NA_SEC:CONTAINER===
+DOCKER_BIN=1
+CTR_INS=abc123456789|/new-api|calciumion/new-api:latest|running|true|false|0|0|2026-12-10T00:00:00Z|healthy
+===NA_SEC:LOOPBACK===
+LOOP_META=200|0.010
+LOOP_BODY={"success":true}
+===NA_SEC:PORTS===
+LP=tcp|127.0.0.1:3000|users:(("new-api",pid=100))
+===SNS_NEWAPI_END===`, "", true, nil
+		},
+	})
+	if _, err := svc.InspectInstanceNow(context.Background(), instView.ID, true); err != nil {
+		t.Fatalf("first inspect: %v", err)
+	}
+	// Resolve all active NewAPI events
+	for _, ev := range st.GetNewAPIRuntimeState().Events {
+		if ev.Status != vault.AlertStatusResolved {
+			if err := st.UpdateNewAPIEventStatus(ev.ID, vault.AlertStatusResolved, "127.0.0.1"); err != nil {
+				t.Fatalf("resolve event: %v", err)
+			}
+		}
+	}
+	// Immediate fast sweep (forceAdminAPI=false, within 180s interval) must NOT re-fire resolved admin alerts
+	snapCached, err := svc.InspectInstanceNow(context.Background(), instView.ID, false)
+	if err != nil {
+		t.Fatalf("cached inspect: %v", err)
+	}
+	if snapCached.Business.AutoDisabledChannels != 1 {
+		t.Fatalf("expected cached Business display telemetry preserved, got %+v", snapCached.Business)
+	}
+	for _, ev := range st.GetNewAPIRuntimeState().Events {
+		if ev.Status != vault.AlertStatusResolved && (ev.RuleKind == "newapi_quota_burn_spike" || ev.RuleKind == "newapi_channel_abnormal") {
+			t.Fatalf("resolved admin API alert %s was re-fired from cached !adminPolled telemetry!", ev.RuleKind)
+		}
+	}
+
+	// 3. Caddy JSON access log parser must NOT trust spoofed XFF from direct public peers
+	directSpoofLine := `{"status":401,"request":{"remote_ip":"203.0.113.77","client_ip":"203.0.113.77","method":"POST","uri":"/api/user/login","headers":{"X-Forwarded-For":["198.51.100.1"],"Cf-Connecting-Ip":["198.51.100.2"]}}}`
+	parsedDirect, ok := parseAccessLogLine(directSpoofLine)
+	if !ok || parsedDirect.ClientIP != "203.0.113.77" {
+		t.Fatalf("expected direct public peer IP 203.0.113.77 (ignoring spoofed XFF), got ok=%v ip=%q", ok, parsedDirect.ClientIP)
+	}
+	proxyLine := `{"status":401,"request":{"remote_ip":"127.0.0.1","client_ip":"127.0.0.1","method":"POST","uri":"/api/user/login","headers":{"X-Forwarded-For":["198.51.100.55"]}}}`
+	parsedProxy, ok := parseAccessLogLine(proxyLine)
+	if !ok || parsedProxy.ClientIP != "198.51.100.55" {
+		t.Fatalf("expected trusted local proxy XFF 198.51.100.55, got ok=%v ip=%q", ok, parsedProxy.ClientIP)
+	}
+
+	// 4. Real sh -c test of fail2ban 5m timestamp & mtime filter
+	if _, err := exec.LookPath("sh"); err == nil {
+		tmpLog := filepath.Join(t.TempDir(), "fail2ban.log")
+		oldTS := time.Now().Add(-2 * time.Hour).Format("2006-01-02 15:04:05")
+		newTS := time.Now().Add(-1 * time.Minute).Format("2006-01-02 15:04:05")
+		content := fmt.Sprintf("%s,111 fail2ban.actions [1]: NOTICE [sshd] Ban 198.51.100.10\n%s,222 fail2ban.actions [1]: NOTICE [sshd] Ban 198.51.100.20\n", oldTS, newTS)
+		if err := os.WriteFile(tmpLog, []byte(content), 0o600); err != nil {
+			t.Fatalf("write fail2ban.log: %v", err)
+		}
+		script := BuildInspectionScript(inst, vault.NewAPILogCursor{}, 200, false)
+		// Extract the fail2ban snippet logic and point it to tmpLog
+		idxStart := strings.Index(script, "if [ -r /var/log/fail2ban.log ]; then")
+		idxEnd := strings.Index(script[idxStart:], "\nif command -v docker")
+		if idxStart < 0 || idxEnd < 0 {
+			t.Fatalf("failed to locate fail2ban snippet in BuildInspectionScript")
+		}
+		snippet := "sns_low() { shift; \"$@\" 2>/dev/null; }\n" + strings.ReplaceAll(script[idxStart:idxStart+idxEnd], "/var/log/fail2ban.log", tmpLog)
+		outBytes, runErr := exec.Command("sh", "-c", snippet).CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("fail2ban snippet failed: %v\n%s", runErr, string(outBytes))
+		}
+		outStr := string(outBytes)
+		if strings.Contains(outStr, "198.51.100.10") || !strings.Contains(outStr, "198.51.100.20") {
+			t.Fatalf("expected only recent fail2ban line (198.51.100.20), got:\n%s", outStr)
+		}
+		// Backdate file mtime by 30 minutes -> must emit nothing at all!
+		oldTime := time.Now().Add(-30 * time.Minute)
+		_ = os.Chtimes(tmpLog, oldTime, oldTime)
+		outOld, runErr2 := exec.Command("sh", "-c", snippet).CombinedOutput()
+		if runErr2 != nil {
+			t.Fatalf("fail2ban stale snippet failed: %v\n%s", runErr2, string(outOld))
+		}
+		if strings.TrimSpace(string(outOld)) != "" {
+			t.Fatalf("expected zero output for stale fail2ban.log (mtime -30m), got:\n%s", string(outOld))
+		}
 	}
 }

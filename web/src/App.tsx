@@ -549,6 +549,15 @@ export const App: React.FC = () => {
   const showUpdateBanner =
     hasVisibleUpdate && updateBannerDismissedTag !== latestTag;
 
+  const handleBusinessBadgeChange = useCallback(
+    (active: number, undisc: number, chains: number) => {
+      setBusinessActiveAlerts(active);
+      setBusinessUndiscovered(undisc);
+      setBusinessAttackChains(chains);
+    },
+    []
+  );
+
   const handleOpenUpdateModal = useCallback(() => {
     setMobileNavOpen(false);
     setUpdateModalOpen(true);
@@ -1048,11 +1057,7 @@ export const App: React.FC = () => {
             onDiagnoseWithAI={handleDiagnoseAlertWithAI}
             onOpenServerAlerts={handleOpenAlerts}
             onOpenQQBotNotifications={handleOpenQQBotNotifications}
-            onBadgeChange={(active, undisc, chains) => {
-              setBusinessActiveAlerts(active);
-              setBusinessUndiscovered(undisc);
-              setBusinessAttackChains(chains);
-            }}
+            onBadgeChange={handleBusinessBadgeChange}
             onNotify={notify}
           />
         )}
