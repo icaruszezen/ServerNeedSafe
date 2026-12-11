@@ -1,0 +1,1355 @@
+package business
+
+import (
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/icaruszezen/ServerNeedSafe/internal/newapi"
+	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
+)
+
+var (
+	nginxCombinedLineRe = regexp.MustCompile(`^([0-9a-fA-F:.\-]+)\s+\S+\s+\S+\s+\[[^\]]+\]\s+"([A-Z]+)\s+([^\s"]+)(?:\s+HTTP/[0-9.]+)?"\s+(\d{3})\s+`)
+	frpPortNumberRe     = regexp.MustCompile(`(?i)(?:bindPort|bind_port)\s*=\s*(\d+)`)
+	frpDashboardPortRe  = regexp.MustCompile(`(?i)(?:webServer\.port|dashboard_port)\s*=\s*(\d+)`)
+	frpDashboardAddrRe  = regexp.MustCompile(`(?i)(?:webServer\.addr|dashboard_addr)\s*=\s*["']?([^"'\s#]+)["']?`)
+	frpAllowPortsRe     = regexp.MustCompile(`(?i)(?:allowPorts|allow_ports)\s*=\s*(.+)`)
+	frpLocalTargetRe    = regexp.MustCompile(`(?i)(?:localIP|local_ip)\s*=\s*["']?([^"'\s#]+)["']?`)
+	frpLocalPortRe      = regexp.MustCompile(`(?i)(?:localPort|local_port)\s*=\s*(\d+)`)
+)
+
+// BuildGenericAssetInspectionScript generates a bounded, read-only, low-priority POSIX script for
+// non-NewAPI assets (web_api, private_admin, cms_edge, tunnel_mesh, data_internal).
+func BuildGenericAssetInspectionScript(
+	asset vault.BusinessAsset,
+	cursor vault.NewAPILogCursor,
+	maxLines int,
+	includePosture bool,
+	skipHeavy bool,
+) string {
+	if maxLines < 200 {
+		maxLines = 200
+	} else if maxLines > 10000 {
+		maxLines = 10000
+	}
+
+	var b strings.Builder
+	b.WriteString(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SNS_OS=$(uname -s 2>/dev/null || echo Linux)
+SNS_TO_MODE=0
+if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then
+  if timeout -k 1 2 true >/dev/null 2>&1; then SNS_TO_MODE=1
+  elif timeout 2 true >/dev/null 2>&1; then SNS_TO_MODE=2
+  fi
+fi
+HAS_NICE=0; command -v nice >/dev/null 2>&1 && HAS_NICE=1
+HAS_IONICE=0; [ "$SNS_OS" != "Darwin" ] && command -v ionice >/dev/null 2>&1 && HAS_IONICE=1
+sns_low() {
+  _t="$1"; shift
+  if [ "$HAS_IONICE" = "1" ] && [ "$HAS_NICE" = "1" ]; then
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    else ionice -c 3 nice -n 19 "$@" 2>/dev/null
+    fi
+  elif [ "$HAS_NICE" = "1" ]; then
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" nice -n 19 "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" nice -n 19 "$@" 2>/dev/null
+    else nice -n 19 "$@" 2>/dev/null
+    fi
+  else
+    if [ "$SNS_TO_MODE" = "1" ]; then timeout -k 1 "$_t" "$@" 2>/dev/null
+    elif [ "$SNS_TO_MODE" = "2" ]; then timeout "$_t" "$@" 2>/dev/null
+    else "$@" 2>/dev/null
+    fi
+  fi
+}
+printf "NOW_UTC=%s\n" "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || true)"
+`)
+
+	// 1. Container & Service Runtime Status
+	b.WriteString("echo \"===BIZ_SEC:RUNTIME===\"\n")
+	if ctr := sanitizeShellArg(asset.ContainerName); ctr != "" {
+		fmt.Fprintf(&b, `CTR_REF='%s'
+if command -v docker >/dev/null 2>&1; then
+  INS=$(sns_low 3 docker inspect --format '{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.State.Status}}|{{.State.Running}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.StartedAt}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CTR_REF")
+  if [ -n "$INS" ]; then
+    printf "CTR_INS=%%s\n" "$INS"
+  else
+    echo "CTR_MISSING=1"
+  fi
+fi
+`, ctr)
+	}
+	if svc := sanitizeShellArg(asset.ServiceName); svc != "" {
+		fmt.Fprintf(&b, `SVC_REF='%s'
+if command -v systemctl >/dev/null 2>&1; then
+  printf "SVC_STATE=%%s\n" "$(sns_low 2 systemctl is-active "$SVC_REF" || echo inactive)"
+fi
+`, svc)
+	}
+
+	// 2. Localhost Loopback Probe for Dual-Perspective Fault Domain Isolation
+	if loopURL := strings.TrimSpace(asset.LoopbackURL); loopURL != "" {
+		if u, err := url.Parse(loopURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			cleanLoop := strings.ReplaceAll(loopURL, "'", "")
+			fmt.Fprintf(&b, `echo "===BIZ_SEC:LOOPBACK==="
+if command -v curl >/dev/null 2>&1; then
+  L_OUT=$(sns_low 4 curl -skS --max-time 3 -w '\n__LOOP_META__=%%{http_code}|%%{time_total}\n' '%s')
+  if [ -n "$L_OUT" ]; then
+    L_META=$(printf "%%s\n" "$L_OUT" | grep '^__LOOP_META__=' | tail -n 1)
+    printf "LOOP_META=%%s\n" "${L_META#__LOOP_META__=}"
+  else
+    echo "LOOP_ERR=unreachable"
+  fi
+fi
+`, cleanLoop)
+		}
+	}
+
+	// 3. Reverse Proxy White-box Audit (Pillar 3) — runs on posture sweeps for Web/Admin/CMS/NewAPI
+	if includePosture && (asset.Kind == vault.BusinessKindWebAPI || asset.Kind == vault.BusinessKindPrivateAdmin ||
+		asset.Kind == vault.BusinessKindCMSEdge || asset.Kind == vault.BusinessKindNewAPI) {
+		b.WriteString("echo \"===BIZ_SEC:GATEWAY===\"\n")
+		dom := ""
+		if len(asset.Domains) > 0 {
+			dom = sanitizeShellArg(asset.Domains[0])
+		}
+		cfgPath := sanitizeShellArg(asset.ProxyConfigPath)
+		fmt.Fprintf(&b, `GW_DOM='%s'
+GW_CFG='%s'
+if [ -n "$GW_CFG" ] && [ -r "$GW_CFG" ]; then
+  echo "GW_PROXY=custom"
+  sns_low 2 head -n 260 "$GW_CFG" | sed 's/^/GW_LINE=/'
+elif command -v nginx >/dev/null 2>&1; then
+  echo "GW_PROXY=nginx"
+  NGT=$(sns_low 4 nginx -T || true)
+  if [ -n "$NGT" ]; then
+    echo "GW_PARSED=1"
+    printf "%%s\n" "$NGT" | grep -iE '(listen[[:space:]]+.*443|default_server|ssl_reject_handshake|return[[:space:]]+444|ssl_protocols|ssl_ciphers|ssl_early_data|X-Forwarded-For|proxy_add_x_forwarded_for|limit_req|location.*\.(git|env|sql|bak)|uploads|map[[:space:]]+\$)' | head -n 180 | sed 's/^/GW_LINE=/'
+  fi
+  if [ -d /www/server/panel/vhost/nginx ]; then
+    ls -1 /www/server/panel/vhost/nginx/*.conf 2>/dev/null | head -n 40 | sed 's/^/BT_CONF=/'
+  fi
+elif [ -r /etc/caddy/Caddyfile ]; then
+  echo "GW_PROXY=caddy"
+  echo "GW_PARSED=1"
+  sns_low 2 head -n 200 /etc/caddy/Caddyfile | sed 's/^/GW_LINE=/'
+fi
+`, dom, cfgPath)
+	}
+
+	// 4. Tunnel & Mesh Deep Audit (Pillar 6)
+	if asset.Kind == vault.BusinessKindTunnelMesh {
+		b.WriteString("echo \"===BIZ_SEC:TUNNEL===\"\n")
+		tcfg := sanitizeShellArg(asset.TunnelConfigPath)
+		fmt.Fprintf(&b, `TCFG='%s'
+if [ -z "$TCFG" ]; then
+  for p in /etc/frp/frps.toml /etc/frp/frps.ini /usr/local/frp/frps.toml /usr/local/frp/frps.ini /opt/frp/frps.toml /opt/frp/frps.ini; do
+    [ -r "$p" ] && TCFG="$p" && break
+  done
+fi
+if [ -n "$TCFG" ] && [ -r "$TCFG" ]; then
+  printf "FRP_CFG_PATH=%%s\n" "$TCFG"
+  # Strictly redact auth tokens/passwords on host before emitting lines!
+  sns_low 2 awk '!/^[[:space:]]*#/ && NF>0 { low=tolower($0); if (low ~ /(token|password|passwd|secret)[[:space:]]*=/) next; print "FRP_CFG=" $0 }' "$TCFG" | head -n 140
+fi
+if command -v ss >/dev/null 2>&1; then
+  sns_low 2 ss -tulnpH | awk 'tolower($0) ~ /frps/ {print "FRP_LISTEN=" $5}' | head -n 40
+fi
+if command -v journalctl >/dev/null 2>&1; then
+  NONTLS=$(sns_low 2 journalctl -u frps --since "15 minutes ago" --no-pager -q -n 400 | grep -iEc 'non-tls|tls is required|handshake error|not tls' || true)
+  printf "FRP_NONTLS_HITS=%%s\n" "${NONTLS:-0}"
+fi
+[ -r /proc/sys/net/ipv4/ip_forward ] && printf "MESH_IP_FWD=%%s\n" "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)"
+if command -v tailscale >/dev/null 2>&1; then
+  TS_S=$(sns_low 3 tailscale status --json || true)
+  if [ -n "$TS_S" ]; then
+    echo "TS_ACTIVE=1"
+    printf "%%s\n" "$TS_S" | grep -E '"PrimaryRoutes"|"ExitNodeOption"' | head -n 20 | sed 's/^/TS_LINE=/'
+  fi
+fi
+`, tcfg)
+	}
+
+	// 5. CMS / WordPress Deep Audit (Pillar 4 + 8/9)
+	if includePosture && asset.Kind == vault.BusinessKindCMSEdge {
+		wr := sanitizeShellArg(asset.WebRoot)
+		fmt.Fprintf(&b, `echo "===BIZ_SEC:CMS==="
+WR='%s'
+if [ -n "$WR" ] && [ -d "$WR" ]; then
+  printf "CMS_ROOT=%%s\n" "$WR"
+  [ -f "$WR/wp-config.php" ] && echo "CMS_DETECTED=wordpress"
+  [ -f "$WR/xmlrpc.php" ] && echo "CMS_XMLRPC_FILE=1"
+  if [ -d "$WR/wp-content/plugins" ]; then
+    ls -1 "$WR/wp-content/plugins" 2>/dev/null | head -n 50 | sed 's/^/CMS_PLUGIN=/'
+  fi
+  sns_low 3 find "$WR" -maxdepth 3 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.tar.gz' -o -name '*.zip' -o -name '.env' \) 2>/dev/null | head -n 20 | sed 's/^/CMS_BAK=/'
+  sns_low 3 find "$WR" -maxdepth 4 -type f \( -name '*.php' -o -name '*.phtml' \) -mtime -2 2>/dev/null | head -n 15 | sed 's/^/CMS_RECENT=/'
+fi
+`, wr)
+	}
+
+	// 6. Incremental Reverse Proxy Access Log Collection (Pillar 9 dynamic attack awareness)
+	if !skipHeavy && (asset.Kind == vault.BusinessKindWebAPI || asset.Kind == vault.BusinessKindPrivateAdmin || asset.Kind == vault.BusinessKindCMSEdge) {
+		logPath := sanitizeShellArg(asset.AccessLogPath)
+		if logPath == "" {
+			logPath = sanitizeShellArg(cursor.AccessLogPath)
+		}
+		dom := ""
+		if len(asset.Domains) > 0 {
+			dom = sanitizeShellArg(asset.Domains[0])
+		}
+		prevInode := sanitizeShellArg(cursor.AccessLogInode)
+		prevOffset := max(int64(0), cursor.AccessLogOffset)
+		fmt.Fprintf(&b, `echo "===BIZ_SEC:ACCESS_LOG==="
+LOG_F='%s'
+DOM_HINT='%s'
+if [ -z "$LOG_F" ] && [ -n "$DOM_HINT" ]; then
+  for cand in "/www/wwwlogs/${DOM_HINT}.log" "/var/log/nginx/${DOM_HINT}.access.log" "/var/log/nginx/${DOM_HINT}.log" "/var/log/nginx/access.log"; do
+    [ -r "$cand" ] && LOG_F="$cand" && break
+  done
+fi
+if [ -n "$LOG_F" ] && [ -r "$LOG_F" ]; then
+  printf "LOG_PATH=%%s\n" "$LOG_F"
+  CUR_ST=$(stat -c '%%i|%%s' "$LOG_F" 2>/dev/null || stat -f '%%i|%%z' "$LOG_F" 2>/dev/null || true)
+  printf "LOG_STAT=%%s\n" "$CUR_ST"
+  CUR_INO=$(printf "%%s" "$CUR_ST" | cut -d'|' -f1)
+  CUR_SZ=$(printf "%%s" "$CUR_ST" | cut -d'|' -f2)
+  if [ -n "$CUR_INO" ] && [ "$CUR_INO" = '%s' ] && [ "${CUR_SZ:-0}" -gt %d ] 2>/dev/null; then
+    DELTA=$((CUR_SZ - %d))
+    [ "$DELTA" -gt 1048576 ] && DELTA=1048576
+    sns_low 3 tail -c "$DELTA" "$LOG_F" | tail -n %d | sed 's/^/ALOG=/'
+  else
+    sns_low 3 tail -n %d "$LOG_F" | sed 's/^/ALOG=/'
+  fi
+fi
+`, logPath, dom, prevInode, prevOffset, prevOffset, maxLines, min(maxLines, 600))
+	}
+
+	b.WriteString("echo \"===SNS_BIZ_ASSET_END===\"\ntrue\n")
+	return b.String()
+}
+
+// BuildPeerTunnelClientScript generates a POSIX/BusyBox-compatible (OpenWrt-safe!) script
+// to audit frpc config encryption and probe whether local target ports are alive (detecting dead/zombie mappings).
+func BuildPeerTunnelClientScript(clientConfigPath string) string {
+	cfg := sanitizeShellArg(clientConfigPath)
+	return fmt.Sprintf(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo "===BIZ_PEER_FRP==="
+FCFG='%s'
+if [ -z "$FCFG" ]; then
+  for p in /etc/frp/frpc.toml /etc/frp/frpc.ini /etc/config/frpc /usr/local/frp/frpc.toml /opt/frp/frpc.toml; do
+    [ -r "$p" ] && FCFG="$p" && break
+  done
+fi
+if [ -n "$FCFG" ] && [ -r "$FCFG" ]; then
+  printf "PEER_FRP_CFG=%%s\n" "$FCFG"
+  awk '!/^[[:space:]]*#/ && NF>0 { low=tolower($0); if (low ~ /(token|password|passwd|secret)[[:space:]]*=/) next; print "PEER_LINE=" $0 }' "$FCFG" 2>/dev/null | head -n 180
+fi
+if command -v ss >/dev/null 2>&1; then
+  ss -tuln 2>/dev/null | awk 'NR>1 {print "PEER_LP=" $5}' | head -n 100
+elif command -v netstat >/dev/null 2>&1; then
+  netstat -tuln 2>/dev/null | awk 'NR>2 {print "PEER_LP=" $4}' | head -n 100
+fi
+echo "===BIZ_PEER_FRP_END==="
+true
+`, cfg)
+}
+
+// EvaluateGenericAsset parses BuildGenericAssetInspectionScript output + Outside-In probe results
+// into a BusinessAssetSnapshot, next log cursor, and deterministic BusinessSecurityEvents.
+func EvaluateGenericAsset(
+	asset vault.BusinessAsset,
+	srvName string,
+	srvHost string,
+	cfg vault.BusinessSettings,
+	site vault.BusinessSiteProbeStatus,
+	activeMutations []vault.ActiveMutationProbeResult,
+	retiredAudit *vault.RetiredAssetAuditResult,
+	stdout string,
+	peerOutputs map[string]string, // peerServerName -> peer script stdout
+	prevCursor vault.NewAPILogCursor,
+	includePosture bool,
+	durationMs int64,
+	now time.Time,
+) (*vault.BusinessAssetSnapshot, vault.NewAPILogCursor, []vault.BusinessSecurityEvent) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	nextCursor := prevCursor
+	snap := &vault.BusinessAssetSnapshot{
+		AssetID:           asset.ID,
+		AssetName:         asset.Name,
+		Kind:              asset.Kind,
+		SensitivityGroup:  asset.SensitivityGroup,
+		ServerID:          asset.ServerID,
+		ServerName:        srvName,
+		ServerHost:        srvHost,
+		CollectedAt:       now,
+		CollectDurationMs: durationMs,
+		ThreatLevel:       vault.BusinessThreatSafe,
+		ThreatScore:       0,
+		DefenseScore:      100,
+		FaultDomain:       vault.BusinessFaultHealthy,
+		FaultSummary:      "业务运行正常",
+		Site:              site,
+		RetiredAudit:      retiredAudit,
+	}
+	if includePosture {
+		t := now
+		snap.PostureCollectedAt = &t
+	}
+	if len(activeMutations) > 0 {
+		t := now
+		snap.ActiveProbeAt = &t
+	}
+
+	// Parse remote script sections
+	var svcState string
+	var gwLines, btConfs, frpCfgLines, frpListenLines, tsLines []string
+	var gwProxy string
+	gwParsed := false
+	frpCfgPath := ""
+	frpNonTLSHits := 0
+	meshIPFwd := false
+	tsActive := false
+	var cmsRoot, cmsDetected string
+	cmsXMLRPCFile := false
+	var cmsPlugins, cmsBaks, cmsRecent []string
+	var accessLogLines []string
+
+	section := ""
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "===BIZ_SEC:") && strings.HasSuffix(line, "===") {
+			section = strings.TrimSuffix(strings.TrimPrefix(line, "===BIZ_SEC:"), "===")
+			continue
+		}
+		switch section {
+		case "RUNTIME":
+			if strings.HasPrefix(line, "CTR_INS=") {
+				parts := strings.SplitN(strings.TrimPrefix(line, "CTR_INS="), "|", 10)
+				if len(parts) >= 10 {
+					snap.Container.Found = true
+					snap.Container.ContainerID = parts[0]
+					if len(snap.Container.ContainerID) > 12 {
+						snap.Container.ContainerID = snap.Container.ContainerID[:12]
+					}
+					snap.Container.ContainerName = strings.TrimPrefix(parts[1], "/")
+					snap.Container.Image = parts[2]
+					snap.Container.State = parts[3]
+					snap.Container.Running = strings.EqualFold(parts[4], "true")
+					snap.Container.OOMKilled = strings.EqualFold(parts[5], "true")
+					snap.Container.ExitCode, _ = strconv.Atoi(parts[6])
+					snap.Container.RestartCount, _ = strconv.Atoi(parts[7])
+					snap.Container.Health = parts[9]
+				}
+			} else if line == "CTR_MISSING=1" {
+				snap.Container.Found = false
+				snap.Container.State = "missing"
+			} else if strings.HasPrefix(line, "SVC_STATE=") {
+				svcState = strings.TrimSpace(strings.TrimPrefix(line, "SVC_STATE="))
+			}
+
+		case "LOOPBACK":
+			snap.Loopback.Checked = true
+			snap.Loopback.URL = asset.LoopbackURL
+			if strings.HasPrefix(line, "LOOP_META=") {
+				parts := strings.SplitN(strings.TrimPrefix(line, "LOOP_META="), "|", 2)
+				if len(parts) == 2 {
+					code, _ := strconv.Atoi(parts[0])
+					secF, _ := strconv.ParseFloat(parts[1], 64)
+					snap.Loopback.StatusCode = code
+					snap.Loopback.LatencyMs = max(1, int64(secF*1000))
+					snap.Loopback.Reachable = code > 0
+					snap.Loopback.APIStatusOK = code >= 200 && code < 400
+				}
+			} else if strings.HasPrefix(line, "LOOP_ERR=") {
+				snap.Loopback.Error = strings.TrimPrefix(line, "LOOP_ERR=")
+			}
+
+		case "GATEWAY":
+			if strings.HasPrefix(line, "GW_PROXY=") {
+				gwProxy = strings.TrimPrefix(line, "GW_PROXY=")
+			} else if line == "GW_PARSED=1" {
+				gwParsed = true
+			} else if strings.HasPrefix(line, "GW_LINE=") {
+				gwLines = append(gwLines, strings.TrimPrefix(line, "GW_LINE="))
+			} else if strings.HasPrefix(line, "BT_CONF=") {
+				btConfs = append(btConfs, strings.TrimPrefix(line, "BT_CONF="))
+			}
+
+		case "TUNNEL":
+			switch {
+			case strings.HasPrefix(line, "FRP_CFG_PATH="):
+				frpCfgPath = strings.TrimPrefix(line, "FRP_CFG_PATH=")
+			case strings.HasPrefix(line, "FRP_CFG="):
+				frpCfgLines = append(frpCfgLines, strings.TrimPrefix(line, "FRP_CFG="))
+			case strings.HasPrefix(line, "FRP_LISTEN="):
+				frpListenLines = append(frpListenLines, strings.TrimPrefix(line, "FRP_LISTEN="))
+			case strings.HasPrefix(line, "FRP_NONTLS_HITS="):
+				frpNonTLSHits, _ = strconv.Atoi(strings.TrimPrefix(line, "FRP_NONTLS_HITS="))
+			case strings.HasPrefix(line, "MESH_IP_FWD="):
+				meshIPFwd = strings.TrimPrefix(line, "MESH_IP_FWD=") == "1"
+			case line == "TS_ACTIVE=1":
+				tsActive = true
+			case strings.HasPrefix(line, "TS_LINE="):
+				tsLines = append(tsLines, strings.TrimPrefix(line, "TS_LINE="))
+			}
+
+		case "CMS":
+			switch {
+			case strings.HasPrefix(line, "CMS_ROOT="):
+				cmsRoot = strings.TrimPrefix(line, "CMS_ROOT=")
+			case strings.HasPrefix(line, "CMS_DETECTED="):
+				cmsDetected = strings.TrimPrefix(line, "CMS_DETECTED=")
+			case line == "CMS_XMLRPC_FILE=1":
+				cmsXMLRPCFile = true
+			case strings.HasPrefix(line, "CMS_PLUGIN="):
+				cmsPlugins = append(cmsPlugins, strings.TrimPrefix(line, "CMS_PLUGIN="))
+			case strings.HasPrefix(line, "CMS_BAK="):
+				cmsBaks = append(cmsBaks, strings.TrimPrefix(line, "CMS_BAK="))
+			case strings.HasPrefix(line, "CMS_RECENT="):
+				cmsRecent = append(cmsRecent, strings.TrimPrefix(line, "CMS_RECENT="))
+			}
+
+		case "ACCESS_LOG":
+			switch {
+			case strings.HasPrefix(line, "LOG_PATH="):
+				snap.ResolvedLogPath = strings.TrimPrefix(line, "LOG_PATH=")
+				nextCursor.AccessLogPath = snap.ResolvedLogPath
+			case strings.HasPrefix(line, "LOG_STAT="):
+				parts := strings.SplitN(strings.TrimPrefix(line, "LOG_STAT="), "|", 2)
+				if len(parts) == 2 {
+					nextCursor.AccessLogInode = parts[0]
+					if sz, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
+						nextCursor.AccessLogOffset = sz
+					}
+				}
+			case strings.HasPrefix(line, "ALOG="):
+				accessLogLines = append(accessLogLines, strings.TrimPrefix(line, "ALOG="))
+			}
+		}
+	}
+
+	rulesByKind := make(map[string]vault.BusinessRule, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		rulesByKind[r.Kind] = r
+	}
+	ruleEnabled := func(kind string) bool {
+		if r, ok := rulesByKind[kind]; ok {
+			return r.Enabled
+		}
+		return true
+	}
+
+	var events []vault.BusinessSecurityEvent
+	addEvent := func(ruleKind, cat string, sev vault.AlertSeverity, title, summary, metric, thresh, dataSrc, layer, choke, hint string, ips, paths []string, ports []int, samples []string, hits int) {
+		if !ruleEnabled(ruleKind) {
+			return
+		}
+		rName := ruleKind
+		if r, ok := rulesByKind[ruleKind]; ok {
+			rName = r.Name
+		}
+		ev := vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|%s", asset.ID, ruleKind),
+			Scope:            "business",
+			Layer:            layer,
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        asset.Kind,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       srvName,
+			Category:         cat,
+			RuleKind:         ruleKind,
+			RuleName:         rName,
+			Severity:         sev,
+			Status:           vault.AlertStatusFiring,
+			Title:            title,
+			Summary:          summary,
+			MetricText:       metric,
+			ThresholdText:    thresh,
+			DataSource:       dataSrc,
+			ChokePoint:       choke,
+			RemediationHint:  hint,
+			SourceIPs:        ips,
+			TargetPaths:      paths,
+			TargetPorts:      ports,
+			HitCount:         max(1, hits),
+			EvidenceSamples:  samples,
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		}
+		events = append(events, ev)
+		if sev == vault.SeverityCritical {
+			snap.ThreatScore = min(100, snap.ThreatScore+32)
+			snap.DefenseScore = max(0, snap.DefenseScore-24)
+		} else {
+			snap.ThreatScore = min(100, snap.ThreatScore+15)
+			snap.DefenseScore = max(0, snap.DefenseScore-12)
+		}
+	}
+
+	// --- 1. Container / Service Runtime Health ---
+	if asset.ContainerName != "" && (!snap.Container.Found || !snap.Container.Running || snap.Container.OOMKilled) {
+		snap.FaultDomain = vault.BusinessFaultContainerDown
+		snap.FaultSummary = fmt.Sprintf("关联容器 %s 状态异常 (%s)", asset.ContainerName, snap.Container.State)
+		addEvent("biz_runtime_down", "availability", vault.SeverityCritical,
+			fmt.Sprintf("业务容器 %s 停止或异常退出", asset.ContainerName),
+			fmt.Sprintf("容器状态=%s，OOMKilled=%v，ExitCode=%d", snap.Container.State, snap.Container.OOMKilled, snap.Container.ExitCode),
+			snap.Container.State, "running", "container_inspect", "inside_out",
+			"排查容器退出原因/OOM 内存限额并恢复服务", "", nil, nil, nil, nil, 1)
+	}
+	if asset.ServiceName != "" && svcState != "" && svcState != "active" {
+		snap.FaultDomain = vault.BusinessFaultServiceDown
+		snap.FaultSummary = fmt.Sprintf("关联服务 %s 状态为 %s", asset.ServiceName, svcState)
+		addEvent("biz_runtime_down", "availability", vault.SeverityCritical,
+			fmt.Sprintf("业务守护服务 %s 非活跃 (%s)", asset.ServiceName, svcState),
+			fmt.Sprintf("systemctl is-active %s 返回 %s", asset.ServiceName, svcState),
+			svcState, "active", "systemd_inspect", "inside_out",
+			"排查 journalctl 服务日志并恢复守护进程", "", nil, nil, nil, nil, 1)
+	}
+
+	// --- 2. Outside-In Site Availability, Latency, TLS, SAN, CDN Origin, Stacktrace ---
+	if site.Configured {
+		if !site.Reachable || !site.APIStatusOK {
+			if snap.FaultDomain == vault.BusinessFaultHealthy {
+				if snap.Loopback.Checked && snap.Loopback.APIStatusOK {
+					snap.FaultDomain = vault.BusinessFaultProxyOrNetwork
+					snap.FaultSummary = "本地回环健康但外部不可达（反代/CDN/防火墙故障）"
+				} else if snap.Loopback.Checked && !snap.Loopback.APIStatusOK {
+					snap.FaultDomain = vault.BusinessFaultAppUnresponsive
+					snap.FaultSummary = "外部与本机回环均不可达（应用进程无响应）"
+				} else {
+					snap.FaultDomain = vault.BusinessFaultProxyOrNetwork
+					snap.FaultSummary = fallbackString(site.Error, "外部业务端点不可达")
+				}
+			}
+			addEvent("biz_site_down", "availability", vault.SeverityCritical,
+				"业务对外端点不可达或健康检查失败",
+				fallbackString(site.Error, fmt.Sprintf("HTTP %d", site.StatusCode)),
+				fmt.Sprintf("HTTP %d", site.StatusCode), "2xx/3xx", "site_probe", "outside_in",
+				"对照本地回环与反代日志排查上游进程或 CDN/网关故障", "", nil, nil, nil, nil, 1)
+		} else {
+			if r, ok := rulesByKind["biz_site_slow"]; ok && r.Enabled {
+				if float64(site.LatencyMs) >= r.CriticalThreshold {
+					snap.FaultDomain = vault.BusinessFaultDegraded
+					addEvent("biz_site_slow", "availability", vault.SeverityCritical,
+						"业务对外响应延迟严重过高", fmt.Sprintf("拨测耗时 %dms", site.LatencyMs),
+						fmt.Sprintf("%dms", site.LatencyMs), fmt.Sprintf(">=%.0fms", r.CriticalThreshold), "site_probe", "outside_in",
+						"排查慢查询、上游超时或慢速 DoS 攻击", "", nil, nil, nil, nil, 1)
+				} else if float64(site.LatencyMs) >= r.WarningThreshold {
+					addEvent("biz_site_slow", "availability", vault.SeverityWarning,
+						"业务对外响应延迟偏高", fmt.Sprintf("拨测耗时 %dms", site.LatencyMs),
+						fmt.Sprintf("%dms", site.LatencyMs), fmt.Sprintf(">=%.0fms", r.WarningThreshold), "site_probe", "outside_in",
+						"核查网络链路与反代上游负载", "", nil, nil, nil, nil, 1)
+				}
+			}
+		}
+
+		// TLS expiry
+		if site.TLSEnabled && site.TLSExpiryAt != nil {
+			warnD := 14.0
+			critD := 3.0
+			if r, ok := rulesByKind["biz_tls_expiring"]; ok {
+				if r.WarningThreshold > 0 {
+					warnD = r.WarningThreshold
+				}
+				if r.CriticalThreshold > 0 {
+					critD = r.CriticalThreshold
+				}
+			}
+			if !site.TLSValid || float64(site.TLSDaysLeft) <= critD {
+				if snap.FaultDomain == vault.BusinessFaultHealthy {
+					snap.FaultDomain = vault.BusinessFaultTLSWarning
+				}
+				addEvent("biz_tls_expiring", "availability", vault.SeverityCritical,
+					"业务 HTTPS 证书已失效或即将过期",
+					fmt.Sprintf("剩余 %d 天，签发者: %s", site.TLSDaysLeft, site.TLSIssuer),
+					fmt.Sprintf("%d 天", site.TLSDaysLeft), fmt.Sprintf("<=%.0f 天", critD), "site_probe", "outside_in",
+					"立即检查 ACME / Certbot 自动续期任务并更新证书", "", nil, nil, nil, nil, 1)
+			} else if float64(site.TLSDaysLeft) <= warnD {
+				addEvent("biz_tls_expiring", "availability", vault.SeverityWarning,
+					"业务 HTTPS 证书剩余有效期不足",
+					fmt.Sprintf("剩余 %d 天，签发者: %s", site.TLSDaysLeft, site.TLSIssuer),
+					fmt.Sprintf("%d 天", site.TLSDaysLeft), fmt.Sprintf("<=%.0f 天", warnD), "site_probe", "outside_in",
+					"检查证书自动续期任务状态", "", nil, nil, nil, nil, 1)
+			}
+		}
+
+		// Pillar 1: Cert SAN cross-group isolation
+		if len(site.CertSANCrossGroup) > 0 {
+			addEvent("biz_cert_san_cross_group", "anti_osint", vault.SeverityWarning,
+				"TLS 证书 SAN 跨敏感度分组混签",
+				fmt.Sprintf("当前业务分组为 %s，但证书 SAN 同时包含其他分组域名：%s", asset.SensitivityGroup, strings.Join(site.CertSANCrossGroup, "；")),
+				fmt.Sprintf("%d 个混签域名", len(site.CertSANCrossGroup)), "同组隔离", "site_probe", "outside_in",
+				"为核心生产、私有管理面与边缘站拆分独立单域名/同组证书，阻断 CT 日志与 SAN 串联", "", nil, nil, nil, site.CertSANCrossGroup, 1)
+		}
+
+		// Pillar 1: CDN Origin Direct-Connect Bypass
+		if site.OriginDirect != nil && site.OriginDirect.DirectBypass {
+			addEvent("biz_cdn_origin_bypass", "anti_osint", vault.SeverityCritical,
+				"CDN/WAF 源站 IP 可携带 Host 头直连绕过",
+				site.OriginDirect.Detail,
+				fmt.Sprintf("HTTP %d", site.OriginDirect.StatusCode), "拒绝直连", "origin_direct_probe", "outside_in",
+				"源站防火墙仅放行 CDN 回源网段或开启 Authenticated Origin Pulls 双向校验", "", nil, nil, []int{443}, []string{site.OriginDirect.Detail}, 1)
+		}
+
+		// Pillar 3: Weak TLS / HTTP :80 cleartext
+		if site.WeakTLSDetected {
+			addEvent("biz_tls_weak_or_0rtt", "gateway_tls", vault.SeverityWarning,
+				"检测到过时弱 TLS 协议或弱加密套件",
+				site.WeakTLSDetail, site.TLSVersion, "TLS 1.2+", "site_probe", "outside_in",
+				"在反代禁用 TLSv1/TLSv1.1 与 3DES/RC4/CBC 弱套件，仅保留 TLSv1.2 TLSv1.3", "", nil, nil, []int{443}, []string{site.WeakTLSDetail}, 1)
+		}
+		if site.HTTP80CleartextOpen && (asset.SensitivityGroup == vault.SensitivityCore || asset.SensitivityGroup == vault.SensitivityPrivateAdmin) {
+			addEvent("biz_http_cleartext_open", "gateway_tls", vault.SeverityWarning,
+				"高敏业务明文 HTTP :80 直接返回内容未跳转 HTTPS",
+				fmt.Sprintf("访问 http://%s 直接返回 HTTP 2xx，存在明文凭据窃听与降级风险", firstOrEmpty(asset.Domains)),
+				":80 明文开放", "301→HTTPS/444", "site_probe", "outside_in",
+				"除 /.well-known/acme-challenge/ 外全面将 :80 301 跳转 HTTPS 或直接返回 444", "", nil, nil, []int{80}, nil, 1)
+		}
+		if site.StackTraceLeaked {
+			addEvent("biz_error_stacktrace_leak", "app_admin", vault.SeverityWarning,
+				"应用响应泄露内部异常堆栈或调试指纹",
+				"外部拨测响应体包含后端框架堆栈、SQL 错误或调试页特征", "堆栈泄露", "关闭调试输出", "site_probe", "outside_in",
+				"关闭生产环境 Debug 模式并在反代统一拦截异常页面", "", nil, nil, nil, nil, 1)
+		}
+	}
+
+	// --- 3. Pillar 3: Gateway White-box + Active Mutation Probes ---
+	if includePosture || len(activeMutations) > 0 {
+		gw := analyzeGatewayConfig(asset, gwProxy, gwParsed, gwLines, btConfs, activeMutations)
+		if gw != nil {
+			snap.GatewayAudit = gw
+			if gw.EarlyDataEnabled && (asset.SensitivityGroup == vault.SensitivityCore || asset.SensitivityGroup == vault.SensitivityPrivateAdmin) {
+				snap.Site.EarlyData0RTT = true
+				addEvent("biz_tls_weak_or_0rtt", "gateway_tls", vault.SeverityWarning,
+					"关键鉴权/核心业务反代启用了 TLS 1.3 0-RTT (ssl_early_data)",
+					"开启 ssl_early_data 可能导致非幂等鉴权/交易请求遭遇 0-RTT 重放攻击",
+					"0-RTT ON", "ssl_early_data off", "gateway_config", "inside_out",
+					"在核心业务与管理面反代配置中关闭 ssl_early_data off", "", nil, nil, []int{443}, nil, 1)
+			}
+			if gw.XFFAppendRisk || hasMutationBypassKind(activeMutations, "xff_spoof") {
+				addEvent("biz_gateway_xff_spoof", "gateway_tls", vault.SeverityCritical,
+					"反代真实 IP 链可被公网伪造 X-Forwarded-For",
+					"检测到边缘反代拼接 $proxy_add_x_forwarded_for 或伪造 XFF 可绕过限流/访问控制",
+					"XFF 风险", "覆写 $remote_addr", "gateway_audit", "cross_layer",
+					"边缘反代强制覆写 X-Forwarded-For 为 $remote_addr（或校验后的 CDN 可信头）并校准后端 TRUSTED_PROXIES", "", nil, nil, nil, gw.Issues, 1)
+			}
+			var bypassSamples []string
+			for _, m := range activeMutations {
+				if m.Bypassed && m.Kind != "xff_spoof" {
+					bypassSamples = append(bypassSamples, m.Detail)
+				}
+			}
+			if gw.UploadExecRisk {
+				bypassSamples = append(bypassSamples, "上传目录缺少禁止 PHP/脚本执行拦截规则")
+			}
+			if len(gw.SensitivePathsUnblocked) > 0 {
+				bypassSamples = append(bypassSamples, "未在反代拦截敏感路径: "+strings.Join(gw.SensitivePathsUnblocked, ", "))
+			}
+			if len(gw.CaseInsensitiveBypassRisk) > 0 {
+				bypassSamples = append(bypassSamples, gw.CaseInsensitiveBypassRisk...)
+			}
+			if len(gw.BaotaOverwriteRisk) > 0 {
+				bypassSamples = append(bypassSamples, gw.BaotaOverwriteRisk...)
+			}
+			if len(bypassSamples) > 0 {
+				sev := vault.SeverityWarning
+				if hasAnyMutationBypass(activeMutations) || gw.UploadExecRisk {
+					sev = vault.SeverityCritical
+				}
+				addEvent("biz_gateway_bypass_risk", "gateway_tls", sev,
+					"Web 网关解析一致性 / 敏感路径 / 上传隔离存在绕过风险",
+					strings.Join(bypassSamples[:min(3, len(bypassSamples))], "；"),
+					fmt.Sprintf("%d 项风险", len(bypassSamples)), "全部阻断", "gateway_audit", "cross_layer",
+					"在反代补齐严格区分大小写/归一化路径拦截、.git/.env 阻断及上传目录禁脚本执行", "", nil, nil, nil, bypassSamples[:min(6, len(bypassSamples))], 1)
+			}
+		}
+	}
+
+	// --- 4. Pillar 4: Private Admin Plane Exposure Baseline ---
+	if asset.Kind == vault.BusinessKindPrivateAdmin {
+		adminAud := analyzePrivateAdminPosture(asset, site, snap.GatewayAudit)
+		snap.AdminAudit = adminAud
+		if len(adminAud.MissingHardening) > 0 && adminAud.PublicExposed {
+			sev := vault.SeverityWarning
+			if len(adminAud.ControlsDeclared) == 0 && len(adminAud.DetectedControls) == 0 {
+				sev = vault.SeverityCritical
+			}
+			addEvent("biz_private_admin_exposed", "app_admin", sev,
+				"私有管理面暴露公网且缺乏纵深强鉴权/限流护栏",
+				adminAud.RiskSummary,
+				fmt.Sprintf("缺失 %d 项防护", len(adminAud.MissingHardening)), "Zero Trust/mTLS/MFA+限流", "admin_baseline", "cross_layer",
+				"将私有管理面收口至内网/Zero Trust Access/mTLS，并补齐 MFA 与反代 limit_req 严格限流", "", nil, nil, nil, adminAud.MissingHardening, 1)
+		}
+	}
+
+	// --- 5. Pillar 6: Intranet Tunnel & Mesh Cross-Node Audit ---
+	if asset.Kind == vault.BusinessKindTunnelMesh {
+		ta := analyzeTunnelMeshAudit(asset, frpCfgPath, frpCfgLines, frpListenLines, frpNonTLSHits, tsActive, tsLines, meshIPFwd, peerOutputs)
+		snap.TunnelAudit = ta
+		var cryptoIssues, policyIssues, meshIssues []string
+		if ta.ForceTLS != nil && !*ta.ForceTLS {
+			cryptoIssues = append(cryptoIssues, "FRP 服务端未强制开启 transport.tls.force = true")
+		}
+		if ta.PerProxyEncryption != nil && !*ta.PerProxyEncryption {
+			cryptoIssues = append(cryptoIssues, "对端客户端存在未开启端到端加密 (useEncryption) 的代理条目")
+		}
+		if ta.DefaultControlPort {
+			cryptoIssues = append(cryptoIssues, "控制面仍使用默认端口 7000（易被全网批量撞击扫描）")
+		}
+		if ta.DashboardExposed {
+			cryptoIssues = append(cryptoIssues, "FRP Dashboard 绑定 0.0.0.0 对外暴露")
+		}
+		if ta.NonTLSProbeHits > 0 {
+			cryptoIssues = append(cryptoIssues, fmt.Sprintf("近 15 分钟日志检出 %d 次非 TLS 明文撞击控制口尝试", ta.NonTLSProbeHits))
+		}
+		if len(cryptoIssues) > 0 {
+			addEvent("biz_tunnel_crypto_missing", "tunnel_mesh", vault.SeverityCritical,
+				"内网穿透控制面或数据面加密基线不达标",
+				strings.Join(cryptoIssues, "；"),
+				fmt.Sprintf("%d 项加密风险", len(cryptoIssues)), "强制 TLS + 全量加密", "tunnel_audit", "inside_out",
+				"开启 frps transport.tls.force=true、客户端每条代理 useEncryption=true、更改默认控制口并关闭公网 Dashboard",
+				"", nil, nil, nil, cryptoIssues, 1)
+		}
+
+		if ta.MixedSyntaxDetected {
+			policyIssues = append(policyIssues, "检测到 INI 与 TOML 配置语法混写，可能导致自定义端口或安全配置静默失效")
+		}
+		if ta.ConfigRuntimePortDrift {
+			policyIssues = append(policyIssues, fmt.Sprintf("配置声明控制口 %d 与进程实际监听口 %v 不一致", ta.DeclaredControlPort, ta.ActualControlPorts))
+		}
+		if ta.ConfigPath != "" && !ta.AllowPortsConfigured {
+			policyIssues = append(policyIssues, "服务端未配置 allowPorts 端口白名单（客户端被控后可任意开放公网端口）")
+		}
+		if len(ta.DeadTargets) > 0 {
+			policyIssues = append(policyIssues, fmt.Sprintf("发现 %d 条僵尸死代理（内网目标端口已无监听却仍挂在公网）：%s", len(ta.DeadTargets), strings.Join(ta.DeadTargets, ", ")))
+		}
+		if len(policyIssues) > 0 {
+			addEvent("biz_tunnel_policy_or_zombie", "tunnel_mesh", vault.SeverityCritical,
+				"内网穿透缺少端口白名单 / 语法漂移 / 僵尸代理",
+				strings.Join(policyIssues, "；"),
+				fmt.Sprintf("%d 项策略异常", len(policyIssues)), "白名单+无死代理", "tunnel_audit", "inside_out",
+				"服务端硬性配置 allowPorts，统一改为纯 TOML 语法并双侧清理僵尸死代理",
+				"", nil, nil, nil, policyIssues, 1)
+		}
+
+		if ta.MeshExitNode || len(ta.MeshSubnetRoutes) > 0 {
+			for _, r := range ta.MeshSubnetRoutes {
+				if !slices.Contains(asset.MeshExpectedSubnets, r) {
+					meshIssues = append(meshIssues, "未授权子网路由: "+r)
+				}
+			}
+			if ta.MeshExitNode {
+				meshIssues = append(meshIssues, "节点开启了 Exit Node 出口路由")
+			}
+		}
+		if len(meshIssues) > 0 {
+			addEvent("biz_mesh_route_drift", "tunnel_mesh", vault.SeverityWarning,
+				"虚拟组网路由 / Exit Node 漂移",
+				strings.Join(meshIssues, "；"),
+				fmt.Sprintf("%d 项漂移", len(meshIssues)), "按预期路由收敛", "tunnel_audit", "inside_out",
+				"取消非预期 Subnet Route / Exit Node 发布并收敛虚拟内网 ACL", "", nil, nil, nil, meshIssues, 1)
+		}
+	}
+
+	// --- 6. Pillar 4 & 8/9: CMS / Edge Audit ---
+	if asset.Kind == vault.BusinessKindCMSEdge && (cmsRoot != "" || len(activeMutations) > 0) {
+		cmsAud := &vault.CMSAuditResult{
+			Checked:               true,
+			CMSType:               fallbackString(cmsDetected, asset.CMSType),
+			WebRoot:               cmsRoot,
+			PluginCount:           len(cmsPlugins),
+			Plugins:               cmsPlugins,
+			XMLRPCExposed:         cmsXMLRPCFile || hasMutationBypassKind(activeMutations, "xmlrpc"),
+			RestUsersExposed:      hasMutationBypassKind(activeMutations, "cms_rest"),
+			BackupResidues:        cmsBaks,
+			RecentModifiedScripts: cmsRecent,
+			UploadDirExecRisk:     snap.GatewayAudit != nil && snap.GatewayAudit.UploadExecRisk,
+		}
+		if cmsAud.XMLRPCExposed {
+			cmsAud.Issues = append(cmsAud.Issues, "WordPress xmlrpc.php 存在且未在反代彻底阻断")
+		}
+		if cmsAud.RestUsersExposed {
+			cmsAud.Issues = append(cmsAud.Issues, "REST API /wp-json/wp/v2/users 暴露用户名枚举")
+		}
+		if cmsAud.PluginCount >= 15 {
+			cmsAud.Issues = append(cmsAud.Issues, fmt.Sprintf("已安装 %d 个插件，攻击面偏大，建议物理清理未使用插件", cmsAud.PluginCount))
+		}
+		snap.CMSAudit = cmsAud
+		if len(cmsAud.Issues) > 0 {
+			addEvent("biz_cms_hardening_risk", "app_admin", vault.SeverityWarning,
+				"CMS / 边缘站点存在高危入口暴露或插件收敛风险",
+				strings.Join(cmsAud.Issues, "；"),
+				fmt.Sprintf("%d 个插件 / %d 项风险", cmsAud.PluginCount, len(cmsAud.Issues)), "最小化收敛", "cms_audit", "cross_layer",
+				"在反代阻断 xmlrpc.php 与敏感 REST 端点、物理删除无用插件，并将边缘 CMS 与核心业务拆机隔离",
+				"", nil, nil, nil, cmsAud.Issues, 1)
+		}
+		if len(cmsBaks) > 0 || len(cmsRecent) > 0 {
+			var iocSamples []string
+			for _, p := range cmsBaks {
+				iocSamples = append(iocSamples, "残留备份: "+p)
+			}
+			for _, p := range cmsRecent {
+				iocSamples = append(iocSamples, "48h内变更脚本: "+p)
+			}
+			sev := vault.SeverityWarning
+			if len(cmsBaks) > 0 {
+				sev = vault.SeverityCritical
+			}
+			addEvent("biz_webroot_ioc_or_backup", "ioc_attack", sev,
+				"CMS 目录检出备份文件残留或近期脚本变动",
+				strings.Join(iocSamples[:min(3, len(iocSamples))], "；"),
+				fmt.Sprintf("%d 项 IOC", len(iocSamples)), "零残留", "cms_audit", "inside_out",
+				"立即删除 Web 目录下的 .sql/.bak/.zip/.env 文件并核查近期修改的 PHP 脚本",
+				"", nil, nil, nil, iocSamples[:min(6, len(iocSamples))], 1)
+		}
+	}
+
+	// --- 7. Pillar 1: Retired "No-Resurrection" Asset Check ---
+	if asset.Kind == vault.BusinessKindRetired && retiredAudit != nil && retiredAudit.ResurrectedCount > 0 {
+		snap.FaultDomain = vault.BusinessFaultResurrected
+		snap.FaultSummary = fmt.Sprintf("检测到 %d 个退役资产异常复活", retiredAudit.ResurrectedCount)
+		var samples []string
+		for _, t := range retiredAudit.Targets {
+			if t.Resurrected {
+				samples = append(samples, fmt.Sprintf("%s: %s", t.Target, t.Detail))
+			}
+		}
+		addEvent("biz_retired_resurrected", "anti_osint", vault.SeverityCritical,
+			fmt.Sprintf("禁复活清单告警：%d 个已退役资产重新存活", retiredAudit.ResurrectedCount),
+			strings.Join(samples[:min(3, len(samples))], "；"),
+			fmt.Sprintf("%d 项复活", retiredAudit.ResurrectedCount), "全部下线", "retired_probe", "cross_layer",
+			"立刻撤销旧域名 DNS 记录、停掉废弃服务监听并清理残留反代配置", "", nil, nil, nil, samples, retiredAudit.ResurrectedCount)
+	}
+
+	// --- 8. Pillar 9: Incremental Access Log Dynamic Attack Detection ---
+	if len(accessLogLines) > 0 {
+		snap.LogSourceUsed = "reverse_proxy_log"
+		snap.LinesScanned = len(accessLogLines)
+		analyzeGenericAccessLogs(snap, accessLogLines, rulesByKind, asset, cfg, addEvent, now)
+	}
+
+	// Finalize threat level
+	switch {
+	case snap.ThreatScore >= 60 || snap.DefenseScore < 45:
+		snap.ThreatLevel = vault.BusinessThreatCritical
+	case snap.WindowAttackHits > 0 || snap.ThreatScore >= 30:
+		snap.ThreatLevel = vault.BusinessThreatUnderAttack
+	case snap.DefenseScore < 85 || snap.ThreatScore > 0:
+		snap.ThreatLevel = vault.BusinessThreatElevated
+	default:
+		snap.ThreatLevel = vault.BusinessThreatSafe
+	}
+
+	return snap, nextCursor, events
+}
+
+func analyzeGatewayConfig(
+	asset vault.BusinessAsset,
+	proxyType string,
+	parsed bool,
+	lines []string,
+	btConfs []string,
+	activeMutations []vault.ActiveMutationProbeResult,
+) *vault.GatewayAuditResult {
+	if !parsed && len(lines) == 0 && len(btConfs) == 0 && len(activeMutations) == 0 {
+		return nil
+	}
+	res := &vault.GatewayAuditResult{
+		Checked:               true,
+		ProxyType:             fallbackString(proxyType, asset.ReverseProxyType),
+		ConfigParsed:          parsed || len(lines) > 0,
+		ActiveMutationResults: activeMutations,
+	}
+	joined := strings.ToLower(strings.Join(lines, "\n"))
+
+	if res.ConfigParsed {
+		// 1. 443 default_server blackhole
+		has443 := strings.Contains(joined, "443")
+		hasBlackhole := strings.Contains(joined, "ssl_reject_handshake on") ||
+			(strings.Contains(joined, "default_server") && strings.Contains(joined, "return 444"))
+		if has443 && !hasBlackhole {
+			res.Missing443Blackhole = true
+			res.Issues = append(res.Issues, "反代配置未检出 443 default_server 黑洞（ssl_reject_handshake on / return 444）")
+		}
+
+		// 2. Weak TLS protocols/ciphers & 0-RTT
+		if strings.Contains(joined, "tlsv1 ") || strings.Contains(joined, "tlsv1;") || strings.Contains(joined, "tlsv1.1") {
+			res.WeakTLSConfig = append(res.WeakTLSConfig, "ssl_protocols 包含过时的 TLSv1 / TLSv1.1")
+		}
+		if strings.Contains(joined, "3des") || strings.Contains(joined, "rc4") {
+			res.WeakTLSConfig = append(res.WeakTLSConfig, "ssl_ciphers 包含弱加密套件 (3DES/RC4)")
+		}
+		if strings.Contains(joined, "ssl_early_data on") {
+			res.EarlyDataEnabled = true
+			res.Issues = append(res.Issues, "开启了 ssl_early_data on (TLS 1.3 0-RTT 重放风险)")
+		}
+
+		// 3. X-Forwarded-For blind append risk
+		if strings.Contains(joined, "$proxy_add_x_forwarded_for") && !strings.Contains(joined, "set_real_ip_from") && !strings.Contains(joined, "proxy_set_header x-forwarded-for $remote_addr") {
+			res.XFFAppendRisk = true
+			res.Issues = append(res.Issues, "反代使用 $proxy_add_x_forwarded_for 拼接且未配置可信来源校验，公网客户端可伪造 XFF 头")
+		}
+
+		// 4. Rate limit detection
+		res.RateLimitDetected = strings.Contains(joined, "limit_req")
+
+		// 5. Sensitive path blocks
+		if !strings.Contains(joined, ".git") && !strings.Contains(joined, `\.(`) {
+			res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
+		}
+		if asset.Kind == vault.BusinessKindCMSEdge && !strings.Contains(joined, "uploads") {
+			res.UploadExecRisk = true
+			res.Issues = append(res.Issues, "CMS 反代配置未检出 uploads 上传目录禁止脚本执行规则")
+		}
+
+		// 6. Case-insensitive map trap check
+		if strings.Contains(joined, "map $") && !strings.Contains(joined, "~*") && !strings.Contains(joined, "map $uri") {
+			// Check if exact map without case normalization guards /api/ or /admin
+			if strings.Contains(joined, "/admin") || strings.Contains(joined, "/api/") {
+				res.CaseInsensitiveBypassRisk = append(res.CaseInsensitiveBypassRisk, "Nginx map 路径规则需使用严格正则并覆盖大小写与双斜杠归一化变体")
+			}
+		}
+	}
+
+	// 7. Baota panel overwrite-safe naming convention check (Pillar 3)
+	for _, confPath := range btConfs {
+		base := filepath.Base(strings.TrimSpace(confPath))
+		low := strings.ToLower(base)
+		if strings.Contains(low, "custom") || strings.Contains(low, "blackhole") || strings.Contains(low, "default") {
+			if !strings.HasPrefix(base, "0.") && !strings.HasPrefix(base, "_") {
+				res.BaotaOverwriteRisk = append(res.BaotaOverwriteRisk, fmt.Sprintf("宝塔非面板自定义 Nginx 配置 %s 未使用防覆写前缀（如 0.xxx.conf），重载面板时可能被删除", base))
+			}
+		}
+	}
+
+	if len(res.Issues) > 0 {
+		res.Summary = strings.Join(res.Issues[:min(3, len(res.Issues))], "；")
+	} else {
+		res.Summary = "反代配置核心纵深基线检查通过"
+	}
+	return res
+}
+
+func analyzePrivateAdminPosture(
+	asset vault.BusinessAsset,
+	site vault.BusinessSiteProbeStatus,
+	gw *vault.GatewayAuditResult,
+) *vault.PrivateAdminAuditResult {
+	res := &vault.PrivateAdminAuditResult{
+		Checked:          true,
+		PublicExposed:    site.Configured && site.Reachable,
+		ControlsDeclared: slices.Clone(asset.AuthHardening),
+	}
+	if gw != nil && gw.RateLimitDetected {
+		res.RateLimitConfigured = true
+		res.DetectedControls = append(res.DetectedControls, "rate_limit")
+	}
+	if site.Configured && (site.StatusCode == 401 || site.StatusCode == 403) {
+		res.DetectedControls = append(res.DetectedControls, "edge_auth_challenge")
+	}
+	if asset.BehindCDN && strings.EqualFold(asset.CDNProvider, "cloudflare") {
+		res.DetectedControls = append(res.DetectedControls, "cdn_waf")
+	}
+
+	hasStrongAccess := false
+	for _, c := range asset.AuthHardening {
+		switch c {
+		case "cloudflare_access", "mtls", "vpn_only", "ip_whitelist":
+			hasStrongAccess = true
+		}
+	}
+	hasMFA := slices.Contains(asset.AuthHardening, "mfa")
+	hasRateLimit := res.RateLimitConfigured || slices.Contains(asset.AuthHardening, "rate_limit")
+
+	if res.PublicExposed {
+		if !hasStrongAccess {
+			res.MissingHardening = append(res.MissingHardening, "未配置前置零信任访问控制（Cloudflare Access / mTLS / IP 白名单 / 仅内网访问）")
+		}
+		if !hasMFA && !hasStrongAccess {
+			res.MissingHardening = append(res.MissingHardening, "未声明强多因子认证（Passkey / TOTP MFA）")
+		}
+		if !hasRateLimit {
+			res.MissingHardening = append(res.MissingHardening, "未检出登录口严格限流策略（limit_req / 锁定护栏）")
+		}
+	}
+	if len(res.MissingHardening) > 0 {
+		res.RiskSummary = strings.Join(res.MissingHardening, "；")
+	} else {
+		res.RiskSummary = "私有管理面已具备前置访问控制与纵深防护"
+	}
+	return res
+}
+
+func analyzeTunnelMeshAudit(
+	asset vault.BusinessAsset,
+	cfgPath string,
+	cfgLines []string,
+	listenLines []string,
+	nonTLSHits int,
+	tsActive bool,
+	tsLines []string,
+	meshIPFwd bool,
+	peerOutputs map[string]string,
+) *vault.TunnelAuditResult {
+	res := &vault.TunnelAuditResult{
+		Checked:         true,
+		Tech:            fallbackString(asset.TunnelTech, "frp"),
+		ConfigPath:      cfgPath,
+		NonTLSProbeHits: nonTLSHits,
+		MeshIPForward:   meshIPFwd,
+	}
+
+	// Parse FRP server config
+	if len(cfgLines) > 0 {
+		joined := strings.Join(cfgLines, "\n")
+		low := strings.ToLower(joined)
+		hasINI := strings.Contains(low, "[common]") || strings.Contains(low, "bind_port") || strings.Contains(low, "allow_ports")
+		hasTOML := strings.Contains(low, "bindport") || strings.Contains(low, "transport.tls") || strings.Contains(low, "[[proxies]]")
+		switch {
+		case hasINI && hasTOML:
+			res.ConfigFormat = "mixed"
+			res.MixedSyntaxDetected = true
+			res.Issues = append(res.Issues, "检测到 INI 与 TOML 配置语法混写")
+		case hasTOML:
+			res.ConfigFormat = "toml"
+		default:
+			res.ConfigFormat = "ini"
+		}
+
+		if m := frpPortNumberRe.FindStringSubmatch(joined); len(m) == 2 {
+			res.DeclaredControlPort, _ = strconv.Atoi(m[1])
+		} else if asset.TunnelControlPort > 0 {
+			res.DeclaredControlPort = asset.TunnelControlPort
+		}
+		if res.DeclaredControlPort == 7000 {
+			res.DefaultControlPort = true
+		}
+
+		forceTLS := strings.Contains(low, "transport.tls.force = true") ||
+			strings.Contains(low, "transport.tls.force=true") ||
+			strings.Contains(low, "tls_only = true") ||
+			strings.Contains(low, "tls_only=true")
+		res.ForceTLS = &forceTLS
+
+		if m := frpAllowPortsRe.FindStringSubmatch(joined); len(m) == 2 {
+			val := strings.TrimSpace(m[1])
+			if val != "" && val != "[]" {
+				res.AllowPortsConfigured = true
+				res.AllowPortsValue = val
+			}
+		}
+
+		if m := frpDashboardPortRe.FindStringSubmatch(joined); len(m) == 2 {
+			dashAddr := "0.0.0.0"
+			if am := frpDashboardAddrRe.FindStringSubmatch(joined); len(am) == 2 {
+				dashAddr = strings.TrimSpace(am[1])
+			}
+			if dashAddr == "" || dashAddr == "0.0.0.0" || dashAddr == "::" {
+				res.DashboardExposed = true
+			}
+		}
+	}
+
+	// Compare declared port with actual ss listening ports
+	for _, ll := range listenLines {
+		if m := ssHostPortRe.FindStringSubmatch(ll); len(m) == 3 {
+			if p, err := strconv.Atoi(m[2]); err == nil && p > 0 && !slices.Contains(res.ActualControlPorts, p) {
+				res.ActualControlPorts = append(res.ActualControlPorts, p)
+			}
+		}
+	}
+	if res.DeclaredControlPort > 0 && len(res.ActualControlPorts) > 0 && !slices.Contains(res.ActualControlPorts, res.DeclaredControlPort) {
+		res.ConfigRuntimePortDrift = true
+	}
+
+	// Cross-node Peer Client Audit (frpc / OpenWrt)
+	if len(peerOutputs) > 0 {
+		allEncrypted := true
+		sawProxy := false
+		for peerName, pout := range peerOutputs {
+			res.PeerNodesChecked = append(res.PeerNodesChecked, peerName)
+			peerListenPorts := make(map[int]bool)
+			var peerCfgLines []string
+			for _, l := range strings.Split(pout, "\n") {
+				l = strings.TrimSpace(l)
+				if strings.HasPrefix(l, "PEER_LP=") {
+					if m := ssHostPortRe.FindStringSubmatch(strings.TrimPrefix(l, "PEER_LP=")); len(m) == 3 {
+						if p, err := strconv.Atoi(m[2]); err == nil && p > 0 {
+							peerListenPorts[p] = true
+						}
+					}
+				} else if strings.HasPrefix(l, "PEER_LINE=") {
+					peerCfgLines = append(peerCfgLines, strings.TrimPrefix(l, "PEER_LINE="))
+				}
+			}
+
+			// Parse proxy blocks & check useEncryption + local target liveness
+			curIP := "127.0.0.1"
+			curPort := 0
+			curEnc := false
+			flushProxy := func() {
+				if curPort <= 0 {
+					return
+				}
+				sawProxy = true
+				if !curEnc {
+					allEncrypted = false
+				}
+				if (curIP == "127.0.0.1" || curIP == "localhost" || curIP == "::1") && len(peerListenPorts) > 0 && !peerListenPorts[curPort] {
+					res.DeadTargets = append(res.DeadTargets, fmt.Sprintf("%s -> %s:%d", peerName, curIP, curPort))
+				}
+				curIP = "127.0.0.1"
+				curPort = 0
+				curEnc = false
+			}
+			for _, pl := range peerCfgLines {
+				low := strings.ToLower(strings.TrimSpace(pl))
+				if strings.HasPrefix(low, "[[proxies]]") || (strings.HasPrefix(low, "[") && strings.HasSuffix(low, "]") && low != "[common]") {
+					flushProxy()
+					continue
+				}
+				if m := frpLocalTargetRe.FindStringSubmatch(pl); len(m) == 2 {
+					curIP = strings.TrimSpace(m[1])
+				}
+				if m := frpLocalPortRe.FindStringSubmatch(pl); len(m) == 2 {
+					curPort, _ = strconv.Atoi(m[1])
+				}
+				if strings.Contains(low, "useencryption = true") || strings.Contains(low, "useencryption=true") ||
+					strings.Contains(low, "use_encryption = true") || strings.Contains(low, "use_encryption=true") {
+					curEnc = true
+				}
+			}
+			flushProxy()
+		}
+		if sawProxy {
+			res.PerProxyEncryption = &allEncrypted
+		}
+	}
+
+	// Tailscale mesh lines
+	if tsActive {
+		for _, tl := range tsLines {
+			if strings.Contains(tl, `"ExitNodeOption": true`) {
+				res.MeshExitNode = true
+			}
+			if strings.Contains(tl, `"PrimaryRoutes"`) && !strings.Contains(tl, "null") && !strings.Contains(tl, "[]") {
+				res.MeshSubnetRoutes = append(res.MeshSubnetRoutes, tl)
+			}
+		}
+	}
+
+	return res
+}
+
+func analyzeGenericAccessLogs(
+	snap *vault.BusinessAssetSnapshot,
+	lines []string,
+	rulesByKind map[string]vault.BusinessRule,
+	asset vault.BusinessAsset,
+	cfg vault.BusinessSettings,
+	addEvent func(ruleKind, cat string, sev vault.AlertSeverity, title, summary, metric, thresh, dataSrc, layer, choke, hint string, ips, paths []string, ports []int, samples []string, hits int),
+	now time.Time,
+) {
+	trusted := make(map[string]bool)
+	for _, ip := range append(slices.Clone(cfg.TrustedIPs), asset.TrustedIPs...) {
+		trusted[strings.TrimSpace(ip)] = true
+	}
+
+	type ipAgg struct {
+		stat    vault.NewAPIAttackerStat
+		samples []string
+	}
+	byIP := make(map[string]*ipAgg)
+	var bruteSamples, ccSamples []string
+	var brutePaths []string
+	bruteHits := 0
+	scanHits := 0
+
+	for _, line := range lines {
+		m := nginxCombinedLineRe.FindStringSubmatch(line)
+		if len(m) != 5 {
+			continue
+		}
+		ip := strings.TrimSpace(m[1])
+		reqPath := strings.TrimSpace(m[3])
+		code, _ := strconv.Atoi(m[4])
+		if trusted[ip] {
+			continue
+		}
+
+		snap.WindowRequests++
+		if code >= 400 && code < 500 {
+			snap.Window4xx++
+		}
+		if code >= 500 {
+			snap.Window5xx++
+		}
+		if code == 429 {
+			snap.Window429++
+		}
+
+		agg, ok := byIP[ip]
+		if !ok {
+			agg = &ipAgg{
+				stat: vault.NewAPIAttackerStat{
+					IP:          ip,
+					MaxSeverity: vault.SeverityInfo,
+					LastSeenAt:  now,
+				},
+			}
+			byIP[ip] = agg
+		}
+		agg.stat.TotalHits++
+		if code == 429 {
+			agg.stat.RateLimited429++
+		}
+
+		lowPath := strings.ToLower(reqPath)
+		isMutation := strings.Contains(reqPath, "//") || strings.Contains(lowPath, "%2e") || strings.Contains(lowPath, "%2f") ||
+			(strings.Contains(lowPath, "/api/") && !strings.Contains(reqPath, "/api/"))
+		isVulnScan := strings.Contains(lowPath, "/.env") || strings.Contains(lowPath, "/.git") ||
+			strings.Contains(lowPath, "/xmlrpc.php") || strings.Contains(lowPath, "/wp-login") ||
+			strings.Contains(lowPath, "/phpmyadmin") || strings.Contains(lowPath, "/actuator") ||
+			strings.Contains(lowPath, "union%20select") || strings.Contains(lowPath, "../")
+		isLoginFail := (code == 401 || code == 403) && (strings.Contains(lowPath, "login") || strings.Contains(lowPath, "auth") || strings.Contains(lowPath, "admin"))
+
+		if isLoginFail || isMutation || isVulnScan {
+			snap.WindowAttackHits++
+			agg.stat.AttackHits++
+			if isLoginFail {
+				snap.WindowLoginFail++
+				agg.stat.LoginFails++
+				bruteHits++
+			}
+			if isMutation || isVulnScan {
+				snap.WindowScanHits++
+				agg.stat.ScanHits++
+				scanHits++
+			}
+			if agg.stat.MaxSeverity == vault.SeverityInfo {
+				agg.stat.MaxSeverity = vault.SeverityWarning
+			}
+			if len(agg.stat.SamplePaths) < 5 && !slices.Contains(agg.stat.SamplePaths, reqPath) {
+				agg.stat.SamplePaths = append(agg.stat.SamplePaths, reqPath)
+			}
+			if len(brutePaths) < 8 && !slices.Contains(brutePaths, reqPath) {
+				brutePaths = append(brutePaths, reqPath)
+			}
+			if len(bruteSamples) < 5 {
+				bruteSamples = append(bruteSamples, newapi.RedactLogEvidence(line))
+			}
+		}
+		if code >= 500 || code == 429 {
+			if len(ccSamples) < 5 {
+				ccSamples = append(ccSamples, newapi.RedactLogEvidence(line))
+			}
+		}
+	}
+
+	var attackerIPs []string
+	for _, agg := range byIP {
+		if agg.stat.AttackHits > 0 || agg.stat.RateLimited429 >= 10 {
+			if agg.stat.AttackHits >= 20 {
+				agg.stat.MaxSeverity = vault.SeverityCritical
+			}
+			snap.TopAttackers = append(snap.TopAttackers, agg.stat)
+			attackerIPs = append(attackerIPs, agg.stat.IP)
+		}
+	}
+
+	totalAttack := bruteHits + scanHits
+	warnT := 10.0
+	critT := 30.0
+	if r, ok := rulesByKind["biz_log_bruteforce_or_scan"]; ok {
+		if r.WarningThreshold > 0 {
+			warnT = r.WarningThreshold
+		}
+		if r.CriticalThreshold > 0 {
+			critT = r.CriticalThreshold
+		}
+	}
+	if float64(totalAttack) >= warnT {
+		sev := vault.SeverityWarning
+		if float64(totalAttack) >= critT {
+			sev = vault.SeverityCritical
+		}
+		addEvent("biz_log_bruteforce_or_scan", "ioc_attack", sev,
+			"反代日志检出活跃爆破 / 路径变异 / 漏洞探测",
+			fmt.Sprintf("窗口期内捕获 %d 次高危探测（登录失败 %d，路径变异/漏洞扫描 %d）", totalAttack, bruteHits, scanHits),
+			fmt.Sprintf("%d 次命中", totalAttack), fmt.Sprintf(">=%.0f 次", warnT), "reverse_proxy_log", "inside_out",
+			"核查来源 IP 并在 WAF/反代加固限流与路径拦截规则（切勿误封 CDN 回源段）", "",
+			attackerIPs, brutePaths, nil, bruteSamples, totalAttack)
+	}
+
+	ccCount := snap.Window429 + snap.Window5xx
+	ccWarn := 20.0
+	ccCrit := 80.0
+	if r, ok := rulesByKind["biz_log_cc_or_5xx"]; ok {
+		if r.WarningThreshold > 0 {
+			ccWarn = r.WarningThreshold
+		}
+		if r.CriticalThreshold > 0 {
+			ccCrit = r.CriticalThreshold
+		}
+	}
+	if float64(ccCount) >= ccWarn {
+		sev := vault.SeverityWarning
+		if float64(ccCount) >= ccCrit {
+			sev = vault.SeverityCritical
+		}
+		addEvent("biz_log_cc_or_5xx", "ioc_attack", sev,
+			"业务触发高频 429 限流或网关 5xx 异常激增",
+			fmt.Sprintf("窗口期内统计到 429=%d 次、5xx=%d 次（总请求 %d）", snap.Window429, snap.Window5xx, snap.WindowRequests),
+			fmt.Sprintf("429:%d / 5xx:%d", snap.Window429, snap.Window5xx), fmt.Sprintf(">=%.0f 次", ccWarn), "reverse_proxy_log", "inside_out",
+			"排查 CC 洪峰来源与上游服务超时瓶颈，校验 TRUSTED_PROXIES 避免共桶误伤", "",
+			attackerIPs, nil, nil, ccSamples, ccCount)
+	}
+}
+
+func hasMutationBypassKind(results []vault.ActiveMutationProbeResult, kind string) bool {
+	for _, r := range results {
+		if r.Bypassed && r.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyMutationBypass(results []vault.ActiveMutationProbeResult) bool {
+	for _, r := range results {
+		if r.Bypassed {
+			return true
+		}
+	}
+	return false
+}
+
+func firstOrEmpty(list []string) string {
+	if len(list) == 0 {
+		return ""
+	}
+	return list[0]
+}
+
+func fallbackString(val, fallback string) string {
+	if strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val)
+	}
+	return fallback
+}

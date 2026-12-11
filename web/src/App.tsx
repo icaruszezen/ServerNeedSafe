@@ -32,7 +32,7 @@ import type {
 import { AuthGate } from './components/AuthGate';
 import { ServerManager } from './components/ServerManager';
 import { MonitorCenter, type MonitorSubTab } from './components/MonitorCenter';
-import { NewAPIMonitor } from './components/NewAPIMonitor';
+import { BusinessMonitor } from './components/BusinessMonitor';
 import {
   AlertCenter,
   type AlertCenterSubTab,
@@ -55,7 +55,7 @@ import { UpdateModal } from './components/UpdateModal';
 type NavKey =
   | 'servers'
   | 'monitor'
-  | 'newapi'
+  | 'business'
   | 'alerts'
   | 'vulns'
   | 'terminals'
@@ -68,7 +68,7 @@ type NavKey =
 const NAV_KEY_LABELS: Record<NavKey, string> = {
   servers: '主机资产',
   monitor: '状态监控',
-  newapi: 'NewAPI 监控',
+  business: '业务监控',
   alerts: '告警信息',
   vulns: '漏洞监测',
   terminals: '终端工作台',
@@ -105,8 +105,9 @@ export const App: React.FC = () => {
   const [firingAlertsCount, setFiringAlertsCount] = useState<number>(0);
   const [activeAlertsByServer, setActiveAlertsByServer] = useState<Record<string, number>>({});
   const [vulnUnreadHighCount, setVulnUnreadHighCount] = useState<number>(0);
-  const [newapiActiveAlerts, setNewapiActiveAlerts] = useState<number>(0);
-  const [newapiUndiscovered, setNewapiUndiscovered] = useState<number>(0);
+  const [businessActiveAlerts, setBusinessActiveAlerts] = useState<number>(0);
+  const [businessUndiscovered, setBusinessUndiscovered] = useState<number>(0);
+  const [businessAttackChains, setBusinessAttackChains] = useState<number>(0);
   const [patrolUnreadCount, setPatrolUnreadCount] = useState<number>(0);
   const [runningAISessions, setRunningAISessions] = useState<number>(0);
   const [pendingExternalApprovals, setPendingExternalApprovals] = useState<number>(0);
@@ -189,8 +190,9 @@ export const App: React.FC = () => {
     setFiringAlertsCount(0);
     setActiveAlertsByServer({});
     setVulnUnreadHighCount(0);
-    setNewapiActiveAlerts(0);
-    setNewapiUndiscovered(0);
+    setBusinessActiveAlerts(0);
+    setBusinessUndiscovered(0);
+    setBusinessAttackChains(0);
     setPatrolUnreadCount(0);
     setRunningAISessions(0);
     setPendingExternalApprovals(0);
@@ -229,8 +231,9 @@ export const App: React.FC = () => {
       setFiringAlertsCount(boot.firing_alerts || 0);
       setActiveAlertsByServer(boot.active_alerts_by_server || {});
       setVulnUnreadHighCount(boot.vuln_unread_high || 0);
-      setNewapiActiveAlerts(boot.newapi_active_alerts || 0);
-      setNewapiUndiscovered(boot.newapi_undiscovered || 0);
+      setBusinessActiveAlerts(boot.business_active_alerts ?? boot.newapi_active_alerts ?? 0);
+      setBusinessUndiscovered(boot.business_undiscovered ?? boot.newapi_undiscovered ?? 0);
+      setBusinessAttackChains(boot.business_attack_chains || 0);
       setPatrolUnreadCount(boot.patrol_unread || 0);
       setRunningAISessions(boot.running_ai_sessions || 0);
       const nextExt = boot.pending_external_approvals || 0;
@@ -754,23 +757,30 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            id="nav-newapi-btn"
-            className={`nav-item ${activeNav === 'newapi' ? 'active' : ''}`}
+            id="nav-business-btn"
+            className={`nav-item ${activeNav === 'business' ? 'active' : ''}`}
             onClick={() => {
-              setActiveNav('newapi');
+              setActiveNav('business');
               setMobileNavOpen(false);
             }}
           >
             <span className="nav-item-left">
-              <Radar size={16} /> NewAPI 监控
+              <Radar size={16} /> 业务监控
             </span>
-            {newapiActiveAlerts > 0 ? (
-              <span className="nav-badge danger" title={`${newapiActiveAlerts} 条活跃 NewAPI 安全事件`}>
-                {newapiActiveAlerts}
+            {businessAttackChains > 0 ? (
+              <span
+                className="nav-badge danger"
+                title={`${businessAttackChains} 条跨层攻击链 · ${businessActiveAlerts} 条活跃业务安全事件`}
+              >
+                {businessActiveAlerts > 0 ? businessActiveAlerts : businessAttackChains}
               </span>
-            ) : newapiUndiscovered > 0 ? (
-              <span className="nav-badge amber" title={`发现 ${newapiUndiscovered} 个未纳管 NewAPI 实例`}>
-                +{newapiUndiscovered}
+            ) : businessActiveAlerts > 0 ? (
+              <span className="nav-badge danger" title={`${businessActiveAlerts} 条活跃业务安全事件`}>
+                {businessActiveAlerts}
+              </span>
+            ) : businessUndiscovered > 0 ? (
+              <span className="nav-badge amber" title={`发现 ${businessUndiscovered} 个未纳管业务资产`}>
+                +{businessUndiscovered}
               </span>
             ) : null}
           </button>
@@ -1031,16 +1041,17 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeNav === 'newapi' && (
-          <NewAPIMonitor
+        {activeNav === 'business' && (
+          <BusinessMonitor
             servers={servers}
             onRunTerminalCommand={handleRunTerminalCommand}
             onDiagnoseWithAI={handleDiagnoseAlertWithAI}
             onOpenServerAlerts={handleOpenAlerts}
             onOpenQQBotNotifications={handleOpenQQBotNotifications}
-            onBadgeChange={(active, undisc) => {
-              setNewapiActiveAlerts(active);
-              setNewapiUndiscovered(undisc);
+            onBadgeChange={(active, undisc, chains) => {
+              setBusinessActiveAlerts(active);
+              setBusinessUndiscovered(undisc);
+              setBusinessAttackChains(chains);
             }}
             onNotify={notify}
           />

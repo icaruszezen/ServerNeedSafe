@@ -12,6 +12,7 @@ import (
 
 	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
 	"github.com/icaruszezen/ServerNeedSafe/internal/auth"
+	"github.com/icaruszezen/ServerNeedSafe/internal/business"
 	"github.com/icaruszezen/ServerNeedSafe/internal/mcp"
 	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
 	"github.com/icaruszezen/ServerNeedSafe/internal/newapi"
@@ -37,6 +38,7 @@ type Config struct {
 	SSH                    *sshmanager.Manager
 	Monitor                *monitor.Engine
 	NewAPI                 *newapi.Service
+	Business               *business.Service
 	AI                     *aiops.Service
 	Vuln                   *vuln.Service
 	QQBot                  *qqbot.Service
@@ -48,6 +50,7 @@ type Config struct {
 	DisableAutoVulnSync    bool
 	DisableAutoQQBot       bool
 	DisableAutoNewAPI      bool
+	DisableAutoBusiness    bool
 }
 
 type Server struct {
@@ -72,10 +75,19 @@ func NewServer(cfg Config) *Server {
 			cfg.Monitor = monitor.NewEngine(cfg.Store, cfg.SSH)
 		}
 		if cfg.NewAPI == nil {
+			// Legacy NewAPI background scheduler stays paused by default because unified BusinessMonitor
+			// migrates and polls all NewAPI assets without double-polling.
 			cfg.NewAPI = newapi.NewService(newapi.ServiceConfig{
 				Store:           cfg.Store,
 				Monitor:         cfg.Monitor,
-				DisableAutoLoop: cfg.DisableAutoNewAPI || cfg.DisableAutoUpdateCheck,
+				DisableAutoLoop: true,
+			})
+		}
+		if cfg.Business == nil {
+			cfg.Business = business.NewService(business.ServiceConfig{
+				Store:           cfg.Store,
+				Monitor:         cfg.Monitor,
+				DisableAutoLoop: cfg.DisableAutoBusiness || cfg.DisableAutoUpdateCheck,
 			})
 		}
 		if cfg.AI == nil {
@@ -131,6 +143,9 @@ func NewServer(cfg Config) *Server {
 		mcpServer:   mcp.NewServer(cfg.Store, cfg.SSH, cfg.Monitor, cfg.AI),
 		mcpLoopback: newDesktopMCPLoopback(),
 	}
+	if s.mcpServer != nil && s.cfg.Business != nil {
+		s.mcpServer.SetBusinessService(s.cfg.Business)
+	}
 	if s.cfg.AI != nil && s.mcpServer != nil {
 		s.cfg.AI.SetHeadlessMCPBridge(mcp.NewHeadlessBridge(s.mcpServer))
 	}
@@ -139,6 +154,9 @@ func NewServer(cfg Config) *Server {
 	}
 	if s.cfg.NewAPI != nil {
 		s.cfg.NewAPI.Start()
+	}
+	if s.cfg.Business != nil {
+		s.cfg.Business.Start()
 	}
 	if s.cfg.Vuln != nil {
 		s.cfg.Vuln.Start()
@@ -167,6 +185,9 @@ func (s *Server) Close() {
 	}
 	if s.cfg.AI != nil {
 		s.cfg.AI.Close()
+	}
+	if s.cfg.Business != nil {
+		s.cfg.Business.Close()
 	}
 	if s.cfg.NewAPI != nil {
 		s.cfg.NewAPI.Close()
@@ -353,6 +374,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/newapi/events/status", s.requireAuth(s.handleUpdateNewAPIEventStatus))
 	s.mux.HandleFunc("POST /api/newapi/events/clear-resolved", s.requireAuth(s.handleClearResolvedNewAPIEvents))
 	s.mux.HandleFunc("POST /api/newapi/test-webhook", s.requireAuth(s.handleTestNewAPIWebhook))
+
+	// Unified 7x24 Business & Defense-in-Depth Security Monitor
+	s.mux.HandleFunc("GET /api/business/overview", s.requireAuth(s.handleGetBusinessOverview))
+	s.mux.HandleFunc("GET /api/business/assets/{id}", s.requireAuth(s.handleGetBusinessAssetDetail))
+	s.mux.HandleFunc("POST /api/business/discover", s.requireAuth(s.handleDiscoverBusiness))
+	s.mux.HandleFunc("POST /api/business/discover/ignore", s.requireAuth(s.handleIgnoreBusinessDiscovery))
+	s.mux.HandleFunc("POST /api/business/discover/restore", s.requireAuth(s.handleRestoreBusinessDiscoveries))
+	s.mux.HandleFunc("POST /api/business/assets", s.requireAuth(s.handleUpsertBusinessAsset))
+	s.mux.HandleFunc("DELETE /api/business/assets/{id}", s.requireAuth(s.handleDeleteBusinessAsset))
+	s.mux.HandleFunc("POST /api/business/inspect", s.requireAuth(s.handleInspectBusiness))
+	s.mux.HandleFunc("PUT /api/business/policy", s.requireAuth(s.handleUpdateBusinessPolicy))
+	s.mux.HandleFunc("POST /api/business/whitelist", s.requireAuth(s.handleAddBusinessWhitelist))
+	s.mux.HandleFunc("POST /api/business/events/status", s.requireAuth(s.handleUpdateBusinessEventStatus))
+	s.mux.HandleFunc("POST /api/business/events/clear-resolved", s.requireAuth(s.handleClearResolvedBusinessEvents))
+	s.mux.HandleFunc("POST /api/business/test-webhook", s.requireAuth(s.handleTestBusinessWebhook))
 
 	// 7x24 AI Ops Agent, SSE Streaming, Global AGENTS.md, Hybrid Memory, Runbooks & Scheduled Patrol
 	s.mux.HandleFunc("GET /api/ai/overview", s.requireAuth(s.handleGetAIOverview))

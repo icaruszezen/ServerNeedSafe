@@ -85,6 +85,17 @@ import type {
   NewAPIPolicyUpdatePayload,
   NewAPIRuntimeStatus,
   NewAPISettingsView,
+  AttackChainFinding,
+  BusinessAssetDetailResponse,
+  BusinessAssetMutationPayload,
+  BusinessAssetSnapshot,
+  BusinessAssetView,
+  BusinessDiscoveredCandidate,
+  BusinessOverviewResponse,
+  BusinessPolicyUpdatePayload,
+  BusinessRuntimeStatus,
+  BusinessSettingsView,
+  HostDefenseSnapshot,
   WorkspaceBootstrapResponse,
 } from './types';
 
@@ -1709,4 +1720,109 @@ export const api = {
     reuse_ai_patrol_webhook?: boolean;
   }) =>
     requestJSON<{ ok: boolean; message?: string }>('POST', '/api/newapi/test-webhook', payload),
+
+  // Unified 7x24 Business & Defense-in-Depth Security Monitor
+  getBusinessOverview: () =>
+    requestJSON<BusinessOverviewResponse>('GET', '/api/business/overview'),
+
+  getBusinessAssetDetail: (id: string) =>
+    requestJSON<BusinessAssetDetailResponse>(
+      'GET',
+      `/api/business/assets/${encodeURIComponent(id)}`
+    ),
+
+  discoverBusiness: (server_ids: string[] = []) =>
+    requestJSON<{
+      ok: boolean;
+      discoveries: BusinessDiscoveredCandidate[];
+      runtime: BusinessRuntimeStatus;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/discover', { server_ids }),
+
+  ignoreBusinessDiscovery: (key: string) =>
+    requestJSON<{
+      ok: boolean;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/discover/ignore', { key }),
+
+  restoreBusinessDiscoveries: () =>
+    requestJSON<{ ok: boolean }>('POST', '/api/business/discover/restore', {}),
+
+  upsertBusinessAsset: (payload: BusinessAssetMutationPayload) =>
+    requestJSON<{
+      ok: boolean;
+      asset: BusinessAssetView;
+      snapshot?: BusinessAssetSnapshot;
+      settings: BusinessSettingsView;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/assets', payload),
+
+  deleteBusinessAsset: (id: string) =>
+    requestJSON<{
+      ok: boolean;
+      settings: BusinessSettingsView;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('DELETE', `/api/business/assets/${encodeURIComponent(id)}`),
+
+  inspectBusiness: (payload: {
+    asset_id?: string;
+    server_id?: string;
+    include_host_posture?: boolean;
+    include_active_mutation?: boolean;
+    force_admin_api?: boolean;
+  } = {}) =>
+    requestJSON<{
+      ok: boolean;
+      asset_snapshots?: BusinessAssetSnapshot[];
+      host_snapshots?: HostDefenseSnapshot[];
+      attack_chains?: AttackChainFinding[];
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/inspect', {
+      include_host_posture: true,
+      force_admin_api: true,
+      ...payload,
+    }),
+
+  updateBusinessPolicy: (payload: BusinessPolicyUpdatePayload) =>
+    requestJSON<{
+      ok: boolean;
+      settings: BusinessSettingsView;
+      runtime: BusinessRuntimeStatus;
+    }>('PUT', '/api/business/policy', payload),
+
+  addBusinessWhitelist: (ip: string, asset_id = '') =>
+    requestJSON<{
+      ok: boolean;
+      settings: BusinessSettingsView;
+    }>('POST', '/api/business/whitelist', { ip, asset_id }),
+
+  updateBusinessEventStatus: (id: string, status: 'acknowledged' | 'resolved') =>
+    requestJSON<{
+      ok: boolean;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('POST', '/api/business/events/status', { id, status }),
+
+  clearResolvedBusinessEvents: (asset_id = '') =>
+    requestJSON<{ ok: boolean; removed: number }>('POST', '/api/business/events/clear-resolved', {
+      asset_id,
+    }),
+
+  testBusinessWebhook: (payload: {
+    custom_webhook_url?: string;
+    reuse_monitor_webhook?: boolean;
+    reuse_ai_patrol_webhook?: boolean;
+  }) =>
+    requestJSON<{ ok: boolean; message?: string }>('POST', '/api/business/test-webhook', payload),
 };

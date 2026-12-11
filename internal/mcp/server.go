@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
+	"github.com/icaruszezen/ServerNeedSafe/internal/business"
 	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
 	"github.com/icaruszezen/ServerNeedSafe/internal/sshmanager"
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
@@ -33,10 +34,11 @@ const (
 // take over ServerNeedSafe AI patrol, read-only SSH/SFTP forensics, memory evolution,
 // and HITL-gated remediation proposals without ever accessing raw SSH credentials.
 type Server struct {
-	store   *vault.Store
-	ssh     *sshmanager.Manager
-	monitor *monitor.Engine
-	ai      *aiops.Service
+	store    *vault.Store
+	ssh      *sshmanager.Manager
+	monitor  *monitor.Engine
+	ai       *aiops.Service
+	business *business.Service
 
 	mu       sync.Mutex
 	sessions map[string]*mcpSession
@@ -61,6 +63,11 @@ func NewServer(store *vault.Store, sshMgr *sshmanager.Manager, mon *monitor.Engi
 		ai:       aiSvc,
 		sessions: make(map[string]*mcpSession),
 	}
+}
+
+// SetBusinessService attaches the unified Business Security Monitor service for read-only MCP tools.
+func (s *Server) SetBusinessService(biz *business.Service) {
+	s.business = biz
 }
 
 type jsonRPCRequest struct {

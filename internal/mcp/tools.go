@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
+	"github.com/icaruszezen/ServerNeedSafe/internal/business"
 	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
 	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
 )
@@ -40,6 +41,40 @@ func (s *Server) listToolsForToken(tok *vault.MCPToken) []mcpToolDef {
 					"range":     map[string]any{"type": "string", "description": "时序范围：15m / 1h / 6h / 24h / 7d（默认 1h）"},
 				},
 				"required": []string{"server_id"},
+			},
+		},
+		{
+			Name:        "get_business_overview",
+			Description: "获取 7×24 统一「业务监控」与纵深安全巡检总览：集群纵深评分、各业务资产状态（Web/API/NewAPI/私有管理面/CMS/内网穿透/数据库/退役清单）、主机四方网络边界与权限倒挂快照、以及跨层攻击链摘要（严格隔离密钥与凭据）。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "get_business_detail",
+			Description: "获取指定业务资产的深度安全与运行详情：双视角可用性、TLS/SAN 隔离、CDN 源站直连、网关解析一致性、FRP/Tailscale 跨端审计、CMS/Web IOC、关联主机纵深边界与活跃事件。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"asset_id": map[string]any{"type": "string", "description": "目标业务资产 asset_id"},
+				},
+				"required": []string{"asset_id"},
+			},
+		},
+		{
+			Name:        "list_business_attack_chains",
+			Description: "列出当前由跨层安全信号自动合成的组合攻击链清单，每条均包含串联步骤、爆炸半径与最优阻断点（Choke Point）加固建议。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			Name:        "run_business_inspection",
+			Description: "主动发起一次只读业务与主机纵深安全巡检（可按 asset_id 或 server_id 局部触发，或全量巡检），实时刷新四方网络边界、443 黑洞、权限倒挂与跨层攻击链。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"asset_id":                map[string]any{"type": "string", "description": "可选：指定巡检的业务资产 asset_id"},
+					"server_id":               map[string]any{"type": "string", "description": "可选：指定巡检的受管服务器 server_id"},
+					"include_host_posture":    map[string]any{"type": "boolean", "description": "是否包含主机纵深基线（443黑洞、四方边界、权限倒挂、sshd -T，默认 true）"},
+					"include_active_mutation": map[string]any{"type": "boolean", "description": "是否执行已显式授权业务的无害主动变异探测（默认 false）"},
+				},
 			},
 		},
 		{
@@ -361,6 +396,12 @@ func (s *Server) listResources() []map[string]any {
 			"mimeType":    "application/json",
 		},
 		{
+			"uri":         "serverneedsafe://business/overview",
+			"name":        "7x24 Business & Defense-in-Depth Overview",
+			"description": "统一业务安全监控总览、主机纵深边界与跨层攻击链 (JSON)",
+			"mimeType":    "application/json",
+		},
+		{
 			"uri":         "serverneedsafe://approvals/pending",
 			"name":        "Pending External AI HITL Approvals",
 			"description": "待管理员在 Web 端审批的外部 AI 变更提案队列 (JSON)",
@@ -396,6 +437,16 @@ func (s *Server) readResource(tok *vault.MCPToken, uri string) (mime string, tex
 		}
 		ov = filterMonitorOverviewByToken(tok, ov)
 		return "application/json", mustMarshalPretty(ov), nil
+
+	case "serverneedsafe://business/overview":
+		if s.business == nil {
+			return "", "", fmt.Errorf("业务安全监控服务尚未就绪")
+		}
+		ov, err := s.business.BuildOverview()
+		if err != nil {
+			return "", "", err
+		}
+		return "application/json", mustMarshalPretty(filterBusinessOverviewByToken(tok, ov)), nil
 
 	case "serverneedsafe://approvals/pending":
 		aps, _, err := s.store.ListExternalApprovals("pending", 0)
@@ -548,6 +599,127 @@ func (s *Server) callTool(c *mcpCallContext, clientName, name string, rawArgs js
 			return "获取服务器监控详情失败: " + err.Error(), true
 		}
 		return mustMarshalPretty(detail), false
+
+	case "get_business_overview":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		ov, err := s.business.BuildOverview()
+		if err != nil {
+			return "获取业务安全监控总览失败: " + err.Error(), true
+		}
+		return mustMarshalPretty(filterBusinessOverviewByToken(c.token, ov)), false
+
+	case "get_business_detail":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		var args struct {
+			AssetID string `json:"asset_id"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		aid := strings.TrimSpace(args.AssetID)
+		if aid == "" {
+			return "缺少必填参数 asset_id", true
+		}
+		detail, err := s.business.BuildAssetDetail(aid)
+		if err != nil {
+			return "获取业务资产详情失败: " + err.Error(), true
+		}
+		if detail.Asset.ServerID != "" && !isServerAllowed(c.token, detail.Asset.ServerID) {
+			return fmt.Sprintf("当前 MCP 令牌无权访问绑定服务器 %s 的业务资产", detail.Asset.ServerID), true
+		}
+		return mustMarshalPretty(detail), false
+
+	case "list_business_attack_chains":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		ov, err := s.business.BuildOverview()
+		if err != nil {
+			return "获取跨层攻击链失败: " + err.Error(), true
+		}
+		filtered := filterBusinessOverviewByToken(c.token, ov)
+		return mustMarshalPretty(map[string]any{
+			"total":         len(filtered.AttackChains),
+			"attack_chains": filtered.AttackChains,
+		}), false
+
+	case "run_business_inspection":
+		if s.business == nil {
+			return "业务安全监控服务尚未就绪", true
+		}
+		var args struct {
+			AssetID               string `json:"asset_id"`
+			ServerID              string `json:"server_id"`
+			IncludeHostPosture    *bool  `json:"include_host_posture"`
+			IncludeActiveMutation bool   `json:"include_active_mutation"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		sid := strings.TrimSpace(args.ServerID)
+		aid := strings.TrimSpace(args.AssetID)
+		if sid != "" && !isServerAllowed(c.token, sid) {
+			return fmt.Sprintf("当前 MCP 令牌无权巡检服务器 %s", sid), true
+		}
+		if aid != "" {
+			if det, dErr := s.business.BuildAssetDetail(aid); dErr == nil && det.Asset.ServerID != "" && !isServerAllowed(c.token, det.Asset.ServerID) {
+				return fmt.Sprintf("当前 MCP 令牌无权巡检绑定服务器 %s 的业务资产", det.Asset.ServerID), true
+			}
+		}
+		incHost := true
+		if args.IncludeHostPosture != nil {
+			incHost = *args.IncludeHostPosture
+		}
+		if c.token != nil && len(c.token.AllowedServers) > 0 && sid == "" && aid == "" {
+			var allChains []vault.AttackChainFinding
+			totalHosts := 0
+			for _, allowedSID := range c.token.AllowedServers {
+				r, rErr := s.business.InspectNow(c.reqCtx, business.InspectOptions{
+					ServerID:              allowedSID,
+					IncludeHostPosture:    incHost,
+					IncludeActiveMutation: args.IncludeActiveMutation,
+					ForceAdminAPI:         true,
+				})
+				if rErr == nil && r != nil {
+					totalHosts += len(r.HostSnapshots)
+					allChains = r.AttackChains
+				}
+			}
+			ov, _ := s.business.BuildOverview()
+			filtered := filterBusinessOverviewByToken(c.token, ov)
+			if filtered != nil {
+				allChains = filtered.AttackChains
+			}
+			return mustMarshalPretty(map[string]any{
+				"ok":                  true,
+				"audited_hosts_count": totalHosts,
+				"attack_chains_count": len(allChains),
+				"attack_chains":       allChains,
+			}), false
+		}
+		res, err := s.business.InspectNow(c.reqCtx, business.InspectOptions{
+			AssetID:               aid,
+			ServerID:              sid,
+			IncludeHostPosture:    incHost,
+			IncludeActiveMutation: args.IncludeActiveMutation,
+			ForceAdminAPI:         true,
+		})
+		if err != nil {
+			return "执行业务安全巡检失败: " + err.Error(), true
+		}
+		chains := res.AttackChains
+		if c.token != nil && len(c.token.AllowedServers) > 0 {
+			if ov, oErr := s.business.BuildOverview(); oErr == nil {
+				chains = filterBusinessOverviewByToken(c.token, ov).AttackChains
+			}
+		}
+		return mustMarshalPretty(map[string]any{
+			"ok":                   true,
+			"audited_assets_count": len(res.AssetSnapshots),
+			"audited_hosts_count":  len(res.HostSnapshots),
+			"attack_chains_count":  len(chains),
+			"attack_chains":        chains,
+		}), false
 
 	case "list_alerts":
 		var args struct {
@@ -1362,6 +1534,51 @@ func filterApprovalsByToken(tok *vault.MCPToken, aps []vault.ExternalApproval) [
 		out = append(out, sanitizeApprovalForMCP(ap, true))
 	}
 	return out
+}
+
+func filterBusinessOverviewByToken(tok *vault.MCPToken, ov *business.OverviewResponse) *business.OverviewResponse {
+	if ov == nil || tok == nil || len(tok.AllowedServers) == 0 {
+		return ov
+	}
+	cp := *ov
+	cp.Assets = make([]business.AssetCardItem, 0, len(ov.Assets))
+	for _, item := range ov.Assets {
+		if item.Asset.ServerID == "" || isServerAllowed(tok, item.Asset.ServerID) {
+			cp.Assets = append(cp.Assets, item)
+		}
+	}
+	cp.HostSnapshots = make([]vault.HostDefenseSnapshot, 0, len(ov.HostSnapshots))
+	for _, hs := range ov.HostSnapshots {
+		if isServerAllowed(tok, hs.ServerID) {
+			cp.HostSnapshots = append(cp.HostSnapshots, hs)
+		}
+	}
+	cp.Discoveries = make([]vault.BusinessDiscoveredCandidate, 0, len(ov.Discoveries))
+	for _, d := range ov.Discoveries {
+		if d.ServerID == "" || isServerAllowed(tok, d.ServerID) {
+			cp.Discoveries = append(cp.Discoveries, d)
+		}
+	}
+	cp.Events = make([]vault.BusinessSecurityEvent, 0, len(ov.Events))
+	for _, ev := range ov.Events {
+		if ev.ServerID == "" || isServerAllowed(tok, ev.ServerID) {
+			cp.Events = append(cp.Events, ev)
+		}
+	}
+	cp.AttackChains = make([]vault.AttackChainFinding, 0, len(ov.AttackChains))
+	for _, ch := range ov.AttackChains {
+		allowed := len(ch.ServerIDs) == 0
+		for _, sid := range ch.ServerIDs {
+			if isServerAllowed(tok, sid) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			cp.AttackChains = append(cp.AttackChains, ch)
+		}
+	}
+	return &cp
 }
 
 func mustMarshalPretty(v any) string {

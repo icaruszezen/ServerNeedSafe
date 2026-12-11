@@ -1,0 +1,1594 @@
+package business
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
+	"github.com/icaruszezen/ServerNeedSafe/internal/newapi"
+	"github.com/icaruszezen/ServerNeedSafe/internal/vault"
+)
+
+// ServiceConfig wires dependencies for the unified 7x24 Business & Defense-in-Depth Security Monitor.
+type ServiceConfig struct {
+	Store           *vault.Store
+	Monitor         *monitor.Engine
+	HTTPClient      *http.Client
+	ScriptRunner    ScriptRunner // Optional override for tests (defaults to Monitor.RunPooledScript)
+	DisableAutoLoop bool
+}
+
+// RuntimeStatus summarizes live scheduler, discovery, and posture sweep state for UI headers.
+type RuntimeStatus struct {
+	Running                bool       `json:"running"`
+	Enabled                bool       `json:"enabled"`
+	Discovering            bool       `json:"discovering"`
+	InFlightCount          int        `json:"in_flight_count"`
+	IntervalSec            int        `json:"interval_sec"`
+	PostureIntervalMin     int        `json:"posture_interval_min"`
+	ActiveProbeIntervalMin int        `json:"active_probe_interval_min"`
+	OverloadThreshold      float64    `json:"overload_cpu_threshold"`
+	ProbeServerID          string     `json:"probe_server_id,omitempty"`
+	LastSweepAt            *time.Time `json:"last_sweep_at,omitempty"`
+	NextSweepAt            *time.Time `json:"next_sweep_at,omitempty"`
+	LastPostureSweepAt     *time.Time `json:"last_posture_sweep_at,omitempty"`
+	LastDiscoveryAt        *time.Time `json:"last_discovery_at,omitempty"`
+	LastDiscoveryError     string     `json:"last_discovery_error,omitempty"`
+}
+
+// OverviewKPI aggregates fleet-wide business health, host defense-in-depth, and attack-chain counters.
+type OverviewKPI struct {
+	TotalAssets         int `json:"total_assets"`
+	EnabledAssets       int `json:"enabled_assets"`
+	HealthyAssets       int `json:"healthy_assets"`
+	AbnormalAssets      int `json:"abnormal_assets"`
+	ExpiringTLSCount    int `json:"expiring_tls_count"`
+	AuditedHosts        int `json:"audited_hosts"`
+	AvgDefenseScore     int `json:"avg_defense_score"`
+	AttackChainCount    int `json:"attack_chain_count"`
+	CriticalChainCount  int `json:"critical_chain_count"`
+	ActiveEvents        int `json:"active_events"`
+	CriticalEvents      int `json:"critical_events"`
+	UndiscoveredCount   int `json:"undiscovered_count"`
+	UniqueAttackerIPs   int `json:"unique_attacker_ips"`
+	WindowAttackHits    int `json:"window_attack_hits"`
+	WindowRequests      int `json:"window_requests"`
+	HostRedlineFindings int `json:"host_redline_findings"`
+}
+
+// AssetCardItem pairs a redacted business asset config with its host info, latest snapshot, and sparkline.
+type AssetCardItem struct {
+	Asset      vault.BusinessAssetView      `json:"asset"`
+	ServerName string                       `json:"server_name,omitempty"`
+	ServerHost string                       `json:"server_host,omitempty"`
+	Snapshot   *vault.BusinessAssetSnapshot `json:"snapshot,omitempty"`
+	Sparkline  []vault.BusinessSamplePoint  `json:"sparkline"`
+}
+
+// OverviewResponse is the primary payload for the unified Business Security Monitor page.
+type OverviewResponse struct {
+	Runtime       RuntimeStatus                       `json:"runtime"`
+	Settings      vault.BusinessSettingsView          `json:"settings"`
+	KPI           OverviewKPI                         `json:"kpi"`
+	Discoveries   []vault.BusinessDiscoveredCandidate `json:"discoveries"`
+	AttackChains  []vault.AttackChainFinding          `json:"attack_chains"`
+	Assets        []AssetCardItem                     `json:"assets"`
+	HostSnapshots []vault.HostDefenseSnapshot         `json:"host_snapshots"`
+	Events        []vault.BusinessSecurityEvent       `json:"events"`
+	TopAttackers  []vault.NewAPIAttackerStat          `json:"top_attackers"`
+}
+
+// AssetDetailResponse returns full telemetry, history, host defense context, and events for one business asset.
+type AssetDetailResponse struct {
+	Asset        vault.BusinessAssetView      `json:"asset"`
+	ServerName   string                       `json:"server_name,omitempty"`
+	ServerHost   string                       `json:"server_host,omitempty"`
+	Snapshot     *vault.BusinessAssetSnapshot `json:"snapshot,omitempty"`
+	HostSnapshot *vault.HostDefenseSnapshot   `json:"host_snapshot,omitempty"`
+	Series       []vault.BusinessSamplePoint  `json:"series"`
+	Events       []vault.BusinessSecurityEvent `json:"events"`
+	AttackChains []vault.AttackChainFinding   `json:"attack_chains"`
+}
+
+// InspectOptions configures on-demand business and host defense-in-depth sweeps.
+type InspectOptions struct {
+	AssetID               string `json:"asset_id,omitempty"`
+	ServerID              string `json:"server_id,omitempty"`
+	IncludeHostPosture    bool   `json:"include_host_posture"`
+	IncludeActiveMutation bool   `json:"include_active_mutation"`
+	ForceAdminAPI         bool   `json:"force_admin_api"`
+}
+
+// InspectResult reports outcomes from an on-demand inspection trigger.
+type InspectResult struct {
+	AssetSnapshots []*vault.BusinessAssetSnapshot `json:"asset_snapshots,omitempty"`
+	HostSnapshots  []*vault.HostDefenseSnapshot   `json:"host_snapshots,omitempty"`
+	AttackChains   []vault.AttackChainFinding     `json:"attack_chains,omitempty"`
+}
+
+// Service manages 7x24 unified business monitoring, host defense-in-depth posture sweeps,
+// full-stack discovery, cross-layer attack chain synthesis, and bidirectional AlertCenter/Webhook/QQBot delivery.
+type Service struct {
+	store           *vault.Store
+	monitor         *monitor.Engine
+	httpClient      *http.Client
+	scriptRunner    ScriptRunner
+	disableAutoLoop bool
+	limiter         *targetRateLimiter
+
+	mu               sync.Mutex
+	started          bool
+	closed           bool
+	discovering      bool
+	stopCh           chan struct{}
+	wakeCh           chan struct{}
+	svcCtx           context.Context
+	svcCancel        context.CancelFunc
+	inFlight         map[string]chan struct{}
+	lastPolledAsset  map[string]time.Time
+	lastPostureAsset map[string]time.Time
+	lastActiveAsset  map[string]time.Time
+	lastPostureHost  map[string]time.Time
+	lastSweepAt      *time.Time
+	nextSweepAt      *time.Time
+	lastDiscovery    time.Time
+	tickInterval     time.Duration
+}
+
+// NewService constructs a unified Business Security Monitor service.
+func NewService(cfg ServiceConfig) *Service {
+	runner := cfg.ScriptRunner
+	if runner == nil && cfg.Monitor != nil {
+		runner = cfg.Monitor.RunPooledScript
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{
+		store:            cfg.Store,
+		monitor:          cfg.Monitor,
+		httpClient:       cfg.HTTPClient,
+		scriptRunner:     runner,
+		disableAutoLoop:  cfg.DisableAutoLoop,
+		limiter:          newTargetRateLimiter(),
+		stopCh:           make(chan struct{}),
+		wakeCh:           make(chan struct{}, 1),
+		svcCtx:           ctx,
+		svcCancel:        cancel,
+		inFlight:         make(map[string]chan struct{}),
+		lastPolledAsset:  make(map[string]time.Time),
+		lastPostureAsset: make(map[string]time.Time),
+		lastActiveAsset:  make(map[string]time.Time),
+		lastPostureHost:  make(map[string]time.Time),
+		tickInterval:     2 * time.Second,
+	}
+}
+
+// Start launches the 7x24 background discovery, fast-tier business sweep, and slow-tier posture scheduler.
+func (s *Service) Start() {
+	s.mu.Lock()
+	if s.started || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
+
+	if s.disableAutoLoop {
+		return
+	}
+	go s.schedulerLoop()
+	s.Wake()
+}
+
+// Close gracefully terminates the background scheduler and cancels in-flight probes.
+func (s *Service) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	cancel := s.svcCancel
+	close(s.stopCh)
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Wake nudges the scheduler to re-evaluate due assets/hosts promptly.
+func (s *Service) Wake() {
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// RuntimeStatus returns live scheduler, discovery, and posture telemetry.
+func (s *Service) RuntimeStatus() RuntimeStatus {
+	var cfg vault.BusinessSettings
+	if s.store != nil && s.store.IsReady() {
+		if c, err := s.store.GetBusinessSettings(); err == nil {
+			cfg = c
+		}
+	}
+	rt := s.store.GetBusinessRuntimeState()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := RuntimeStatus{
+		Running:                s.started && !s.closed,
+		Enabled:                cfg.Enabled,
+		Discovering:            s.discovering,
+		InFlightCount:          len(s.inFlight),
+		IntervalSec:            cfg.IntervalSec,
+		PostureIntervalMin:     cfg.PostureIntervalMin,
+		ActiveProbeIntervalMin: cfg.ActiveProbeIntervalMin,
+		OverloadThreshold:      cfg.OverloadCPUThreshold,
+		ProbeServerID:          cfg.ProbeServerID,
+		LastPostureSweepAt:     rt.LastPostureSweepAt,
+		LastDiscoveryAt:        rt.LastDiscoveryAt,
+		LastDiscoveryError:     rt.LastDiscoveryError,
+	}
+	if s.lastSweepAt != nil {
+		t := *s.lastSweepAt
+		st.LastSweepAt = &t
+	}
+	if cfg.Enabled && s.nextSweepAt != nil {
+		t := *s.nextSweepAt
+		st.NextSweepAt = &t
+	}
+	return st
+}
+
+func (s *Service) schedulerLoop() {
+	ticker := time.NewTicker(s.tickInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+			s.tickOnce()
+		case <-s.wakeCh:
+			s.tickOnce()
+		}
+	}
+}
+
+func (s *Service) tickOnce() {
+	if s.store == nil || !s.store.IsReady() {
+		return
+	}
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil || !cfg.Enabled {
+		return
+	}
+
+	now := time.Now().UTC()
+	fastInterval := time.Duration(max(20, cfg.IntervalSec)) * time.Second
+	postureInterval := time.Duration(max(5, cfg.PostureIntervalMin)) * time.Minute
+	activeInterval := time.Duration(max(30, cfg.ActiveProbeIntervalMin)) * time.Minute
+	discInterval := time.Duration(max(5, cfg.DiscoveryIntervalMin)) * time.Minute
+
+	// 1. Zero-SSH passive discovery refresh from Monitor snapshots
+	s.refreshPassiveDiscoveries()
+
+	// 2. Periodic full-stack active discovery
+	s.mu.Lock()
+	shouldDiscover := !s.discovering && (s.lastDiscovery.IsZero() || now.Sub(s.lastDiscovery) >= discInterval)
+	if shouldDiscover {
+		s.discovering = true
+		s.lastDiscovery = now
+	}
+	s.mu.Unlock()
+	if shouldDiscover {
+		go func() {
+			defer func() {
+				s.mu.Lock()
+				s.discovering = false
+				s.mu.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(s.svcCtx, 45*time.Second)
+			defer cancel()
+			_, _ = s.RunDiscoveryNow(ctx, nil)
+		}()
+	}
+
+	// 3. Identify due business assets (fast tier + optional slow posture / opt-in active mutation)
+	type dueAssetTask struct {
+		asset         vault.BusinessAsset
+		doPosture     bool
+		doActiveProbe bool
+	}
+	var dueAssets []dueAssetTask
+	var dueHosts []vault.ServerView
+	servers, _ := s.store.ListServers()
+
+	s.mu.Lock()
+	for _, a := range cfg.Assets {
+		if !a.Enabled {
+			continue
+		}
+		if _, busy := s.inFlight["asset:"+a.ID]; busy {
+			continue
+		}
+		lastFast := s.lastPolledAsset[a.ID]
+		if !lastFast.IsZero() && now.Sub(lastFast) < fastInterval {
+			continue
+		}
+		lastPos := s.lastPostureAsset[a.ID]
+		doPosture := lastPos.IsZero() || now.Sub(lastPos) >= postureInterval
+		lastAct := s.lastActiveAsset[a.ID]
+		doActive := cfg.ActiveMutationGlobalEnabled && a.ActiveMutationProbe &&
+			(lastAct.IsZero() || now.Sub(lastAct) >= activeInterval)
+		dueAssets = append(dueAssets, dueAssetTask{
+			asset:         a,
+			doPosture:     doPosture,
+			doActiveProbe: doActive,
+		})
+	}
+
+	for _, srv := range servers {
+		if !srv.MonitorEnabled {
+			continue
+		}
+		if _, busy := s.inFlight["host:"+srv.ID]; busy {
+			continue
+		}
+		lastHost := s.lastPostureHost[srv.ID]
+		if lastHost.IsZero() || now.Sub(lastHost) >= postureInterval {
+			dueHosts = append(dueHosts, srv)
+		}
+	}
+	s.mu.Unlock()
+
+	if len(dueAssets) == 0 && len(dueHosts) == 0 {
+		return
+	}
+
+	// Bounded concurrency so we stay polite on SSH pools and remote hosts
+	go func() {
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 3)
+		postureRan := false
+		var postureMu sync.Mutex
+
+		for _, srv := range dueHosts {
+			srvCopy := srv
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-s.stopCh:
+					return
+				}
+				ctx, cancel := context.WithTimeout(s.svcCtx, 30*time.Second)
+				defer cancel()
+				_, _ = s.inspectHostInternal(ctx, srvCopy)
+				postureMu.Lock()
+				postureRan = true
+				postureMu.Unlock()
+			}()
+		}
+
+		for _, task := range dueAssets {
+			tCopy := task
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-s.stopCh:
+					return
+				}
+				ctx, cancel := context.WithTimeout(s.svcCtx, 30*time.Second)
+				defer cancel()
+				_, _ = s.inspectAssetInternal(ctx, tCopy.asset, tCopy.doPosture, tCopy.doActiveProbe, false)
+				if tCopy.doPosture || tCopy.doActiveProbe {
+					postureMu.Lock()
+					postureRan = true
+					postureMu.Unlock()
+				}
+			}()
+		}
+
+		wg.Wait()
+		if postureRan || len(dueAssets) > 0 {
+			s.recomputeAndDispatchAttackChains()
+		}
+		doneAt := time.Now().UTC()
+		nextAt := doneAt.Add(fastInterval)
+		s.mu.Lock()
+		s.lastSweepAt = &doneAt
+		s.nextSweepAt = &nextAt
+		s.mu.Unlock()
+	}()
+}
+
+func (s *Service) refreshPassiveDiscoveries() {
+	if s.store == nil || !s.store.IsReady() {
+		return
+	}
+	servers, err := s.store.ListServers()
+	if err != nil || len(servers) == 0 {
+		return
+	}
+	snaps := s.store.GetLatestMonitorSnapshots()
+	passive := DiscoverPassiveFromMonitorSnapshots(servers, snaps, time.Now().UTC())
+	if len(passive) == 0 {
+		return
+	}
+	rt := s.store.GetBusinessRuntimeState()
+	merged := make([]vault.BusinessDiscoveredCandidate, 0, len(rt.Discoveries)+len(passive))
+	seen := make(map[string]bool, len(rt.Discoveries)+len(passive))
+	for _, existing := range rt.Discoveries {
+		lk := strings.ToLower(existing.Key)
+		seen[lk] = true
+		merged = append(merged, existing)
+	}
+	added := false
+	for _, p := range passive {
+		lk := strings.ToLower(p.Key)
+		if !seen[lk] {
+			seen[lk] = true
+			merged = append(merged, p)
+			added = true
+		}
+	}
+	if added {
+		s.store.SetBusinessDiscoveries(merged, rt.LastDiscoveryError)
+	}
+}
+
+// RunDiscoveryNow performs full-stack passive + active read-only discovery across managed servers.
+func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]vault.BusinessDiscoveredCandidate, error) {
+	if s.store == nil || !s.store.IsReady() {
+		return nil, vault.ErrVaultNotInit
+	}
+	servers, err := s.store.ListServers()
+	if err != nil {
+		return nil, err
+	}
+	filter := make(map[string]bool, len(serverIDs))
+	for _, id := range serverIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			filter[trimmed] = true
+		}
+	}
+	var targets []vault.ServerView
+	for _, srv := range servers {
+		if len(filter) > 0 && !filter[srv.ID] {
+			continue
+		}
+		if !srv.MonitorEnabled && len(filter) == 0 {
+			continue
+		}
+		targets = append(targets, srv)
+	}
+
+	now := time.Now().UTC()
+	snaps := s.store.GetLatestMonitorSnapshots()
+	candidates := DiscoverPassiveFromMonitorSnapshots(targets, snaps, now)
+	var errMsgs []string
+
+	if s.scriptRunner != nil && len(targets) > 0 {
+		script := BuildFullStackDiscoveryScript()
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+
+		for _, srv := range targets {
+			srvCopy := srv
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				stdout, _, _, runErr := s.scriptRunner(ctx, srvCopy.ID, script, 15*time.Second)
+				if runErr != nil {
+					mu.Lock()
+					errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", srvCopy.Name, runErr))
+					mu.Unlock()
+					return
+				}
+				parsed := ParseFullStackDiscoveryOutput(srvCopy, stdout, now)
+				if len(parsed) > 0 {
+					mu.Lock()
+					candidates = append(candidates, parsed...)
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	scanErr := ""
+	if len(errMsgs) > 0 {
+		scanErr = strings.Join(errMsgs[:min(3, len(errMsgs))], "；")
+	}
+	s.store.SetBusinessDiscoveries(candidates, scanErr)
+	rt := s.store.GetBusinessRuntimeState()
+	return rt.Discoveries, nil
+}
+
+// InspectNow runs an immediate on-demand inspection of a specific asset, a specific host, or the entire fleet.
+func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*InspectResult, error) {
+	if s.store == nil || !s.store.IsReady() {
+		return nil, vault.ErrVaultNotInit
+	}
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServers()
+	res := &InspectResult{}
+
+	// 1. Specific host audit
+	if sid := strings.TrimSpace(opts.ServerID); sid != "" {
+		var target *vault.ServerView
+		for i := range servers {
+			if servers[i].ID == sid {
+				target = &servers[i]
+				break
+			}
+		}
+		if target == nil {
+			return nil, vault.ErrNotFound
+		}
+		hsnap, hErr := s.inspectHostInternal(ctx, *target)
+		if hErr != nil {
+			return nil, hErr
+		}
+		if hsnap != nil {
+			res.HostSnapshots = append(res.HostSnapshots, hsnap)
+		}
+		res.AttackChains = s.recomputeAndDispatchAttackChains()
+		return res, nil
+	}
+
+	// 2. Specific business asset audit
+	if aid := strings.TrimSpace(opts.AssetID); aid != "" {
+		var target *vault.BusinessAsset
+		for i := range cfg.Assets {
+			if cfg.Assets[i].ID == aid {
+				cp := cfg.Assets[i]
+				target = &cp
+				break
+			}
+		}
+		if target == nil {
+			return nil, vault.ErrNotFound
+		}
+		if opts.IncludeHostPosture && target.ServerID != "" {
+			for _, srv := range servers {
+				if srv.ID == target.ServerID {
+					if hsnap, _ := s.inspectHostInternal(ctx, srv); hsnap != nil {
+						res.HostSnapshots = append(res.HostSnapshots, hsnap)
+					}
+					break
+				}
+			}
+		}
+		asnap, aErr := s.inspectAssetInternal(ctx, *target, opts.IncludeHostPosture, opts.IncludeActiveMutation, opts.ForceAdminAPI)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if asnap != nil {
+			res.AssetSnapshots = append(res.AssetSnapshots, asnap)
+		}
+		res.AttackChains = s.recomputeAndDispatchAttackChains()
+		return res, nil
+	}
+
+	// 3. Full-fleet inspection (bounded concurrency)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 3)
+
+	if opts.IncludeHostPosture {
+		for _, srv := range servers {
+			if !srv.MonitorEnabled {
+				continue
+			}
+			srvCopy := srv
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				if hsnap, _ := s.inspectHostInternal(ctx, srvCopy); hsnap != nil {
+					mu.Lock()
+					res.HostSnapshots = append(res.HostSnapshots, hsnap)
+					mu.Unlock()
+				}
+			}()
+		}
+	}
+
+	for _, a := range cfg.Assets {
+		if !a.Enabled {
+			continue
+		}
+		aCopy := a
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			doActive := opts.IncludeActiveMutation && aCopy.ActiveMutationProbe
+			if asnap, _ := s.inspectAssetInternal(ctx, aCopy, opts.IncludeHostPosture, doActive, opts.ForceAdminAPI); asnap != nil {
+				mu.Lock()
+				res.AssetSnapshots = append(res.AssetSnapshots, asnap)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	res.AttackChains = s.recomputeAndDispatchAttackChains()
+	now := time.Now().UTC()
+	s.mu.Lock()
+	s.lastSweepAt = &now
+	s.mu.Unlock()
+	return res, nil
+}
+
+func (s *Service) acquireInFlight(key string) (func(), bool) {
+	s.mu.Lock()
+	if _, busy := s.inFlight[key]; busy {
+		s.mu.Unlock()
+		return nil, false
+	}
+	ch := make(chan struct{})
+	s.inFlight[key] = ch
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.inFlight, key)
+		close(ch)
+		s.mu.Unlock()
+	}, true
+}
+
+func (s *Service) inspectHostInternal(ctx context.Context, srv vault.ServerView) (*vault.HostDefenseSnapshot, error) {
+	release, ok := s.acquireInFlight("host:" + srv.ID)
+	if !ok {
+		rt := s.store.GetBusinessRuntimeState()
+		return rt.HostSnapshots[srv.ID], nil
+	}
+	defer release()
+
+	start := time.Now()
+	now := start.UTC()
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServers()
+	allowedHosts := buildAllowedProbeTargetSet(servers, cfg.Assets)
+	probeSrvName := ""
+	for _, ps := range servers {
+		if ps.ID == cfg.ProbeServerID {
+			probeSrvName = ps.Name
+			break
+		}
+	}
+
+	var hostedAssets []vault.BusinessAsset
+	var webRoots []string
+	for _, a := range cfg.Assets {
+		if a.ServerID == srv.ID {
+			hostedAssets = append(hostedAssets, a)
+			if a.WebRoot != "" {
+				webRoots = append(webRoots, a.WebRoot)
+			}
+		}
+	}
+
+	// Host CPU overload shedding protection
+	skipHeavy := false
+	if cpu, known := s.store.GetLatestHostCPUPercent(srv.ID); known && cpu >= cfg.OverloadCPUThreshold {
+		skipHeavy = true
+	}
+
+	// 1. Inside-Out read-only SSH host defense script
+	var raw HostAuditRawData
+	var sshErr error
+	if s.scriptRunner != nil {
+		script := BuildHostDefenseScript(webRoots, skipHeavy)
+		stdout, _, _, runErr := s.scriptRunner(ctx, srv.ID, script, 22*time.Second)
+		if runErr != nil {
+			sshErr = runErr
+		} else {
+			raw = ParseHostDefenseOutput(stdout)
+		}
+	}
+
+	if sshErr != nil {
+		snap := &vault.HostDefenseSnapshot{
+			ServerID:     srv.ID,
+			ServerName:   srv.Name,
+			ServerHost:   srv.Host,
+			CollectedAt:  now,
+			DurationMs:   max(1, time.Since(start).Milliseconds()),
+			Reachable:    false,
+			DefenseScore: 0,
+			RiskLevel:    vault.BusinessThreatUnknown,
+			Error:        sshErr.Error(),
+		}
+		_, _, _ = s.store.RecordHostDefenseSweep(snap, nil, nil)
+		s.mu.Lock()
+		s.lastPostureHost[srv.ID] = now
+		s.mu.Unlock()
+		return snap, nil
+	}
+
+	// 2. Outside-In Pillar 1 (443 default blackhole) + Pillar 2 (public TCP port reconciliation)
+	var blackhole vault.HostBlackhole443Result
+	var pubReach map[int]string
+	var pubVantage string
+
+	if isPublicOrRoutableHost(srv.Host) {
+		has443 := false
+		var portsToCheck []int
+		for _, lp := range raw.Listening {
+			if lp.Port == 443 && lp.PublicExposed {
+				has443 = true
+			}
+			if strings.HasPrefix(lp.Proto, "tcp") && (lp.PublicExposed || raw.DockerNATPorts[lp.Port] != "") {
+				// Prioritize high-risk ports, Docker NAT ports, and non-80/443/22 ports
+				if _, isHigh := highRiskInternalPorts[lp.Port]; isHigh || raw.DockerNATPorts[lp.Port] != "" || (lp.Port != 80 && lp.Port != 443 && lp.Port != srv.Port) {
+					if !slices.Contains(portsToCheck, lp.Port) {
+						portsToCheck = append(portsToCheck, lp.Port)
+					}
+				}
+			}
+		}
+		if has443 {
+			blackhole = ProbeBlackhole443(ctx, srv.Host, allowedHosts, cfg, s.scriptRunner, probeSrvName, s.limiter, now)
+		} else {
+			blackhole = vault.HostBlackhole443Result{
+				Checked:   true,
+				TargetIP:  srv.Host,
+				Status:    "closed",
+				Detail:    "主机未监听公网 :443 端口",
+				CheckedAt: &now,
+			}
+		}
+		if len(portsToCheck) > 0 {
+			pubReach, pubVantage = ProbePublicTCPPorts(ctx, srv.Host, portsToCheck, allowedHosts, cfg, s.scriptRunner, probeSrvName, s.limiter)
+		}
+	}
+
+	durationMs := max(1, time.Since(start).Milliseconds())
+	snap, hostEvents := BuildHostDefenseSnapshot(srv, raw, blackhole, pubReach, pubVantage, hostedAssets, durationMs, now)
+	snap.SkippedHeavy = skipHeavy
+
+	// Filter events by rule enablement
+	enabledRules := make(map[string]bool, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		enabledRules[r.Kind] = r.Enabled
+	}
+	var activeEvents []vault.BusinessSecurityEvent
+	for _, ev := range hostEvents {
+		if en, ok := enabledRules[ev.RuleKind]; !ok || en {
+			activeEvents = append(activeEvents, ev)
+		}
+	}
+
+	statefulHostRules := map[string]bool{
+		"biz_443_blackhole_missing":       true,
+		"biz_docker_bypass_firewall":      true,
+		"biz_internal_port_public":        true,
+		"biz_fourway_boundary_drift":      true,
+		"biz_ssrf_colocation_jump":        true,
+		"biz_privilege_inversion":         true,
+		"biz_sshd_effective_weak":         true,
+		"biz_container_security_baseline": true,
+		"biz_systemd_sandbox_missing":     true,
+		"biz_mesh_route_drift":            true,
+		"biz_webroot_ioc_or_backup":       true,
+	}
+	triggered, resolved, _ := s.store.RecordHostDefenseSweep(snap, activeEvents, statefulHostRules)
+	s.dispatchAlerts(cfg, triggered, resolved)
+
+	s.mu.Lock()
+	s.lastPostureHost[srv.ID] = now
+	s.mu.Unlock()
+	return snap, nil
+}
+
+func (s *Service) inspectAssetInternal(
+	ctx context.Context,
+	asset vault.BusinessAsset,
+	includePosture bool,
+	includeActiveMutation bool,
+	forceAdminAPI bool,
+) (*vault.BusinessAssetSnapshot, error) {
+	release, ok := s.acquireInFlight("asset:" + asset.ID)
+	if !ok {
+		rt := s.store.GetBusinessRuntimeState()
+		return rt.AssetSnapshots[asset.ID], nil
+	}
+	defer release()
+
+	start := time.Now()
+	now := start.UTC()
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServers()
+	srvByID := make(map[string]vault.ServerView, len(servers))
+	for _, srv := range servers {
+		srvByID[srv.ID] = srv
+	}
+	primarySrv := srvByID[asset.ServerID]
+	allowedHosts := buildAllowedProbeTargetSet(servers, cfg.Assets)
+	prevCursor := s.store.GetBusinessLogCursor(asset.ID)
+
+	// Host CPU overload shedding protection
+	skipHeavy := false
+	hostCPU := 0.0
+	if asset.ServerID != "" {
+		if cpu, known := s.store.GetLatestHostCPUPercent(asset.ServerID); known {
+			hostCPU = cpu
+			if cpu >= cfg.OverloadCPUThreshold {
+				skipHeavy = true
+			}
+		}
+	}
+
+	// Specialist path for kind == "newapi" (100% legacy NewAPI parity + defense-in-depth posture!)
+	if asset.Kind == vault.BusinessKindNewAPI {
+		snap, err := s.inspectNewAPIAsset(ctx, asset, primarySrv, cfg, allowedHosts, prevCursor, includePosture, includeActiveMutation, forceAdminAPI, skipHeavy, hostCPU, start, now)
+		if err == nil {
+			s.markAssetPolled(asset.ID, now, includePosture, includeActiveMutation)
+		}
+		return snap, err
+	}
+
+	// General path for web_api, private_admin, cms_edge, tunnel_mesh, data_internal, retired
+	var site vault.BusinessSiteProbeStatus
+	if asset.SiteURL != "" && asset.Kind != vault.BusinessKindRetired {
+		site = ProbeBusinessSite(ctx, s.httpClient, asset, primarySrv.Host, allowedHosts, cfg, includePosture, s.limiter, now)
+		if len(site.CertSANs) > 0 {
+			site.CertSANCrossGroup = AuditCertSANIsolation(asset, site.CertSANs, cfg.Assets)
+		}
+	}
+
+	var activeMutations []vault.ActiveMutationProbeResult
+	if includeActiveMutation && asset.SiteURL != "" && asset.Kind != vault.BusinessKindRetired {
+		activeMutations = RunActiveMutationProbes(ctx, s.httpClient, asset, allowedHosts, cfg, s.limiter)
+	}
+
+	var retiredAud *vault.RetiredAssetAuditResult
+	if asset.Kind == vault.BusinessKindRetired {
+		hostListen := make(map[int]bool)
+		if asset.ServerID != "" {
+			if monSnaps := s.store.GetLatestMonitorSnapshots(); monSnaps[asset.ServerID] != nil {
+				for _, lp := range monSnaps[asset.ServerID].ListeningPorts {
+					hostListen[lp.Port] = true
+				}
+			}
+		}
+		ra := ProbeRetiredTargets(ctx, s.httpClient, asset, hostListen, allowedHosts, cfg, s.limiter)
+		retiredAud = &ra
+	}
+
+	var stdout string
+	if asset.ServerID != "" && s.scriptRunner != nil && asset.Kind != vault.BusinessKindRetired {
+		script := BuildGenericAssetInspectionScript(asset, prevCursor, cfg.MaxLogLinesPerSweep, includePosture, skipHeavy)
+		out, _, _, runErr := s.scriptRunner(ctx, asset.ServerID, script, 20*time.Second)
+		if runErr == nil {
+			stdout = out
+		}
+	}
+
+	// Cross-node Peer Client inspection for Tunnel/Mesh assets (e.g. OpenWrt frpc)
+	var peerOutputs map[string]string
+	if asset.Kind == vault.BusinessKindTunnelMesh && len(asset.PeerServerIDs) > 0 && s.scriptRunner != nil {
+		peerOutputs = make(map[string]string, len(asset.PeerServerIDs))
+		peerScript := BuildPeerTunnelClientScript(asset.TunnelClientConfigPath)
+		for _, pid := range asset.PeerServerIDs {
+			peerSrv, ok := srvByID[pid]
+			if !ok {
+				continue
+			}
+			if pout, _, _, pErr := s.scriptRunner(ctx, pid, peerScript, 15*time.Second); pErr == nil {
+				peerOutputs[peerSrv.Name] = pout
+			}
+		}
+	}
+
+	durationMs := max(1, time.Since(start).Milliseconds())
+	snap, nextCursor, events := EvaluateGenericAsset(
+		asset, primarySrv.Name, primarySrv.Host, cfg, site, activeMutations, retiredAud,
+		stdout, peerOutputs, prevCursor, includePosture, durationMs, now,
+	)
+	snap.HostCPUPercent = hostCPU
+	if skipHeavy {
+		snap.LoadSheddingActive = true
+		snap.LoadSheddingReason = fmt.Sprintf("宿主机 CPU %.1f%% >= 过载阈值 %.0f%%，已跳过重型日志扫描", hostCPU, cfg.OverloadCPUThreshold)
+	}
+
+	pt := &vault.BusinessSamplePoint{
+		Timestamp:     now,
+		SiteOK:        !site.Configured || (site.Reachable && site.APIStatusOK),
+		RuntimeOK:     snap.FaultDomain != vault.BusinessFaultContainerDown && snap.FaultDomain != vault.BusinessFaultServiceDown,
+		SiteLatencyMs: site.LatencyMs,
+		LoopLatencyMs: snap.Loopback.LatencyMs,
+		Requests:      snap.WindowRequests,
+		AttackHits:    snap.WindowAttackHits,
+		Status4xx:     snap.Window4xx,
+		Status5xx:     snap.Window5xx,
+		Status429:     snap.Window429,
+		PortAttempts:  snap.WindowPortAttempts,
+		ThreatScore:   snap.ThreatScore,
+		DefenseScore:  snap.DefenseScore,
+	}
+
+	statefulAssetRules := map[string]bool{
+		"biz_site_down":               true,
+		"biz_site_slow":               true,
+		"biz_tls_expiring":            true,
+		"biz_runtime_down":            true,
+		"biz_cert_san_cross_group":    true,
+		"biz_cdn_origin_bypass":       true,
+		"biz_retired_resurrected":     true,
+		"biz_tls_weak_or_0rtt":        true,
+		"biz_http_cleartext_open":     true,
+		"biz_gateway_bypass_risk":     true,
+		"biz_gateway_xff_spoof":       true,
+		"biz_private_admin_exposed":   true,
+		"biz_cms_hardening_risk":      true,
+		"biz_error_stacktrace_leak":   true,
+		"biz_tunnel_crypto_missing":   true,
+		"biz_tunnel_policy_or_zombie": true,
+		"biz_mesh_route_drift":        true,
+		"biz_webroot_ioc_or_backup":   true,
+	}
+	triggered, resolved, _ := s.store.RecordBusinessAssetSweep(snap, pt, nextCursor, events, statefulAssetRules)
+	s.dispatchAlerts(cfg, triggered, resolved)
+	s.markAssetPolled(asset.ID, now, includePosture, includeActiveMutation)
+	return snap, nil
+}
+
+func (s *Service) inspectNewAPIAsset(
+	ctx context.Context,
+	asset vault.BusinessAsset,
+	primarySrv vault.ServerView,
+	cfg vault.BusinessSettings,
+	allowedHosts map[string]bool,
+	prevCursor vault.NewAPILogCursor,
+	includePosture bool,
+	includeActiveMutation bool,
+	forceAdminAPI bool,
+	skipHeavy bool,
+	hostCPU float64,
+	start time.Time,
+	now time.Time,
+) (*vault.BusinessAssetSnapshot, error) {
+	legacyInst := asset.ToLegacyNewAPIInstance(cfg.GlobalHTTPProxyURL)
+
+	// Convert BusinessSettings -> legacy NewAPISettings for NewAPI specialist evaluation
+	legacyRules := make([]vault.NewAPIRule, 0, 20)
+	for _, r := range cfg.Rules {
+		if strings.HasPrefix(r.Kind, "newapi_") {
+			legacyRules = append(legacyRules, vault.NewAPIRule{
+				Kind:              r.Kind,
+				Category:          r.Category,
+				Name:              r.Name,
+				Description:       r.Description,
+				Unit:              r.Unit,
+				Enabled:           r.Enabled,
+				StateBased:        r.StateBased,
+				LowerIsWorse:      r.LowerIsWorse,
+				WarningThreshold:  r.WarningThreshold,
+				CriticalThreshold: r.CriticalThreshold,
+				WindowMinutes:     r.WindowMinutes,
+			})
+		}
+	}
+	legacyCfg := vault.NewAPISettings{
+		Enabled:              cfg.Enabled,
+		IntervalSec:          cfg.IntervalSec,
+		AdminAPIIntervalSec:  cfg.AdminAPIIntervalSec,
+		MaxLogLinesPerSweep:  cfg.MaxLogLinesPerSweep,
+		OverloadCPUThreshold: cfg.OverloadCPUThreshold,
+		TrustedIPs:           cfg.TrustedIPs,
+		Rules:                legacyRules,
+	}
+
+	// 1. Run proven NewAPI host collector
+	var hostRes *newapi.HostInspectionResult
+	nextCursor := prevCursor
+	var sshErr error
+	if asset.ServerID != "" && s.scriptRunner != nil {
+		script := newapi.BuildInspectionScript(legacyInst, prevCursor, cfg.MaxLogLinesPerSweep, skipHeavy)
+		stdout, _, _, runErr := s.scriptRunner(ctx, asset.ServerID, script, 20*time.Second)
+		if runErr != nil {
+			sshErr = runErr
+		} else {
+			hostRes, nextCursor = newapi.ParseInspectionOutput(stdout, legacyInst, prevCursor, now)
+			if hostRes != nil {
+				hostRes.SkippedHeavy = skipHeavy
+			}
+		}
+	}
+
+	// 2. Run enhanced Business Outside-In Site Probe (TLS/SAN/CDN/HTTP80/WeakTLS + /api/status)
+	bizSite := ProbeBusinessSite(ctx, s.httpClient, asset, primarySrv.Host, allowedHosts, cfg, includePosture, s.limiter, now)
+	if len(bizSite.CertSANs) > 0 {
+		bizSite.CertSANCrossGroup = AuditCertSANIsolation(asset, bizSite.CertSANs, cfg.Assets)
+	}
+	legacySite := vault.NewAPISiteProbeStatus{
+		Configured:  bizSite.Configured,
+		URL:         bizSite.URL,
+		Reachable:   bizSite.Reachable,
+		StatusCode:  bizSite.StatusCode,
+		LatencyMs:   bizSite.LatencyMs,
+		TLSEnabled:  bizSite.TLSEnabled,
+		TLSValid:    bizSite.TLSValid,
+		TLSExpiryAt: bizSite.TLSExpiryAt,
+		TLSDaysLeft: bizSite.TLSDaysLeft,
+		TLSIssuer:   bizSite.TLSIssuer,
+		APIStatusOK: bizSite.APIStatusOK,
+		APIVersion:  bizSite.APIVersion,
+		SystemName:  bizSite.SystemName,
+		HomepageOK:  bizSite.HomepageOK,
+		Error:       bizSite.Error,
+		CheckedAt:   bizSite.CheckedAt,
+	}
+
+	// 3. Optional NewAPI Admin Business Telemetry (quota burn, user register surge, channels)
+	bizTel, nextCursor, _ := newapi.PollBusinessTelemetry(ctx, s.httpClient, legacyInst, nextCursor, cfg.AdminAPIIntervalSec, now, forceAdminAPI)
+
+	// 4. Evaluate all 19 NewAPI specialist rules via existing proven detector
+	durationMs := max(1, time.Since(start).Milliseconds())
+	loadShedReason := ""
+	if skipHeavy {
+		loadShedReason = fmt.Sprintf("宿主机 CPU %.1f%% >= 过载阈值 %.0f%%，已跳过重型日志扫描", hostCPU, cfg.OverloadCPUThreshold)
+	}
+	srvMeta := vault.ServerConfig{
+		ID:   primarySrv.ID,
+		Name: primarySrv.Name,
+		Host: primarySrv.Host,
+		Port: primarySrv.Port,
+	}
+	naSnap, _, naEvents := newapi.EvaluateInspection(legacyInst, srvMeta, legacyCfg, hostRes, legacySite, bizTel, skipHeavy, loadShedReason, hostCPU, durationMs, now)
+
+	snap := &vault.BusinessAssetSnapshot{
+		AssetID:            asset.ID,
+		AssetName:          asset.Name,
+		Kind:               vault.BusinessKindNewAPI,
+		SensitivityGroup:   asset.SensitivityGroup,
+		ServerID:           asset.ServerID,
+		ServerName:         primarySrv.Name,
+		ServerHost:         primarySrv.Host,
+		CollectedAt:        now,
+		CollectDurationMs:  durationMs,
+		ThreatLevel:        vault.BusinessThreatLevel(naSnap.ThreatLevel),
+		ThreatScore:        naSnap.ThreatScore,
+		DefenseScore:       max(0, 100-naSnap.ThreatScore),
+		FaultDomain:        vault.BusinessFaultDomain(naSnap.FaultDomain),
+		FaultSummary:       naSnap.FaultSummary,
+		Container:          naSnap.Container,
+		Site:               bizSite,
+		Loopback:           naSnap.Loopback,
+		LogSourceUsed:      naSnap.LogSourceUsed,
+		ResolvedLogPath:    naSnap.ResolvedLogPath,
+		LinesScanned:       naSnap.LinesScanned,
+		WindowRequests:     naSnap.WindowRequests,
+		Window4xx:          naSnap.Window4xx,
+		Window5xx:          naSnap.Window5xx,
+		Window429:          naSnap.Window429,
+		WindowAttackHits:   naSnap.WindowAttackHits,
+		WindowLoginFail:    naSnap.WindowLoginFail,
+		WindowAPIKeyFail:   naSnap.WindowAPIKeyFail,
+		WindowScanHits:     naSnap.WindowScanHits,
+		WindowPortAttempts: naSnap.WindowPortAttempts,
+		TopAttackers:       naSnap.TopAttackers,
+		TopTargets:         naSnap.TopTargets,
+		SensitivePorts:     naSnap.SensitivePorts,
+		NewAPIBusiness:     naSnap.Business,
+		LoadSheddingActive: naSnap.LoadSheddingActive,
+		LoadSheddingReason: naSnap.LoadSheddingReason,
+		HostCPUPercent:     hostCPU,
+	}
+	if sshErr != nil {
+		snap.Error = sshErr.Error()
+	}
+
+	// Convert NewAPI specialist events into unified BusinessSecurityEvents
+	var events []vault.BusinessSecurityEvent
+	for _, ev := range naEvents {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|%s", asset.ID, ev.RuleKind),
+			Scope:            "business",
+			Layer:            "cross_layer",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         mapNewAPICategory(ev.Category),
+			RuleKind:         ev.RuleKind,
+			RuleName:         ev.RuleName,
+			Severity:         ev.Severity,
+			Status:           ev.Status,
+			Title:            ev.Title,
+			Summary:          ev.Summary,
+			MetricText:       ev.MetricText,
+			ThresholdText:    ev.ThresholdText,
+			DataSource:       ev.DataSource,
+			SourceIPs:        ev.SourceIPs,
+			TargetPaths:      ev.TargetPaths,
+			TargetPorts:      ev.TargetPorts,
+			HitCount:         ev.HitCount,
+			EvidenceSamples:  ev.EvidenceSamples,
+			FirstSeenAt:      ev.FirstSeenAt,
+			LastSeenAt:       ev.LastSeenAt,
+		})
+	}
+
+	// 5. Layer additional defense-in-depth findings (SAN cross-group, CDN origin direct bypass, Weak TLS, HTTP 80, Active mutation)
+	if len(bizSite.CertSANCrossGroup) > 0 {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|biz_cert_san_cross_group", asset.ID),
+			Scope:            "business",
+			Layer:            "outside_in",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         "anti_osint",
+			RuleKind:         "biz_cert_san_cross_group",
+			RuleName:         "TLS 证书 SAN 跨敏感度分组混签",
+			Severity:         vault.SeverityWarning,
+			Status:           vault.AlertStatusFiring,
+			Title:            "NewAPI 业务证书 SAN 跨敏感度分组混签",
+			Summary:          strings.Join(bizSite.CertSANCrossGroup, "；"),
+			DataSource:       "site_probe",
+			ChokePoint:       "为核心生产 NewAPI 与边缘站/管理面拆分独立证书",
+			HitCount:         1,
+			EvidenceSamples:  bizSite.CertSANCrossGroup,
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		})
+	}
+	if bizSite.OriginDirect != nil && bizSite.OriginDirect.DirectBypass {
+		events = append(events, vault.BusinessSecurityEvent{
+			DedupKey:         fmt.Sprintf("biz|%s|biz_cdn_origin_bypass", asset.ID),
+			Scope:            "business",
+			Layer:            "outside_in",
+			AssetID:          asset.ID,
+			AssetName:        asset.Name,
+			AssetKind:        vault.BusinessKindNewAPI,
+			SensitivityGroup: asset.SensitivityGroup,
+			ServerID:         asset.ServerID,
+			ServerName:       primarySrv.Name,
+			Category:         "anti_osint",
+			RuleKind:         "biz_cdn_origin_bypass",
+			RuleName:         "CDN/WAF 源站 IP 可携带 Host 头直连绕过",
+			Severity:         vault.SeverityCritical,
+			Status:           vault.AlertStatusFiring,
+			Title:            "NewAPI 源站可绕过 CDN/WAF 直连",
+			Summary:          bizSite.OriginDirect.Detail,
+			DataSource:       "origin_direct_probe",
+			ChokePoint:       "源站仅放行 CDN 回源网段或开启 Authenticated Origin Pulls",
+			HitCount:         1,
+			EvidenceSamples:  []string{bizSite.OriginDirect.Detail},
+			FirstSeenAt:      now,
+			LastSeenAt:       now,
+		})
+		snap.DefenseScore = max(0, snap.DefenseScore-25)
+	}
+	if includeActiveMutation && asset.SiteURL != "" {
+		muts := RunActiveMutationProbes(ctx, s.httpClient, asset, allowedHosts, cfg, s.limiter)
+		t := now
+		snap.ActiveProbeAt = &t
+		snap.GatewayAudit = &vault.GatewayAuditResult{
+			Checked:               true,
+			ProxyType:             asset.ReverseProxyType,
+			ActiveMutationResults: muts,
+		}
+		if hasAnyMutationBypass(muts) {
+			var samples []string
+			for _, m := range muts {
+				if m.Bypassed {
+					samples = append(samples, m.Detail)
+				}
+			}
+			events = append(events, vault.BusinessSecurityEvent{
+				DedupKey:         fmt.Sprintf("biz|%s|biz_gateway_bypass_risk", asset.ID),
+				Scope:            "business",
+				Layer:            "outside_in",
+				AssetID:          asset.ID,
+				AssetName:        asset.Name,
+				AssetKind:        vault.BusinessKindNewAPI,
+				SensitivityGroup: asset.SensitivityGroup,
+				ServerID:         asset.ServerID,
+				ServerName:       primarySrv.Name,
+				Category:         "gateway_tls",
+				RuleKind:         "biz_gateway_bypass_risk",
+				RuleName:         "Web 网关解析绕过 / 敏感路径暴露",
+				Severity:         vault.SeverityCritical,
+				Status:           vault.AlertStatusFiring,
+				Title:            "主动变异探测发现网关拦截绕过或敏感路径泄露",
+				Summary:          strings.Join(samples[:min(3, len(samples))], "；"),
+				DataSource:       "active_mutation_probe",
+				ChokePoint:       "在反代补齐大小写/双斜杠归一化严格拦截与 .git/.env 阻断",
+				HitCount:         len(samples),
+				EvidenceSamples:  samples,
+				FirstSeenAt:      now,
+				LastSeenAt:       now,
+			})
+			snap.DefenseScore = max(0, snap.DefenseScore-25)
+		}
+	}
+
+	pt := &vault.BusinessSamplePoint{
+		Timestamp:     now,
+		SiteOK:        !bizSite.Configured || (bizSite.Reachable && bizSite.APIStatusOK),
+		RuntimeOK:     snap.Container.Running,
+		SiteLatencyMs: bizSite.LatencyMs,
+		LoopLatencyMs: snap.Loopback.LatencyMs,
+		Requests:      snap.WindowRequests,
+		AttackHits:    snap.WindowAttackHits,
+		Status4xx:     snap.Window4xx,
+		Status5xx:     snap.Window5xx,
+		Status429:     snap.Window429,
+		PortAttempts:  snap.WindowPortAttempts,
+		ThreatScore:   snap.ThreatScore,
+		DefenseScore:  snap.DefenseScore,
+	}
+
+	statefulNewAPIRules := map[string]bool{
+		"newapi_container_down":       true,
+		"newapi_container_restarting": true,
+		"newapi_container_resource":   true,
+		"newapi_site_down":            true,
+		"newapi_site_slow":            true,
+		"newapi_tls_expiring":         true,
+		"newapi_port_public_exposure": true,
+		"biz_cert_san_cross_group":    true,
+		"biz_cdn_origin_bypass":       true,
+		"biz_gateway_bypass_risk":     true,
+	}
+	triggered, resolved, _ := s.store.RecordBusinessAssetSweep(snap, pt, nextCursor, events, statefulNewAPIRules)
+	s.dispatchAlerts(cfg, triggered, resolved)
+	return snap, nil
+}
+
+func mapNewAPICategory(cat string) string {
+	switch cat {
+	case "container_health", "site_availability":
+		return "availability"
+	case "sensitive_port_probe":
+		return "network_boundary"
+	case "business_anomaly":
+		return "newapi_business"
+	default:
+		return "ioc_attack"
+	}
+}
+
+func (s *Service) markAssetPolled(assetID string, now time.Time, posture, active bool) {
+	s.mu.Lock()
+	s.lastPolledAsset[assetID] = now
+	if posture {
+		s.lastPostureAsset[assetID] = now
+	}
+	if active {
+		s.lastActiveAsset[assetID] = now
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) recomputeAndDispatchAttackChains() []vault.AttackChainFinding {
+	if s.store == nil || !s.store.IsReady() {
+		return nil
+	}
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return nil
+	}
+	servers, _ := s.store.ListServers()
+	rt := s.store.GetBusinessRuntimeState()
+	now := time.Now().UTC()
+	chains, chainEvents := SynthesizeAttackChains(servers, cfg.Assets, rt.HostSnapshots, rt.AssetSnapshots, now)
+
+	// Check if attack_chain rule is enabled
+	chainEnabled := true
+	for _, r := range cfg.Rules {
+		if r.Kind == "biz_attack_chain_detected" {
+			chainEnabled = r.Enabled
+			break
+		}
+	}
+	if !chainEnabled {
+		chainEvents = nil
+	}
+
+	triggered, resolved, _ := s.store.RecordAttackChains(chains, chainEvents, now)
+	s.dispatchAlerts(cfg, triggered, resolved)
+	return chains
+}
+
+func (s *Service) dispatchAlerts(cfg vault.BusinessSettings, triggered, resolved []vault.MonitorAlert) {
+	if s.monitor == nil || (len(triggered) == 0 && len(resolved) == 0) {
+		return
+	}
+	s.monitor.DispatchExternalAlerts(
+		triggered,
+		resolved,
+		cfg.CustomWebhookURL,
+		cfg.ReuseMonitorWebhook,
+		cfg.ReuseAIPatrolWebhook,
+		cfg.NotifyWebhook,
+		cfg.NotifyQQBot,
+	)
+}
+
+// BuildOverview compiles the complete unified Business Monitor dashboard response.
+func (s *Service) BuildOverview() (*OverviewResponse, error) {
+	if s.store == nil || !s.store.IsReady() {
+		return nil, vault.ErrVaultNotInit
+	}
+	cfgView, err := s.store.GetBusinessSettingsView()
+	if err != nil {
+		return nil, err
+	}
+	servers, _ := s.store.ListServers()
+	srvByID := make(map[string]vault.ServerView, len(servers))
+	for _, srv := range servers {
+		srvByID[srv.ID] = srv
+	}
+	rt := s.store.GetBusinessRuntimeState()
+
+	kpi := OverviewKPI{
+		TotalAssets:        len(cfgView.Assets),
+		UndiscoveredCount:  len(rt.Discoveries),
+		AttackChainCount:   len(rt.AttackChains),
+	}
+	for _, ch := range rt.AttackChains {
+		if ch.Severity == vault.SeverityCritical {
+			kpi.CriticalChainCount++
+		}
+	}
+
+	attackerAgg := make(map[string]*vault.NewAPIAttackerStat)
+	cards := make([]AssetCardItem, 0, len(cfgView.Assets))
+	scoreSum := 0
+	scoreCnt := 0
+
+	for _, av := range cfgView.Assets {
+		if av.Enabled {
+			kpi.EnabledAssets++
+		}
+		srv := srvByID[av.ServerID]
+		snap := rt.AssetSnapshots[av.ID]
+		series := rt.HistoryByAsset[av.ID]
+		spark := series
+		if len(spark) > 36 {
+			spark = slices.Clone(spark[len(spark)-36:])
+		} else {
+			spark = slices.Clone(spark)
+		}
+
+		if snap != nil {
+			scoreSum += snap.DefenseScore
+			scoreCnt++
+			kpi.WindowRequests += snap.WindowRequests
+			kpi.WindowAttackHits += snap.WindowAttackHits
+			if snap.FaultDomain == vault.BusinessFaultHealthy && snap.ThreatLevel != vault.BusinessThreatCritical && snap.ThreatLevel != vault.BusinessThreatUnderAttack {
+				kpi.HealthyAssets++
+			} else {
+				kpi.AbnormalAssets++
+			}
+			if snap.Site.TLSEnabled && snap.Site.TLSExpiryAt != nil && (!snap.Site.TLSValid || snap.Site.TLSDaysLeft <= 14) {
+				kpi.ExpiringTLSCount++
+			}
+			for _, a := range snap.TopAttackers {
+				cur, exists := attackerAgg[a.IP]
+				if !exists {
+					cp := a
+					cp.TopRules = slices.Clone(a.TopRules)
+					cp.SamplePaths = slices.Clone(a.SamplePaths)
+					attackerAgg[a.IP] = &cp
+				} else {
+					cur.TotalHits += a.TotalHits
+					cur.AttackHits += a.AttackHits
+					cur.LoginFails += a.LoginFails
+					cur.APIKeyFails += a.APIKeyFails
+					cur.ScanHits += a.ScanHits
+					cur.PortAttempts += a.PortAttempts
+					cur.RateLimited429 += a.RateLimited429
+					if a.LastSeenAt.After(cur.LastSeenAt) {
+						cur.LastSeenAt = a.LastSeenAt
+					}
+					if a.MaxSeverity == vault.SeverityCritical {
+						cur.MaxSeverity = vault.SeverityCritical
+					}
+				}
+			}
+		}
+
+		cards = append(cards, AssetCardItem{
+			Asset:      av,
+			ServerName: srv.Name,
+			ServerHost: srv.Host,
+			Snapshot:   snap,
+			Sparkline:  spark,
+		})
+	}
+
+	hostSnaps := make([]vault.HostDefenseSnapshot, 0, len(rt.HostSnapshots))
+	for _, hs := range rt.HostSnapshots {
+		if hs == nil {
+			continue
+		}
+		hostSnaps = append(hostSnaps, *hs)
+		if hs.Reachable {
+			kpi.AuditedHosts++
+			scoreSum += hs.DefenseScore
+			scoreCnt++
+			kpi.HostRedlineFindings += hs.ActiveIssueCount
+		}
+	}
+	sort.Slice(hostSnaps, func(i, j int) bool {
+		if hostSnaps[i].DefenseScore != hostSnaps[j].DefenseScore {
+			return hostSnaps[i].DefenseScore < hostSnaps[j].DefenseScore
+		}
+		return hostSnaps[i].ServerName < hostSnaps[j].ServerName
+	})
+
+	if scoreCnt > 0 {
+		kpi.AvgDefenseScore = scoreSum / scoreCnt
+	} else {
+		kpi.AvgDefenseScore = 100
+	}
+
+	for _, ev := range rt.Events {
+		if ev.Status != vault.AlertStatusResolved {
+			kpi.ActiveEvents++
+			if ev.Severity == vault.SeverityCritical {
+				kpi.CriticalEvents++
+			}
+		}
+	}
+
+	topAttackers := make([]vault.NewAPIAttackerStat, 0, len(attackerAgg))
+	for _, a := range attackerAgg {
+		topAttackers = append(topAttackers, *a)
+	}
+	sort.Slice(topAttackers, func(i, j int) bool {
+		if topAttackers[i].MaxSeverity != topAttackers[j].MaxSeverity {
+			return topAttackers[i].MaxSeverity == vault.SeverityCritical
+		}
+		return topAttackers[i].AttackHits > topAttackers[j].AttackHits
+	})
+	kpi.UniqueAttackerIPs = len(topAttackers)
+	if len(topAttackers) > 20 {
+		topAttackers = topAttackers[:20]
+	}
+
+	return &OverviewResponse{
+		Runtime:       s.RuntimeStatus(),
+		Settings:      cfgView,
+		KPI:           kpi,
+		Discoveries:   rt.Discoveries,
+		AttackChains:  rt.AttackChains,
+		Assets:        cards,
+		HostSnapshots: hostSnaps,
+		Events:        rt.Events,
+		TopAttackers:  topAttackers,
+	}, nil
+}
+
+// BuildAssetDetail returns deep telemetry, historical trend series, host defense context, and events for one asset.
+func (s *Service) BuildAssetDetail(assetID string) (*AssetDetailResponse, error) {
+	if s.store == nil || !s.store.IsReady() {
+		return nil, vault.ErrVaultNotInit
+	}
+	cfgView, err := s.store.GetBusinessSettingsView()
+	if err != nil {
+		return nil, err
+	}
+	var target *vault.BusinessAssetView
+	for i := range cfgView.Assets {
+		if cfgView.Assets[i].ID == assetID {
+			cp := cfgView.Assets[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return nil, vault.ErrNotFound
+	}
+
+	servers, _ := s.store.ListServers()
+	var srvName, srvHost string
+	for _, sv := range servers {
+		if sv.ID == target.ServerID {
+			srvName = sv.Name
+			srvHost = sv.Host
+			break
+		}
+	}
+
+	rt := s.store.GetBusinessRuntimeState()
+	assetEvents := make([]vault.BusinessSecurityEvent, 0)
+	for _, ev := range rt.Events {
+		if ev.AssetID == assetID || (target.ServerID != "" && ev.Scope == "host" && ev.ServerID == target.ServerID) {
+			assetEvents = append(assetEvents, ev)
+		}
+	}
+	assetChains := make([]vault.AttackChainFinding, 0)
+	for _, ch := range rt.AttackChains {
+		if slices.Contains(ch.AssetIDs, assetID) || (target.ServerID != "" && slices.Contains(ch.ServerIDs, target.ServerID)) {
+			assetChains = append(assetChains, ch)
+		}
+	}
+	series := rt.HistoryByAsset[assetID]
+	if series == nil {
+		series = []vault.BusinessSamplePoint{}
+	}
+
+	var hostSnap *vault.HostDefenseSnapshot
+	if target.ServerID != "" {
+		hostSnap = rt.HostSnapshots[target.ServerID]
+	}
+
+	return &AssetDetailResponse{
+		Asset:        *target,
+		ServerName:   srvName,
+		ServerHost:   srvHost,
+		Snapshot:     rt.AssetSnapshots[assetID],
+		HostSnapshot: hostSnap,
+		Series:       series,
+		Events:       assetEvents,
+		AttackChains: assetChains,
+	}, nil
+}
+
+// TestWebhook sends a synthetic Business Security Monitor test notification across configured webhook targets.
+func (s *Service) TestWebhook(ctx context.Context, customWebhookURL string, reuseMonitor, reuseAIPatrol bool, clientIP string) error {
+	if s.monitor == nil {
+		return errors.New("监控通知引擎未初始化")
+	}
+	urlToUse := strings.TrimSpace(customWebhookURL)
+	if urlToUse == "" && s.store != nil {
+		if cfg, err := s.store.GetBusinessSettings(); err == nil {
+			urlToUse = cfg.CustomWebhookURL
+		}
+	}
+	return s.monitor.TestNewAPIWebhook(ctx, urlToUse, reuseMonitor, reuseAIPatrol, clientIP)
+}
