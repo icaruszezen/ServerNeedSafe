@@ -1293,12 +1293,21 @@ func (s *Store) reconcileBusinessEventsLocked(
 				ex.ThresholdText = ev.ThresholdText
 				ex.ChokePoint = ev.ChokePoint
 				ex.RemediationHint = ev.RemediationHint
-				ex.SourceIPs = mergeUniqueStringsCapped(ex.SourceIPs, ev.SourceIPs, 30)
-				ex.TargetPaths = mergeUniqueStringsCapped(ex.TargetPaths, ev.TargetPaths, 20)
-				ex.TargetPorts = mergeUniqueInts(ex.TargetPorts, ev.TargetPorts, 20)
-				ex.EvidenceSamples = mergeUniqueStringsCapped(ex.EvidenceSamples, ev.EvidenceSamples, 8)
-				if severityRank(ev.Severity) > severityRank(ex.Severity) {
+				isStatefulRefresh := statefulResolveKinds[ev.RuleKind] || scope == "host" || scope == "attack_chain" || scope == "backup" || scope == "ct"
+				if isStatefulRefresh {
+					ex.SourceIPs = slices.Clone(ev.SourceIPs)
+					ex.TargetPaths = slices.Clone(ev.TargetPaths)
+					ex.TargetPorts = slices.Clone(ev.TargetPorts)
+					ex.EvidenceSamples = slices.Clone(ev.EvidenceSamples)
 					ex.Severity = ev.Severity
+				} else {
+					ex.SourceIPs = mergeUniqueStringsCapped(ex.SourceIPs, ev.SourceIPs, 30)
+					ex.TargetPaths = mergeUniqueStringsCapped(ex.TargetPaths, ev.TargetPaths, 20)
+					ex.TargetPorts = mergeUniqueInts(ex.TargetPorts, ev.TargetPorts, 20)
+					ex.EvidenceSamples = mergeUniqueStringsCapped(ex.EvidenceSamples, ev.EvidenceSamples, 8)
+					if severityRank(ev.Severity) > severityRank(ex.Severity) {
+						ex.Severity = ev.Severity
+					}
 				}
 				if prevSev != SeverityCritical && ex.Severity == SeverityCritical {
 					triggered = append(triggered, businessSecurityEventToMonitorAlert(*ex, hostAddr))
@@ -1376,7 +1385,8 @@ func (s *Store) reconcileBusinessEventsLocked(
 					ex.Detail = al.Detail
 					ex.MetricText = al.MetricText
 					ex.ThresholdText = al.ThresholdText
-					if severityRank(al.Severity) > severityRank(ex.Severity) {
+					isStatefulRefresh := statefulResolveKinds[al.RuleKind] || scope == "host" || scope == "attack_chain" || scope == "backup" || scope == "ct"
+					if isStatefulRefresh || severityRank(al.Severity) > severityRank(ex.Severity) {
 						ex.Severity = al.Severity
 					}
 					monChanged = true

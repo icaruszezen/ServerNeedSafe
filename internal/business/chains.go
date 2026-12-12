@@ -380,7 +380,7 @@ func SynthesizeAttackChains(
 		var bypassedDBs []string
 		var ports []int
 		for _, nb := range hsnap.NetworkBoundary {
-			hrInfo, isHigh := highRiskInternalPorts[nb.Port]
+			hrInfo, isHigh := highRiskInternalPortInfo(nb.Port, nb.Process)
 			treatAsHigh := isHigh && !(nb.ExpectedAllowed && hrInfo.category == "tunnel")
 			if nb.BypassFirewall && (treatAsHigh || (nb.PublicReachable == "open" && !nb.ExpectedAllowed)) {
 				if !slices.Contains(ports, nb.Port) {

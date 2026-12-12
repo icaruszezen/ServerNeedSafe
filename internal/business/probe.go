@@ -238,18 +238,30 @@ func randomProbeSNI() string {
 	return "sns-probe-" + hex.EncodeToString(b[:]) + ".invalid"
 }
 
-func isPublicOrRoutableHost(host string) bool {
+var cgnatIPPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// isPrivateOrLocalHost reports whether host is an RFC1918 private IP, Tailscale/CGNAT IP (100.64.0.0/10),
+// IPv6 ULA (fc00::/7), loopback, link-local, unspecified, or local mDNS hostname.
+func isPrivateOrLocalHost(host string) bool {
 	h := strings.Trim(strings.TrimSpace(host), "[]")
-	if h == "" || strings.EqualFold(h, "localhost") {
-		return false
+	if h == "" || strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".local") {
+		return true
+	}
+	if idx := strings.IndexByte(h, '%'); idx > 0 {
+		h = h[:idx]
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
-			return false
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsUnspecified() || addr.IsPrivate() || cgnatIPPrefix.Contains(addr) {
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func isPublicOrRoutableHost(host string) bool {
+	return !isPrivateOrLocalHost(host)
 }
 
 // ProbeBlackhole443 verifies Pillar 1: connecting to <targetIP>:443 with NO SNI and with a RANDOM SNI
@@ -431,7 +443,8 @@ func probeBlackhole443ViaSSH(
 		urlHost = "[" + safeIP + "]"
 	}
 	randSNI := randomProbeSNI()
-	script := fmt.Sprintf(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	script := fmt.Sprintf(`[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 IP='%s'
 CONN_HOST='%s'
 URL_HOST='%s'
@@ -579,6 +592,29 @@ func ProbePublicTCPPorts(
 	probeServerName string,
 	limiter *targetRateLimiter,
 ) (map[int]string, string) {
+	return ProbePublicTCPPortsWithKnownOpen(ctx, targetIP, ports, nil, allowedHosts, cfg, runner, probeServerName, limiter)
+}
+
+var tcpProbeDialContext = func(ctx context.Context, timeout time.Duration, addr string) (net.Conn, error) {
+	d := &net.Dialer{Timeout: timeout}
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+// ProbePublicTCPPortsWithKnownOpen performs bounded Outside-In TCP reachability checks and,
+// when probing from the local vantage without an external ProbeServerID, runs a transparent-proxy
+// sentinel check against two unused high ports (excluded from knownListeningPorts) so local
+// TUN/TPROXY routers (e.g. OpenClash) that fake SYN-ACK handshakes never trigger false "open" alerts.
+func ProbePublicTCPPortsWithKnownOpen(
+	ctx context.Context,
+	targetIP string,
+	ports []int,
+	knownListeningPorts map[int]bool,
+	allowedHosts map[string]bool,
+	cfg vault.BusinessSettings,
+	runner ScriptRunner,
+	probeServerName string,
+	limiter *targetRateLimiter,
+) (map[int]string, string) {
 	out := make(map[int]string, len(ports))
 	ip := strings.Trim(strings.TrimSpace(targetIP), "[]")
 	if ip == "" || len(ports) == 0 || !isAllowedProbeHost(ip, allowedHosts) {
@@ -600,6 +636,7 @@ func ProbePublicTCPPorts(
 		}
 	}
 
+	anyOpen := false
 	for _, port := range checkedPorts {
 		if port <= 0 || port > 65535 {
 			continue
@@ -608,16 +645,71 @@ func ProbePublicTCPPorts(
 			out[port] = "unchecked"
 			continue
 		}
-		d := &net.Dialer{Timeout: 2500 * time.Millisecond}
-		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+		conn, err := tcpProbeDialContext(ctx, 2500*time.Millisecond, net.JoinHostPort(ip, strconv.Itoa(port)))
 		if err == nil {
-			_ = conn.Close()
+			if conn != nil {
+				_ = conn.Close()
+			}
 			out[port] = "open"
+			anyOpen = true
 		} else {
 			out[port] = "closed"
 		}
 	}
+	if anyOpen && detectLocalTransparentProxyInterference(ctx, ip, checkedPorts, knownListeningPorts) {
+		for _, port := range checkedPorts {
+			if port > 0 && port <= 65535 {
+				out[port] = "unchecked"
+			}
+		}
+		return out, "local:proxy_interference"
+	}
 	return out, "local"
+}
+
+var transparentProxySentinelCandidates = []int{59997, 61997, 62997, 63997, 58997, 57997}
+
+func pickSentinelPorts(checkedPorts []int, knownListeningPorts map[int]bool, count int) []int {
+	used := make(map[int]bool, len(checkedPorts)+len(knownListeningPorts))
+	for _, p := range checkedPorts {
+		used[p] = true
+	}
+	for p := range knownListeningPorts {
+		used[p] = true
+	}
+	var picked []int
+	for _, cand := range transparentProxySentinelCandidates {
+		if !used[cand] {
+			picked = append(picked, cand)
+			if len(picked) >= count {
+				break
+			}
+		}
+	}
+	return picked
+}
+
+// detectLocalTransparentProxyInterference probes two high unused sentinel ports on the same target IP.
+// Transparent TCP proxies (e.g. OpenClash/Clash TUN/TPROXY) locally complete the 3-way handshake on
+// EVERY destination port before dialing upstream, causing both non-listening sentinel ports to succeed.
+func detectLocalTransparentProxyInterference(ctx context.Context, ip string, checkedPorts []int, knownListeningPorts map[int]bool) bool {
+	if addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(ip), "[]")); err == nil && addr.Unmap().IsLoopback() {
+		return false
+	}
+	sentinels := pickSentinelPorts(checkedPorts, knownListeningPorts, 2)
+	if len(sentinels) < 2 {
+		return false
+	}
+	for _, sp := range sentinels {
+		conn, err := tcpProbeDialContext(ctx, 1200*time.Millisecond, net.JoinHostPort(ip, strconv.Itoa(sp)))
+		if err != nil {
+			return false
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
+	return true
 }
 
 func probePublicPortsViaSSH(
@@ -640,7 +732,8 @@ func probePublicPortsViaSSH(
 	if len(pStrs) == 0 {
 		return nil, false
 	}
-	script := fmt.Sprintf(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	script := fmt.Sprintf(`[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 IP='%s'
 echo "===SNS_PORT_PROBE==="
 for p in %s; do

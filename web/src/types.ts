@@ -2736,7 +2736,7 @@ export interface NetworkBoundaryEntry {
   service_label?: string;
   listening: boolean;
   firewall_backend?: string;
-  firewall_allows: 'allow' | 'deny' | 'unknown' | string;
+  firewall_allows: 'allow' | 'restricted' | 'deny' | 'unknown' | string;
   docker_nat_exposed: boolean;
   docker_container?: string;
   public_reachable: 'open' | 'closed' | 'unchecked' | string;
@@ -2865,6 +2865,7 @@ export interface HostDefenseSnapshot {
   collected_at: string;
   duration_ms: number;
   reachable: boolean;
+  is_private_host?: boolean;
   skipped_heavy?: boolean;
   defense_score: number;
   risk_level: BusinessThreatLevel;

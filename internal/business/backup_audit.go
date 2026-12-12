@@ -43,7 +43,8 @@ func BuildBackupAuditScript(target vault.BusinessBackupTarget) string {
 	dbCtr := sanitizeShellArg(target.DBContainerName)
 
 	var b strings.Builder
-	b.WriteString(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	b.WriteString(`[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SNS_OS=$(uname -s 2>/dev/null || echo Linux)
 SNS_TO_MODE=0
 if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then

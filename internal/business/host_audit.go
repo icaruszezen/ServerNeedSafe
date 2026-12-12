@@ -41,12 +41,138 @@ var (
 	ssProcPIDRe      = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
 	netstatProcPIDRe = regexp.MustCompile(`^(\d+)/([^\s/]+)`)
 	dockerPortRe     = regexp.MustCompile(`(?:0\.0\.0\.0|\[::\]|::|\*):(\d+)->(\d+)/(tcp|udp)`)
-	ufwPortRe        = regexp.MustCompile(`(?i)^(\d+)(?::(\d+))?(?:/(tcp|udp))?(?:\s+\(v6\))?\s+(?:ALLOW|LIMIT)(?:\s+IN)?\s+(Anywhere|0\.0\.0\.0/0|::/0)`)
-	ufwNamedRe       = regexp.MustCompile(`(?i)^(OpenSSH|SSH|HTTP|HTTPS|Nginx\s+Full|Nginx\s+HTTP|Nginx\s+HTTPS|Apache\s+Full|Apache\s+Secure|Apache)(?:\s+\(v6\))?\s+(?:ALLOW|LIMIT)(?:\s+IN)?\s+(Anywhere|0\.0\.0\.0/0|::/0)`)
+	ufwRuleSplitRe   = regexp.MustCompile(`(?i)^(.+?)\s+(ALLOW|LIMIT)(?:\s+(IN|OUT|FWD))?\s+(.+)$`)
+	ufwPortTokRe     = regexp.MustCompile(`(?i)^(\d+)(?::(\d+))?(?:/(tcp|udp))?$`)
+	ufwOnIfaceRe     = regexp.MustCompile(`(?i)\s+on\s+([^\s]+)`)
 	nftDportSingleRe = regexp.MustCompile(`\bdport\s+(\d+)(?:-(\d+))?\b`)
 	nftDportSetRe    = regexp.MustCompile(`\bdport\s*\{\s*([^}]+)\}`)
 	semverTokenRe    = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?(?:p\d+|[a-z])?(?:-[a-zA-Z0-9.+~]+)?)`)
 )
+
+func highRiskInternalPortInfo(port int, proc string) (struct {
+	label    string
+	category string
+}, bool) {
+	info, ok := highRiskInternalPorts[port]
+	if !ok {
+		return info, false
+	}
+	// Port 9090 is commonly used by local proxy controllers (e.g. Clash/Mihomo) or Cockpit;
+	// only classify :9090 as Prometheus/Metrics when process is unknown or matches a metrics daemon.
+	if port == 9090 {
+		low := strings.ToLower(strings.TrimSpace(proc))
+		if low != "" &&
+			!strings.Contains(low, "prom") &&
+			!strings.Contains(low, "victoria") &&
+			!strings.Contains(low, "thanos") &&
+			!strings.Contains(low, "alertmanager") &&
+			!strings.Contains(low, "pushgateway") &&
+			!strings.Contains(low, "vmagent") &&
+			!strings.Contains(low, "metrics") {
+			return struct {
+				label    string
+				category string
+			}{}, false
+		}
+	}
+	return info, true
+}
+
+func isPrivateInterfaceName(iface string) bool {
+	tok := strings.ToLower(strings.Trim(strings.TrimSpace(iface), `"'`))
+	if tok == "" {
+		return false
+	}
+	for _, privPfx := range []string{"lo", "docker", "tailscale", "wg", "tun", "br-", "veth", "cni", "podman", "virbr"} {
+		if tok == privPfx || strings.HasPrefix(tok, privPfx) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseUFWRule parses one `ufw status` rule line and returns affected ports plus scope:
+//   - "allow"      : unrestricted public ingress (Anywhere / 0.0.0.0/0 / ::/0 without private iface)
+//   - "restricted" : source-IP/CIDR restricted or scoped to a private/VPN interface (e.g. tailscale0)
+//   - ""           : non-ingress (OUT/FWD), DENY/REJECT, or unparseable
+func parseUFWRule(rule string) ([]int, string) {
+	line := strings.TrimSpace(rule)
+	if idx := strings.IndexByte(line, '#'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	m := ufwRuleSplitRe.FindStringSubmatch(line)
+	if len(m) != 5 {
+		return nil, ""
+	}
+	toPart := strings.TrimSpace(m[1])
+	dir := strings.ToUpper(strings.TrimSpace(m[3]))
+	fromPart := strings.TrimSpace(m[4])
+	if dir == "OUT" || dir == "FWD" {
+		return nil, ""
+	}
+
+	var privIface bool
+	if im := ufwOnIfaceRe.FindStringSubmatch(toPart); len(im) == 2 {
+		if isPrivateInterfaceName(im[1]) {
+			privIface = true
+		}
+		toPart = strings.TrimSpace(ufwOnIfaceRe.ReplaceAllString(toPart, ""))
+	}
+	if im := ufwOnIfaceRe.FindStringSubmatch(fromPart); len(im) == 2 {
+		if isPrivateInterfaceName(im[1]) {
+			privIface = true
+		}
+		fromPart = strings.TrimSpace(ufwOnIfaceRe.ReplaceAllString(fromPart, ""))
+	}
+
+	stripV6 := func(s string) string {
+		s = strings.TrimSpace(s)
+		if strings.HasSuffix(strings.ToLower(s), "(v6)") {
+			s = strings.TrimSpace(s[:len(s)-4])
+		}
+		return s
+	}
+	toClean := stripV6(toPart)
+	fromClean := strings.ToLower(stripV6(fromPart))
+
+	var ports []int
+	if pm := ufwPortTokRe.FindStringSubmatch(toClean); len(pm) >= 2 {
+		p1, _ := strconv.Atoi(pm[1])
+		p2 := p1
+		if pm[2] != "" {
+			p2, _ = strconv.Atoi(pm[2])
+		}
+		if p1 > 0 && p1 <= 65535 {
+			if p2 >= p1 && p2 <= 65535 && p2-p1 <= 100 {
+				for p := p1; p <= p2; p++ {
+					ports = append(ports, p)
+				}
+			} else {
+				ports = append(ports, p1)
+			}
+		}
+	} else {
+		switch strings.ToLower(strings.Join(strings.Fields(toClean), " ")) {
+		case "openssh", "ssh":
+			ports = []int{22}
+		case "http", "nginx http", "apache":
+			ports = []int{80}
+		case "https", "nginx https", "apache secure":
+			ports = []int{443}
+		case "nginx full", "apache full":
+			ports = []int{80, 443}
+		}
+	}
+	if len(ports) == 0 {
+		return nil, ""
+	}
+
+	isSourceAny := fromClean == "anywhere" || fromClean == "0.0.0.0/0" || fromClean == "::/0"
+	if !isSourceAny || privIface {
+		return ports, "restricted"
+	}
+	return ports, "allow"
+}
 
 // BuildHostDefenseScript constructs a single-pass, strictly read-only, low-priority POSIX shell script
 // collecting Pillar 2 (ss + firewall + Docker NAT), Pillar 5 (local listeners), Pillar 6 (FRP/Tailscale/ip_forward),
@@ -64,7 +190,8 @@ func BuildHostDefenseScript(webRoots []string, skipHeavy bool) string {
 	}
 
 	var b strings.Builder
-	b.WriteString(`export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	b.WriteString(`[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SNS_OS=$(uname -s 2>/dev/null || echo Linux)
 SNS_TO_MODE=0
 if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then
@@ -94,7 +221,21 @@ sns_low() {
   fi
 }
 echo "===BIZ_HOST:LISTEN==="
-if command -v ss >/dev/null 2>&1; then
+if [ "$SNS_OS" = "Darwin" ]; then
+  if command -v lsof >/dev/null 2>&1; then
+    sns_low 4 lsof -nP -iTCP -sTCP:LISTEN | awk 'NR>1 {
+      cmd=$1; pid=$2; ep=$(NF-1);
+      if ($(NF) != "(LISTEN)") ep=$NF;
+      sub(/^.*\//, "", cmd); gsub(/"/, "", cmd);
+      if (match(ep, /:[0-9]+$/)) {
+        host = substr(ep, 1, RSTART-1);
+        port = substr(ep, RSTART+1);
+        if (host == "*") host = "0.0.0.0";
+        printf "LP=tcp|%s:%s|%s/%s\n", host, port, pid, cmd;
+      }
+    }' | head -n 160
+  fi
+elif command -v ss >/dev/null 2>&1; then
   sns_low 4 ss -tulnpH | awk '{print "LP=" $1 "|" $5 "|" $7}' | head -n 160
 elif command -v netstat >/dev/null 2>&1; then
   sns_low 4 netstat -tulnp | awk 'NR>2 {proc=$7; if(proc=="" && $6 ~ /^[0-9]+\//) proc=$6; print "LP=" $1 "|" $4 "|" proc}' | head -n 160
@@ -162,6 +303,35 @@ echo "===BIZ_HOST:PRIV_INV==="
 if [ "$SNS_OS" != "Darwin" ] && [ -d /proc ]; then
   HOST_ROOT_ID=$(stat -L -c '%d:%i' /proc/1/root 2>/dev/null || true)
   HOST_PID_NS=$(readlink /proc/1/ns/pid 2>/dev/null || true)
+  sns_anc_blocked() {
+    _ap="$1"
+    case "$_ap" in /*) ;; *) return 1 ;; esac
+    _ad=$(dirname "$_ap")
+    while [ -n "$_ad" ] && [ "$_ad" != "/" ] && [ "$_ad" != "." ]; do
+      _ast=$(stat -L -c '%u|%g|%a' "$_ad" 2>/dev/null || true)
+      if [ -n "$_ast" ]; then
+        _au=${_ast%%|*}
+        _ar=${_ast#*|}
+        _ag=${_ar%%|*}
+        _am=${_ar#*|}
+        if [ "$_au" = "0" ]; then
+          case "$_am" in
+            *[1357]) _ox=1 ;;
+            *) _ox=0 ;;
+          esac
+          case "$_am" in
+            *[1357]?) _gx=1 ;;
+            *) _gx=0 ;;
+          esac
+          if [ "$_ox" = "0" ] && { [ "$_ag" = "0" ] || [ "$_gx" = "0" ]; }; then
+            return 0
+          fi
+        fi
+      fi
+      _ad=$(dirname "$_ad")
+    done
+    return 1
+  }
   sns_low 4 ps -eo pid=,ppid=,uid=,comm=,args= | awk '$3 == 0 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 != 2 && $2 != 2 {print $0}' | head -n 200 | while read -r pid ppid uid comm args; do
     [ -r "/proc/$pid/cmdline" ] || continue
     _cmd=$(head -c 256 "/proc/$pid/cmdline" 2>/dev/null | tr -d '\0' || true)
@@ -180,11 +350,15 @@ if [ "$SNS_OS" != "Darwin" ] && [ -d /proc ]; then
         ""|/proc|/proc/*|/sys|/sys/*|*" (deleted)"|/usr/bin/*|/usr/sbin/*|/bin/*|/sbin/*|/lib/*|/usr/lib/*|/usr/libexec/*) ;;
         /*)
           if [ -e "$exe" ]; then
-            st=$(stat -L -c '%U|%G|%a' "$exe" 2>/dev/null || true)
-            [ -n "$st" ] && printf "PI=exe|%s|%s|%s|%s\n" "$pid" "$comm" "$exe" "$st"
+            if ! sns_anc_blocked "$exe"; then
+              st=$(stat -L -c '%U|%G|%a' "$exe" 2>/dev/null || true)
+              [ -n "$st" ] && printf "PI=exe|%s|%s|%s|%s\n" "$pid" "$comm" "$exe" "$st"
+            fi
             pdir=$(dirname "$exe")
-            dst=$(stat -L -c '%U|%G|%a' "$pdir" 2>/dev/null || true)
-            [ -n "$dst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$pdir" "$dst"
+            if ! sns_anc_blocked "$pdir"; then
+              dst=$(stat -L -c '%U|%G|%a' "$pdir" 2>/dev/null || true)
+              [ -n "$dst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$pdir" "$dst"
+            fi
           fi
           ;;
       esac
@@ -192,18 +366,25 @@ if [ "$SNS_OS" != "Darwin" ] && [ -d /proc ]; then
     cfg=$(printf "%s\n" "$args" | awk '{for(i=1;i<=NF;i++){if(($i=="-c"||$i=="--config"||$i=="-f") && $(i+1) ~ /^\//){print $(i+1); exit} else if($i ~ /^--config=\//){sub(/^--config=/,"",$i); print $i; exit}}}')
     case "$cfg" in /proc|/proc/*|/sys|/sys/*) cfg="" ;; esac
     if [ -n "$cfg" ] && [ -e "$cfg" ]; then
-      cst=$(stat -L -c '%U|%G|%a' "$cfg" 2>/dev/null || true)
-      [ -n "$cst" ] && printf "PI=config|%s|%s|%s|%s\n" "$pid" "$comm" "$cfg" "$cst"
-      cdir=$(dirname "$cfg")
-      cdst=$(stat -L -c '%U|%G|%a' "$cdir" 2>/dev/null || true)
-      [ -n "$cdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$cdir" "$cdst"
       rcfg=$(readlink -f "$cfg" 2>/dev/null || true)
+      _cfg_blk=0
+      if sns_anc_blocked "$cfg"; then _cfg_blk=1; fi
+      if [ "$_cfg_blk" = "0" ] && [ -n "$rcfg" ] && [ "$rcfg" != "$cfg" ] && sns_anc_blocked "$rcfg"; then _cfg_blk=1; fi
+      if [ "$_cfg_blk" = "0" ]; then
+        cst=$(stat -L -c '%U|%G|%a' "$cfg" 2>/dev/null || true)
+        [ -n "$cst" ] && printf "PI=config|%s|%s|%s|%s\n" "$pid" "$comm" "$cfg" "$cst"
+      fi
+      cdir=$(dirname "$cfg")
+      if ! sns_anc_blocked "$cdir"; then
+        cdst=$(stat -L -c '%U|%G|%a' "$cdir" 2>/dev/null || true)
+        [ -n "$cdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$cdir" "$cdst"
+      fi
       case "$rcfg" in
         ""|/proc|/proc/*|/sys|/sys/*) ;;
         /*)
           if [ -e "$rcfg" ]; then
             rcdir=$(dirname "$rcfg")
-            if [ "$rcdir" != "$cdir" ]; then
+            if [ "$rcdir" != "$cdir" ] && ! sns_anc_blocked "$rcdir"; then
               rcdst=$(stat -L -c '%U|%G|%a' "$rcdir" 2>/dev/null || true)
               [ -n "$rcdst" ] && printf "PI=parent_dir|%s|%s|%s|%s\n" "$pid" "$comm" "$rcdir" "$rcdst"
             fi
@@ -347,53 +528,102 @@ fi
 
 	if !skipHeavy {
 		b.WriteString("echo \"===BIZ_HOST:WEBROOT===\"\n")
-		rootsExpr := `"/var/www" "/www/wwwroot" "/srv/www"`
-		if len(cleanRoots) > 0 {
-			var parts []string
-			for _, cr := range cleanRoots {
-				parts = append(parts, fmt.Sprintf("'%s'", cr))
-			}
-			rootsExpr = strings.Join(parts, " ")
+		var explicitEmit strings.Builder
+		for _, cr := range cleanRoots {
+			fmt.Fprintf(&explicitEmit, "  printf '%%s\\n' '%s'\n", cr)
 		}
-		fmt.Fprintf(&b, `for wr in %s; do
-  [ -d "$wr" ] || continue
-  sns_low 3 find "$wr" -maxdepth 3 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '.env' \) 2>/dev/null | head -n 20 | sed 's/^/WR_BAK=/'
-  sns_low 3 find "$wr" -maxdepth 4 -type f \( -name '*.php' -o -name '*.jsp' -o -name '*.phtml' \) -mtime -2 2>/dev/null | head -n 15 | sed 's/^/WR_RECENT=/'
+		fmt.Fprintf(&b, `WR_HAS_EXPLICIT=%d
+WR_CFG_FOUND=0
+for _chk in /etc/nginx/conf.d /etc/nginx/sites-enabled /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d /etc/nginx/nginx.conf /www/server/nginx/conf/nginx.conf /etc/caddy/Caddyfile /etc/caddy/conf.d /etc/apache2/sites-enabled /etc/httpd/conf.d /www/server/panel/vhost/apache; do
+  if [ -e "$_chk" ]; then WR_CFG_FOUND=1; break; fi
 done
-`, rootsExpr)
+WR_LIST=$(
+  (
+%s  for _nd in /etc/nginx/conf.d /etc/nginx/sites-enabled /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d; do
+    [ -d "$_nd" ] || continue
+    for _nf in "$_nd"/*; do
+      [ -f "$_nf" ] && [ -r "$_nf" ] || continue
+      case "$_nf" in *.bak|*.disabled|*.off|*.old|*~) continue ;; esac
+      awk '{gsub(/\r/, "")} /^[[:space:]]*#/ {next} /^[[:space:]]*(root|alias)[[:space:]]+/ { sub(/^[[:space:]]*(root|alias)[[:space:]]+/, ""); sub(/[[:space:]]*;.*/, ""); gsub(/^["'\'']|["'\'']$/, ""); gsub(/\/+$/, ""); if ($0 ~ /^\// && $0 !~ /\$/) print $0 }' "$_nf" 2>/dev/null
+    done
+  done
+  for _nc in /etc/nginx/nginx.conf /www/server/nginx/conf/nginx.conf; do
+    [ -f "$_nc" ] && [ -r "$_nc" ] || continue
+    awk '{gsub(/\r/, "")} /^[[:space:]]*#/ {next} /^[[:space:]]*(root|alias)[[:space:]]+/ { sub(/^[[:space:]]*(root|alias)[[:space:]]+/, ""); sub(/[[:space:]]*;.*/, ""); gsub(/^["'\'']|["'\'']$/, ""); gsub(/\/+$/, ""); if ($0 ~ /^\// && $0 !~ /\$/) print $0 }' "$_nc" 2>/dev/null
+  done
+  for _cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*; do
+    [ -f "$_cf" ] && [ -r "$_cf" ] || continue
+    case "$_cf" in *.bak|*.disabled|*.off|*.old|*~) continue ;; esac
+    awk '{gsub(/\r/, "")} /^[[:space:]]*#/ {next} /^[[:space:]]*root[[:space:]]+/ { sub(/^[[:space:]]*root[[:space:]]+/, ""); sub(/^\*[[:space:]]+/, ""); sub(/[[:space:]]*#.*/, ""); sub(/[[:space:]]+$/, ""); gsub(/^["'\'']|["'\'']$/, ""); gsub(/\/+$/, ""); if ($0 ~ /^\// && $0 !~ /\$/) print $0 }' "$_cf" 2>/dev/null
+  done
+  for _ad in /etc/apache2/sites-enabled /etc/httpd/conf.d /www/server/panel/vhost/apache; do
+    [ -d "$_ad" ] || continue
+    for _af in "$_ad"/*; do
+      [ -f "$_af" ] && [ -r "$_af" ] || continue
+      case "$_af" in *.bak|*.disabled|*.off|*.old|*~) continue ;; esac
+      awk '{gsub(/\r/, "")} /^[[:space:]]*#/ {next} tolower($1) == "documentroot" && NF >= 2 { r=$2; gsub(/^["'\'']|["'\'']$/, "", r); gsub(/\/+$/, "", r); if (r ~ /^\// && r !~ /\$/) print r }' "$_af" 2>/dev/null
+    done
+  done
+  ) | awk '
+    $0 == "" || $0 == "/" || $0 ~ /\.\./ || $0 ~ /\*/ { next }
+    $0 == "/www/server/stop" || $0 ~ /^\/www\/server\/stop\// { next }
+    $0 == "/www/server/nginx/html" || $0 == "/usr/share/nginx/html" || $0 == "/var/www/default" || $0 == "/etc/nginx/html" || $0 == "/usr/local/openresty/nginx/html" || $0 == "/opt/1panel/apps/openresty/openresty/www/common" { next }
+    !seen[$0]++ { print $0 }
+  ' | head -n 24
+)
+if [ -z "$WR_LIST" ] && [ "$WR_HAS_EXPLICIT" = "0" ] && [ "$WR_CFG_FOUND" = "0" ] && [ -d "/var/www/html" ]; then
+  WR_LIST="/var/www/html"
+fi
+if [ -n "$WR_LIST" ]; then
+  printf "%%s\n" "$WR_LIST" | while IFS= read -r wr; do
+    [ -d "$wr" ] || continue
+    sns_low 3 find "$wr" -maxdepth 3 -type f \( -name '*.sql' -o -name '*.sql.gz' -o -name '*.bak' -o -name '*.tar.gz' -o -name '*.tgz' -o -name '*.zip' -o -name '.env' \) 2>/dev/null | head -n 20 | sed 's/^/WR_BAK=/'
+    sns_low 3 find "$wr" -maxdepth 4 -type f \( -name '*.php' -o -name '*.jsp' -o -name '*.phtml' \) -mtime -2 2>/dev/null | head -n 15 | sed 's/^/WR_RECENT=/'
+  done
+fi
+`, boolToInt(len(cleanRoots) > 0), explicitEmit.String())
 	}
 
 	b.WriteString("echo \"===SNS_BIZ_HOST_END===\"\ntrue\n")
 	return b.String()
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // HostAuditRawData holds parsed remote Inside-Out host defense telemetry prior to Outside-In correlation.
 type HostAuditRawData struct {
-	Complete            bool
-	Listening           []vault.ListeningPortStat
-	FirewallBackend     string
-	FirewallAllowsPorts map[int]bool
-	NFTDefaultDrop      bool
-	DockerNATPorts      map[int]string // hostPort -> containerName/rule
-	DockerUserHasRules  bool
-	PrivilegeInversions []vault.PrivilegeInversionFinding
-	SSHDPosture         vault.SSHDEffectivePosture
-	ContainerRisks      []vault.ContainerSecurityFinding
-	SystemdSandboxRisks []vault.SystemdSandboxFinding
-	TunnelMesh          vault.HostTunnelMeshSummary
-	EgressAudit         vault.HostEgressAudit
-	OSDistroID          string
-	OSDistroVersion     string
-	Components          []vault.HostComponentFingerprint
-	WebrootFindings     []vault.WebrootIOCFinding
+	Complete                bool
+	Listening               []vault.ListeningPortStat
+	FirewallBackend         string
+	FirewallAllowsPorts     map[int]bool
+	FirewallRestrictedPorts map[int]bool
+	NFTDefaultDrop          bool
+	DockerNATPorts          map[int]string // hostPort -> containerName/rule
+	DockerUserHasRules      bool
+	PrivilegeInversions     []vault.PrivilegeInversionFinding
+	SSHDPosture             vault.SSHDEffectivePosture
+	ContainerRisks          []vault.ContainerSecurityFinding
+	SystemdSandboxRisks     []vault.SystemdSandboxFinding
+	TunnelMesh              vault.HostTunnelMeshSummary
+	EgressAudit             vault.HostEgressAudit
+	OSDistroID              string
+	OSDistroVersion         string
+	Components              []vault.HostComponentFingerprint
+	WebrootFindings         []vault.WebrootIOCFinding
 }
 
 // ParseHostDefenseOutput parses the structured output emitted by BuildHostDefenseScript.
 func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 	res := HostAuditRawData{
-		Complete:            strings.Contains(stdout, "===SNS_BIZ_HOST_END==="),
-		FirewallAllowsPorts: make(map[int]bool),
-		DockerNATPorts:      make(map[int]string),
+		Complete:                strings.Contains(stdout, "===SNS_BIZ_HOST_END==="),
+		FirewallAllowsPorts:     make(map[int]bool),
+		FirewallRestrictedPorts: make(map[int]bool),
+		DockerNATPorts:          make(map[int]string),
 	}
 	section := ""
 	dockerPortOwner := make(map[int]string)
@@ -464,30 +694,12 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 				res.FirewallBackend = strings.TrimSpace(strings.TrimPrefix(line, "FW_BACKEND="))
 			case strings.HasPrefix(line, "FW_RULE="):
 				rule := strings.TrimSpace(strings.TrimPrefix(line, "FW_RULE="))
-				if m := ufwPortRe.FindStringSubmatch(rule); len(m) >= 2 {
-					p1, _ := strconv.Atoi(m[1])
-					p2 := p1
-					if m[2] != "" {
-						p2, _ = strconv.Atoi(m[2])
-					}
-					if p1 > 0 && p2 >= p1 && p2-p1 <= 100 {
-						for p := p1; p <= p2; p++ {
-							res.FirewallAllowsPorts[p] = true
-						}
-					} else if p1 > 0 {
-						res.FirewallAllowsPorts[p1] = true
-					}
-				} else if nm := ufwNamedRe.FindStringSubmatch(rule); len(nm) >= 2 {
-					switch strings.ToLower(strings.Join(strings.Fields(nm[1]), " ")) {
-					case "openssh", "ssh":
-						res.FirewallAllowsPorts[22] = true
-					case "http", "nginx http", "apache":
-						res.FirewallAllowsPorts[80] = true
-					case "https", "nginx https", "apache secure":
-						res.FirewallAllowsPorts[443] = true
-					case "nginx full", "apache full":
-						res.FirewallAllowsPorts[80] = true
-						res.FirewallAllowsPorts[443] = true
+				ports, scope := parseUFWRule(rule)
+				for _, p := range ports {
+					if scope == "allow" {
+						res.FirewallAllowsPorts[p] = true
+					} else if scope == "restricted" {
+						res.FirewallRestrictedPorts[p] = true
 					}
 				}
 			case strings.HasPrefix(line, "NFT="):
@@ -505,17 +717,21 @@ func ParseHostDefenseOutput(stdout string) HostAuditRawData {
 				if strings.Contains(nftLine, "policy drop") || strings.Contains(nftLine, "policy reject") {
 					res.NFTDefaultDrop = true
 				}
-				if strings.Contains(nftLine, "accept") && !isNFTRuleSourceOrPrivateRestricted(nftLine) {
+				if strings.Contains(nftLine, "accept") {
+					targetMap := res.FirewallAllowsPorts
+					if isNFTRuleSourceOrPrivateRestricted(nftLine) {
+						targetMap = res.FirewallRestrictedPorts
+					}
 					addPortRange := func(a, b int) {
 						if a <= 0 || a > 65535 {
 							return
 						}
 						if b < a || b > 65535 || b-a > 100 {
-							res.FirewallAllowsPorts[a] = true
+							targetMap[a] = true
 							return
 						}
 						for p := a; p <= b; p++ {
-							res.FirewallAllowsPorts[p] = true
+							targetMap[p] = true
 						}
 					}
 					for _, m := range nftDportSingleRe.FindAllStringSubmatch(nftLine, -1) {
@@ -958,9 +1174,12 @@ func parseTailscaleSelfJSON(raw string) (exitNode bool, routes []string) {
 }
 
 func parsePrivilegeInversionLine(raw string) (vault.PrivilegeInversionFinding, bool) {
-	// Format: pathKind|pid|comm|path|owner|group|octalMode
-	parts := strings.SplitN(raw, "|", 7)
+	// Format: pathKind|pid|comm|path|owner|group|octalMode[|blocked|open]
+	parts := strings.SplitN(raw, "|", 8)
 	if len(parts) < 7 {
+		return vault.PrivilegeInversionFinding{}, false
+	}
+	if len(parts) >= 8 && strings.EqualFold(strings.TrimSpace(parts[7]), "blocked") {
 		return vault.PrivilegeInversionFinding{}, false
 	}
 	pathKind := strings.TrimSpace(parts[0])
@@ -1188,6 +1407,7 @@ func BuildHostDefenseSnapshot(
 	}
 
 	// 1. Pillar 2: Four-Way Network Boundary Reconciliation
+	isPrivateHost := isPrivateOrLocalHost(srv.Host)
 	seenPort := make(map[string]bool)
 	var boundary []vault.NetworkBoundaryEntry
 	var localHighRisk []vault.LocalListenerItem
@@ -1196,7 +1416,7 @@ func BuildHostDefenseSnapshot(
 	hasTunnelServer := false
 
 	for _, a := range hostedAssets {
-		if a.Kind == vault.BusinessKindWebAPI || a.Kind == vault.BusinessKindCMSEdge || a.Kind == vault.BusinessKindNewAPI {
+		if !isPrivateHost && (a.Kind == vault.BusinessKindWebAPI || a.Kind == vault.BusinessKindCMSEdge || a.Kind == vault.BusinessKindNewAPI) {
 			hasPublicWeb = true
 			publicWebIndicators = append(publicWebIndicators, fmt.Sprintf("%s (%s)", a.Name, a.Kind))
 		}
@@ -1205,11 +1425,37 @@ func BuildHostDefenseSnapshot(
 		}
 	}
 
+	resolveFirewallAllow := func(port int) string {
+		switch raw.FirewallBackend {
+		case "ufw", "firewalld":
+			if raw.FirewallAllowsPorts[port] {
+				return "allow"
+			}
+			if raw.FirewallRestrictedPorts[port] {
+				return "restricted"
+			}
+			return "deny"
+		case "nftables":
+			if raw.FirewallAllowsPorts[port] {
+				return "allow"
+			}
+			if raw.FirewallRestrictedPorts[port] {
+				return "restricted"
+			}
+			if raw.NFTDefaultDrop {
+				return "deny"
+			}
+		case "none":
+			return "allow"
+		}
+		return "unknown"
+	}
+
 	for _, lp := range raw.Listening {
 		if strings.HasPrefix(lp.Proto, "udp") && lp.Port >= 32768 {
 			continue
 		}
-		if (lp.Port == 80 || lp.Port == 443) && lp.PublicExposed {
+		if !isPrivateHost && (lp.Port == 80 || lp.Port == 443) && lp.PublicExposed {
 			hasPublicWeb = true
 			if len(publicWebIndicators) == 0 {
 				publicWebIndicators = append(publicWebIndicators, fmt.Sprintf("公网监听 :%d (%s)", lp.Port, lp.Process))
@@ -1231,7 +1477,7 @@ func BuildHostDefenseSnapshot(
 			}
 			localHighRisk = append(localHighRisk, item)
 		}
-		if info, isHigh := highRiskInternalPorts[lp.Port]; isHigh {
+		if info, isHigh := highRiskInternalPortInfo(lp.Port, lp.Process); isHigh {
 			recordLocalHighRisk(vault.LocalListenerItem{
 				Port:          lp.Port,
 				BindAddr:      lp.BindAddr,
@@ -1262,67 +1508,64 @@ func BuildHostDefenseSnapshot(
 			continue
 		}
 
-		fwAllows := "unknown"
-		if raw.FirewallBackend == "ufw" || raw.FirewallBackend == "firewalld" {
-			if raw.FirewallAllowsPorts[lp.Port] {
-				fwAllows = "allow"
-			} else {
-				fwAllows = "deny"
-			}
-		} else if raw.FirewallBackend == "nftables" {
-			if raw.FirewallAllowsPorts[lp.Port] {
-				fwAllows = "allow"
-			} else if raw.NFTDefaultDrop {
-				fwAllows = "deny"
-			}
-		} else if raw.FirewallBackend == "none" {
-			fwAllows = "allow"
-		}
-
+		fwAllows := resolveFirewallAllow(lp.Port)
 		pubReach := publicPortReachable[lp.Port]
 		if pubReach == "" {
 			pubReach = "unchecked"
 		}
 
-		bypassFW := isDockerNAT && fwAllows == "deny" && !raw.DockerUserHasRules
-		hrInfo, isHighRiskPort := highRiskInternalPorts[lp.Port]
+		hrInfo, isHighRiskPort := highRiskInternalPortInfo(lp.Port, lp.Process)
 		expAllowed := expectedPublic[lp.Port]
 		// Explicitly declared tunnel control ports (e.g. FRP 7000) are audited by tunnel rules rather than DB/internal exposure.
 		treatAsHighRiskInternal := isHighRiskPort && !(expAllowed && hrInfo.category == "tunnel")
 
 		label := lp.Process
-		if info, ok := highRiskInternalPorts[lp.Port]; ok {
-			label = info.label
+		if isHighRiskPort {
+			label = hrInfo.label
 		}
 		if label == "" {
 			label = fmt.Sprintf("端口 %d", lp.Port)
 		}
 
+		bypassFW := false
 		risk := "safe"
 		var summaryParts []string
-		if bypassFW {
-			risk = "critical"
-			summaryParts = append(summaryParts, fmt.Sprintf("Docker NAT (%s) 绕过 %s 防火墙直出公网", dockerContainer, raw.FirewallBackend))
-		}
-		if treatAsHighRiskInternal && (pubReach == "open" || bypassFW || (pubReach != "closed" && lp.PublicExposed && fwAllows != "deny")) {
-			risk = "critical"
-			summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 直接暴露公网", label))
-		} else if treatAsHighRiskInternal && pubReach == "closed" && lp.PublicExposed && fwAllows != "deny" {
-			if risk == "safe" {
-				risk = "warning"
+		if isPrivateHost {
+			summaryParts = append(summaryParts, "私网节点（已豁免公网暴露规则）")
+		} else {
+			bypassFW = isDockerNAT && (fwAllows == "deny" || fwAllows == "restricted") && !raw.DockerUserHasRules
+			fwUnrestricted := fwAllows != "deny" && fwAllows != "restricted"
+			if bypassFW {
+				risk = "critical"
+				summaryParts = append(summaryParts, fmt.Sprintf("Docker NAT (%s) 绕过 %s 防火墙直出公网", dockerContainer, raw.FirewallBackend))
 			}
-			summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 监听公网网卡且宿主机防火墙未拦截（当前仅靠外部安全组阻断）", label))
-		} else if pubReach == "open" && fwAllows == "deny" {
-			risk = "critical"
-			summaryParts = append(summaryParts, "宿主机防火墙显示拒绝，但公网实测仍可直接连通（存在绕过或云安全组/规则不一致）")
-			if !expAllowed {
-				summaryParts = append(summaryParts, "且不在预期暴露白名单中")
+			if treatAsHighRiskInternal && (pubReach == "open" || bypassFW || (pubReach != "closed" && lp.PublicExposed && fwUnrestricted)) {
+				risk = "critical"
+				summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 直接暴露公网", label))
+			} else if treatAsHighRiskInternal && pubReach == "closed" && lp.PublicExposed && fwUnrestricted {
+				if risk == "safe" {
+					risk = "warning"
+				}
+				summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 监听公网网卡且宿主机防火墙未拦截（当前仅靠外部安全组阻断）", label))
+			} else if pubReach == "open" && fwAllows == "deny" {
+				risk = "critical"
+				summaryParts = append(summaryParts, "宿主机防火墙显示拒绝，但公网实测仍可直接连通（存在绕过或云安全组/规则不一致）")
+				if !expAllowed {
+					summaryParts = append(summaryParts, "且不在预期暴露白名单中")
+				}
+			} else if pubReach == "open" && fwAllows == "restricted" && !expAllowed {
+				if risk == "safe" {
+					risk = "warning"
+				}
+				summaryParts = append(summaryParts, "宿主机防火墙配置了源 IP/接口白名单，但当前探测视角仍可直接连通（请核对白名单来源或代理自环）")
+			} else if pubReach == "open" && !expAllowed {
+				if risk == "safe" {
+					risk = "warning"
+				}
+				summaryParts = append(summaryParts, "公网实测可达但不在预期暴露白名单中")
+			} else if fwAllows == "restricted" && !bypassFW && risk == "safe" {
+				summaryParts = append(summaryParts, "受源 IP/私网接口白名单保护")
 			}
-		} else if pubReach == "open" && !expAllowed {
-			if risk == "safe" {
-				risk = "warning"
-			}
-			summaryParts = append(summaryParts, "公网实测可达但不在预期暴露白名单中")
 		}
 
 		boundary = append(boundary, vault.NetworkBoundaryEntry{
@@ -1360,28 +1603,12 @@ func BuildHostDefenseSnapshot(
 	sort.Ints(missingNATPorts)
 	for _, p := range missingNATPorts {
 		dockerContainer := raw.DockerNATPorts[p]
-		fwAllows := "unknown"
-		if raw.FirewallBackend == "ufw" || raw.FirewallBackend == "firewalld" {
-			if raw.FirewallAllowsPorts[p] {
-				fwAllows = "allow"
-			} else {
-				fwAllows = "deny"
-			}
-		} else if raw.FirewallBackend == "nftables" {
-			if raw.FirewallAllowsPorts[p] {
-				fwAllows = "allow"
-			} else if raw.NFTDefaultDrop {
-				fwAllows = "deny"
-			}
-		} else if raw.FirewallBackend == "none" {
-			fwAllows = "allow"
-		}
+		fwAllows := resolveFirewallAllow(p)
 		pubReach := publicPortReachable[p]
 		if pubReach == "" {
 			pubReach = "unchecked"
 		}
-		bypassFW := fwAllows == "deny" && !raw.DockerUserHasRules
-		hrInfo, isHighRiskPort := highRiskInternalPorts[p]
+		hrInfo, isHighRiskPort := highRiskInternalPortInfo(p, dockerContainer)
 		expAllowed := expectedPublic[p]
 		treatAsHighRiskInternal := isHighRiskPort && !(expAllowed && hrInfo.category == "tunnel")
 		label := dockerContainer
@@ -1391,23 +1618,37 @@ func BuildHostDefenseSnapshot(
 		if label == "" {
 			label = fmt.Sprintf("Docker NAT :%d", p)
 		}
+		bypassFW := false
 		risk := "safe"
 		var summaryParts []string
-		if bypassFW {
-			risk = "critical"
-			summaryParts = append(summaryParts, fmt.Sprintf("Docker NAT (%s) 绕过 %s 防火墙直出公网", dockerContainer, raw.FirewallBackend))
-		}
-		if treatAsHighRiskInternal && (pubReach == "open" || bypassFW || (pubReach != "closed" && fwAllows != "deny")) {
-			risk = "critical"
-			summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 通过 Docker NAT 直接暴露公网", label))
-		} else if pubReach == "open" && fwAllows == "deny" {
-			risk = "critical"
-			summaryParts = append(summaryParts, "宿主机防火墙显示拒绝，但公网实测仍可直接连通（Docker NAT 绕过）")
-		} else if pubReach == "open" && !expAllowed {
-			if risk == "safe" {
-				risk = "warning"
+		if isPrivateHost {
+			summaryParts = append(summaryParts, "私网节点（已豁免公网暴露规则）")
+		} else {
+			bypassFW = (fwAllows == "deny" || fwAllows == "restricted") && !raw.DockerUserHasRules
+			fwUnrestricted := fwAllows != "deny" && fwAllows != "restricted"
+			if bypassFW {
+				risk = "critical"
+				summaryParts = append(summaryParts, fmt.Sprintf("Docker NAT (%s) 绕过 %s 防火墙直出公网", dockerContainer, raw.FirewallBackend))
 			}
-			summaryParts = append(summaryParts, "Docker NAT 映射端口公网实测可达但不在预期暴露白名单中")
+			if treatAsHighRiskInternal && (pubReach == "open" || bypassFW || (pubReach != "closed" && fwUnrestricted)) {
+				risk = "critical"
+				summaryParts = append(summaryParts, fmt.Sprintf("高敏内部服务 %s 通过 Docker NAT 直接暴露公网", label))
+			} else if pubReach == "open" && fwAllows == "deny" {
+				risk = "critical"
+				summaryParts = append(summaryParts, "宿主机防火墙显示拒绝，但公网实测仍可直接连通（Docker NAT 绕过）")
+			} else if pubReach == "open" && fwAllows == "restricted" && !expAllowed {
+				if risk == "safe" {
+					risk = "warning"
+				}
+				summaryParts = append(summaryParts, "Docker NAT 映射端口受源 IP 白名单限制，但当前探测视角仍可直接连通")
+			} else if pubReach == "open" && !expAllowed {
+				if risk == "safe" {
+					risk = "warning"
+				}
+				summaryParts = append(summaryParts, "Docker NAT 映射端口公网实测可达但不在预期暴露白名单中")
+			} else if fwAllows == "restricted" && !bypassFW && risk == "safe" {
+				summaryParts = append(summaryParts, "受源 IP/私网接口白名单保护")
+			}
 		}
 		boundary = append(boundary, vault.NetworkBoundaryEntry{
 			Proto:              "tcp",
@@ -1431,14 +1672,16 @@ func BuildHostDefenseSnapshot(
 
 	// 2. Pillar 5: Co-location SSRF Jump-Host Risk Matrix
 	ssrfMatrix := vault.HostSSRFRiskMatrix{
-		HasPublicWebExposure:   hasPublicWeb,
+		HasPublicWebExposure:   !isPrivateHost && hasPublicWeb,
 		PublicWebIndicators:    publicWebIndicators,
 		LocalHighRiskListeners: localHighRisk,
 		HasTunnelServer:        hasTunnelServer,
 		MetadataV1Suspected:    raw.EgressAudit.IMDSv1Exposed,
 		RiskLevel:              "safe",
 	}
-	if hasPublicWeb && (len(localHighRisk) > 0 || raw.EgressAudit.IMDSv1Exposed) {
+	if isPrivateHost {
+		ssrfMatrix.Summary = "私网/局域网节点，已自动豁免公网共驻 SSRF 与出网隔离告警"
+	} else if hasPublicWeb && (len(localHighRisk) > 0 || raw.EgressAudit.IMDSv1Exposed) {
 		hasTunnelOrDockerAPI := false
 		for _, item := range localHighRisk {
 			if item.Category == "tunnel" || item.Category == "docker_api" {
@@ -1464,7 +1707,7 @@ func BuildHostDefenseSnapshot(
 	if egressAudit.IMDSv1Exposed {
 		egressAudit.Issues = append(egressAudit.Issues, "云主机元数据接口 http://169.254.169.254/latest/meta-data/ 无 Token 返回 HTTP 200（IMDSv1 未禁用）")
 	}
-	if egressAudit.Checked {
+	if egressAudit.Checked && !isPrivateHost {
 		if !egressAudit.BlocksMetadata {
 			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式封禁云元数据地址 169.254.169.254")
 		}
@@ -1481,6 +1724,7 @@ func BuildHostDefenseSnapshot(
 		CollectedAt:         now,
 		DurationMs:          durationMs,
 		Reachable:           true,
+		IsPrivateHost:       isPrivateHost,
 		DefenseScore:        100,
 		RiskLevel:           vault.BusinessThreatSafe,
 		Blackhole443:        blackhole,
@@ -1540,7 +1784,7 @@ func BuildHostDefenseSnapshot(
 	}
 
 	// Event: Pillar 1 - 443 Blackhole missing
-	if blackhole.Status == "leaked" {
+	if !isPrivateHost && blackhole.Status == "leaked" {
 		addHostEvent(
 			"biz_443_blackhole_missing", "anti_osint",
 			"公网 IP :443 缺失默认黑洞", vault.SeverityWarning,
@@ -1562,7 +1806,7 @@ func BuildHostDefenseSnapshot(
 			dockerBypassPorts = append(dockerBypassPorts, nb.Port)
 			dockerSamples = append(dockerSamples, fmt.Sprintf(":%d (%s) 绕过 %s", nb.Port, nb.DockerContainer, nb.FirewallBackend))
 		}
-		hrInfo, isHigh := highRiskInternalPorts[nb.Port]
+		hrInfo, isHigh := highRiskInternalPortInfo(nb.Port, nb.Process)
 		treatAsHigh := isHigh && !(nb.ExpectedAllowed && hrInfo.category == "tunnel")
 		if treatAsHigh && nb.RiskLevel == "critical" {
 			if !slices.Contains(internalPublicPorts, nb.Port) {
@@ -1742,7 +1986,7 @@ func BuildHostDefenseSnapshot(
 	}
 
 	// Event: Pillar 5 - Application Egress Unrestricted (noise-controlled: only when public Web/CMS co-locates with local SSRF jump targets)
-	if egressAudit.Checked && hasPublicWeb && (len(localHighRisk) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) &&
+	if !isPrivateHost && egressAudit.Checked && hasPublicWeb && (len(localHighRisk) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) &&
 		!(egressAudit.BlocksPrivateNet && egressAudit.BlocksMetadata) {
 		var missingEg []string
 		if !egressAudit.BlocksMetadata {
@@ -1998,6 +2242,11 @@ func detectPolicyRouteAnomalies(rules, routes []string, tailscaleRunning bool) [
 		if isTailscaleTable && tailscaleRunning && !strings.HasPrefix(low, "default ") {
 			continue
 		}
+		// Standard OpenClash transparent proxy routing table 354 (0x162) on OpenWrt/ImmortalWrt routers.
+		isOpenClashTable := strings.Contains(low, " table 354 ") || strings.HasSuffix(low, " table 354")
+		if isOpenClashTable && (strings.HasPrefix(low, "local default dev lo") || strings.Contains(low, " dev utun") || strings.Contains(low, " dev meta")) {
+			continue
+		}
 		if strings.HasPrefix(low, "default ") {
 			anomalies = append(anomalies, fmt.Sprintf("策略路由表存在非默认表缺省出口路由: %s", rt))
 		} else if !isTailscaleTable && isRFC1918RouteLine(low) &&
@@ -2014,6 +2263,10 @@ func detectPolicyRouteAnomalies(rules, routes []string, tailscaleRunning bool) [
 			continue
 		}
 		if tailscaleRunning && (strings.Contains(low, "lookup 52") || strings.Contains(low, "fwmark 0x80000")) {
+			continue
+		}
+		// Exempt OpenClash default transparent proxy fwmark 0x162 -> routing table 354 (0x162 == 354).
+		if strings.Contains(low, "fwmark 0x162") && (strings.Contains(low, "lookup 354") || strings.Contains(low, "lookup 0x162")) {
 			continue
 		}
 		if strings.Contains(low, "lookup ") && (strings.Contains(low, "from ") || strings.Contains(low, "iif ")) {

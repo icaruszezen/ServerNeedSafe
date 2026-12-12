@@ -209,7 +209,8 @@ func DiscoverPassiveFromMonitorSnapshots(
 // BuildFullStackDiscoveryScript constructs a strictly read-only low-priority POSIX script to discover
 // NewAPI containers, Nginx/Baota/1Panel/Caddy vhosts & domains, WordPress/CMS roots, FRP, and Tailscale.
 func BuildFullStackDiscoveryScript() string {
-	return `export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	return `[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SNS_OS=$(uname -s 2>/dev/null || echo Linux)
 SNS_TO_MODE=0
 if [ "$SNS_OS" != "Darwin" ] && command -v timeout >/dev/null 2>&1; then
@@ -333,9 +334,9 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			}
 			cid, cname, image, state, status := parts[0], parts[1], parts[2], parts[3], parts[4]
 			lowImg := strings.ToLower(image)
-			lowName := strings.ToLower(cname)
+			newapiReasons := newapi.MatchNewAPIContainer(cname, image)
 			switch {
-			case strings.Contains(lowImg, "new-api") || strings.Contains(lowName, "new-api") || strings.Contains(lowName, "newapi"):
+			case len(newapiReasons) > 0:
 				add(vault.BusinessDiscoveredCandidate{
 					Key:             vault.BusinessDiscoveryKey(srv.ID, vault.BusinessKindNewAPI, cname),
 					Kind:            vault.BusinessKindNewAPI,
@@ -352,7 +353,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 					DetectedPort:    3000,
 					SensitivePorts:  vault.DefaultNewAPISensitivePorts(),
 					Confidence:      "high",
-					MatchReasons:    []string{"Docker 容器匹配 NewAPI (" + image + ")"},
+					MatchReasons:    newapiReasons,
 					DiscoveredAt:    now,
 				})
 			case strings.Contains(lowImg, "wordpress") || strings.Contains(lowImg, "halo") || strings.Contains(lowImg, "typecho"):
