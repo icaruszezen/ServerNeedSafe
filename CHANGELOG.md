@@ -3,6 +3,71 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.13.1 (2026-12-12)
+
+## 中文更新说明
+
+> 本次更新显著降低宿主机审计误报，并全面修复业务安全监控的滚动、策略配置、图表和移动端弹窗体验。
+
+### 🔒 安全审计与误报修复
+- 修复宿主机权限倒挂审计误报：自动跳过内核线程、空命令行进程及容错容器进程，并避免将宿主机独立 mount namespace 服务误判为容器进程 (#52)。
+- 对可执行文件、配置文件及其父目录统一使用符号链接目标解析与 `stat -L`，可正确处理软链二进制、软链配置、软链父目录和悬空软链，同时保留目标目录与软链所在目录的双重审计 (#52)。
+- 增强 Go 解析层防御：过滤 PID 2、`/proc`、`/sys`、已删除文件等无效路径，并按路径类型与路径去重权限倒挂发现，减少重复告警刷屏 (#52)。
+
+### 🐛 业务监控界面修复
+- 修复整页无法滚动的问题，统一接入工作区、固定页头、二级导航和独立可滚动页面主体；切换子标签或进入、返回详情时自动回顶 (#54)。
+- 补齐缺失的页头、KPI、筛选胶囊、输入控件、面板、图表和状态样式，并修正筛选下拉框宽度、悬停变量、Linux 缺字图标、时序折线及单点图表渲染 (#54)。
+- 将原始 emoji 替换为 Lucide 矢量图标，改善高 DPI 与 Linux 环境下的渲染一致性 (#54)。
+- 修复安全事件筛选布局与过滤操作，并改善业务资产、主机、备份和详情区域在窄屏及首屏之外的展示与滚动体验 (#54)。
+
+### ✨ 策略与规则配置体验
+- 全面重构「策略与规则」界面，按调度周期与性能护栏、外部探测与防误封、可信 IP/CDN 白名单、告警路由、CT 日志监控及纵深巡检规则等维度分组展示 (#54)。
+- 新增策略状态与未保存变更横幅，支持放弃修改、一键保存全部策略，以及周期、探测频率、QPS 等常用预设胶囊和折叠式高级容量参数 (#54)。
+- 使用真正的多行文本控件管理 IP/CIDR、域名白名单和通知配置；修正开关卡片与嵌套操作控件，分离 QQ 机器人配置入口并避免误切换开关 (#54)。
+- 为规则矩阵增加分类筛选、名称搜索、已启用规则计数及阈值方向提示，编辑结果可在全屏规则面板内直接保存，减少反复滚动 (#54)。
+- 将弹窗底部操作栏移出可滚动正文，在桌面端固定在底部，并在移动端采用底部抽屉式布局；长表单操作始终可见 (#54)。
+
+### ⚙️ 回归与稳定性保障
+- 新增宿主机审计脚本加固断言、Go 解析去重与真实 Linux `/proc`/软链场景测试，覆盖内核线程、容器进程、独立 namespace 服务、ENOENT、`(deleted)` 和悬空软链 (#52)。
+- 新增 Chromium 端到端与表单回归测试，覆盖业务监控页面布局、滚动、策略保存及响应式交互 (#54)。
+
+---
+
+## English Release Notes
+
+> This release significantly reduces host-audit false positives and comprehensively improves BusinessMonitor scrolling, policy configuration, charts, and mobile dialogs.
+
+### 🔒 Security Audit and False-Positive Fixes
+- Fixed privilege-inversion audit false positives by excluding kernel threads, empty-cmdline processes, and container-process misclassification, while preserving independent host systemd services with separate mount namespaces (#52).
+- Applied symlink-target resolution and `stat -L` consistently to executables, configuration files, and parent directories, correctly handling symlinked binaries, configs, parent directories, and dangling configs (#52).
+- Strengthened Go-side parsing to discard invalid PID 2, `/proc`, `/sys`, and deleted-file paths, and deduplicate findings by path kind and path to prevent repeated alert noise (#52).
+
+### 🐛 BusinessMonitor Reliability
+- Restored whole-page scrolling with the standard workspace, fixed header, subnavigation, and independently scrollable `.page-body` structure; subtab changes and detail navigation now reset to the top (#54).
+- Added the missing KPI, header, filter, input, panel, chart, and status styles, and fixed dropdown widths, hover variables, Linux icon rendering, sparkline scaling, and single-point chart display (#54).
+- Replaced raw emoji with Lucide vector icons for consistent rendering in Linux and high-DPI environments (#54).
+- Corrected the event filtering layout and reset behavior, and improved scrolling and presentation for assets, hosts, backups, and detail views (#54).
+
+### ✨ Policy and Rules Configuration
+- Redesigned the “Policy & Rules” experience into clear cards covering collection schedules and overload guards, external probing and false-ban protection, trusted IP/CDN whitelists, alert routing, CT monitoring, and the full security-rule matrix (#54).
+- Added policy status and unsaved-change banners with discard and save-all actions, plus schedule/QPS presets, advanced capacity settings, and collapsible performance controls (#54).
+- Added proper multiline inputs for IP/CIDR and domain lists, isolated QQ Bot configuration from switch controls, and introduced clear toggle cards and field labels (#54).
+- Added rule-category filters, rule search, enabled-rule counts, threshold units and comparison hints, making it possible to edit and save rules without scrolling back to the top (#54).
+- Moved modal footers outside scrollable bodies and adapted them into mobile bottom sheets so primary actions remain visible in long forms (#54).
+
+### ⚙️ Regression and Stability Coverage
+- Added host-audit hardening assertions and Linux `/proc` regression tests covering kernel threads, container processes, namespace separation, ENOENT, deleted executables, symlinks, and dangling links (#52).
+- Added Chromium end-to-end and form tests covering BusinessMonitor layout, scrolling, policy saving, and responsive interactions (#54).
+
+---
+
+### Included Changes / 包含的变更
+
+- #52 fix(business): skip kernel threads and dereference symlinks in host_priv_audit (@icaruszezen)
+- #54 fix(web): overhaul BusinessMonitor scrolling, layout, modals, and policy settings UI (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.13.0...v2.13.1
+
 ## v2.13.0 (2026-12-11)
 
 ## 中文更新说明
