@@ -1375,7 +1375,7 @@ func parseSystemdSandboxLine(raw string) (vault.SystemdSandboxFinding, bool) {
 }
 
 // BuildHostDefenseSnapshot synthesizes Pillar 1, 2, 5, 6, 7, 8/9 host findings from Inside-Out raw telemetry,
-// Outside-In blackhole/TCP probes, and registered business assets hosted on this server.
+// Outside-In blackhole/TCP probes, and registered business assets hosted on this server using the default strict policy.
 func BuildHostDefenseSnapshot(
 	srv vault.ServerView,
 	raw HostAuditRawData,
@@ -1386,8 +1386,36 @@ func BuildHostDefenseSnapshot(
 	durationMs int64,
 	now time.Time,
 ) (*vault.HostDefenseSnapshot, []vault.BusinessSecurityEvent) {
+	return BuildHostDefenseSnapshotWithPolicy(
+		srv, raw, blackhole, publicPortReachable, publicProbeVantage, hostedAssets, vault.HostAuditPolicy{}, durationMs, now,
+	)
+}
+
+// BuildHostDefenseSnapshotWithPolicy synthesizes host defense-in-depth findings while applying an opt-in
+// per-host HostAuditPolicy (hard security redlines remain strictly non-exemptible).
+func BuildHostDefenseSnapshotWithPolicy(
+	srv vault.ServerView,
+	raw HostAuditRawData,
+	blackhole vault.HostBlackhole443Result,
+	publicPortReachable map[int]string,
+	publicProbeVantage string,
+	hostedAssets []vault.BusinessAsset,
+	policy vault.HostAuditPolicy,
+	durationMs int64,
+	now time.Time,
+) (*vault.HostDefenseSnapshot, []vault.BusinessSecurityEvent) {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+
+	// Capture actual public TCP :443 listener process for context-aware remediation hints (e.g. nginx vs xray/caddy/traefik).
+	if strings.TrimSpace(blackhole.ListenerProcess) == "" {
+		for _, lp := range raw.Listening {
+			if strings.HasPrefix(lp.Proto, "tcp") && lp.Port == 443 && lp.PublicExposed && strings.TrimSpace(lp.Process) != "" {
+				blackhole.ListenerProcess = strings.TrimSpace(lp.Process)
+				break
+			}
+		}
 	}
 
 	// Build expected public ports allowlist for this server
@@ -1670,7 +1698,7 @@ func BuildHostDefenseSnapshot(
 		})
 	}
 
-	// 2. Pillar 5: Co-location SSRF Jump-Host Risk Matrix
+	// 2. Pillar 5: Co-location SSRF Jump-Host Risk Matrix (raw facts; policy & egress linkage evaluated in EvaluateHostDefenseSnapshot)
 	ssrfMatrix := vault.HostSSRFRiskMatrix{
 		HasPublicWebExposure:   !isPrivateHost && hasPublicWeb,
 		PublicWebIndicators:    publicWebIndicators,
@@ -1679,45 +1707,40 @@ func BuildHostDefenseSnapshot(
 		MetadataV1Suspected:    raw.EgressAudit.IMDSv1Exposed,
 		RiskLevel:              "safe",
 	}
-	if isPrivateHost {
-		ssrfMatrix.Summary = "私网/局域网节点，已自动豁免公网共驻 SSRF 与出网隔离告警"
-	} else if hasPublicWeb && (len(localHighRisk) > 0 || raw.EgressAudit.IMDSv1Exposed) {
-		hasTunnelOrDockerAPI := false
-		for _, item := range localHighRisk {
-			if item.Category == "tunnel" || item.Category == "docker_api" {
-				hasTunnelOrDockerAPI = true
-				break
+
+	// 3. Pillar 6: Precompute tunnel/mesh route anomalies using registered asset MeshExpectedSubnets
+	tunnelMesh := raw.TunnelMesh
+	var meshAnomalies []string
+	if tunnelMesh.TailscaleRunning && (tunnelMesh.ExitNodeAdvertised || len(tunnelMesh.AdvertisedSubnets) > 0) {
+		if tunnelMesh.ExitNodeAdvertised {
+			meshAnomalies = append(meshAnomalies, "Tailscale 已发布 Exit Node 出口节点")
+		}
+		if len(tunnelMesh.AdvertisedSubnets) > 0 {
+			meshAnomalies = append(meshAnomalies, fmt.Sprintf("Tailscale 发布子网路由 (%s)", strings.Join(tunnelMesh.AdvertisedSubnets, ", ")))
+		}
+		if tunnelMesh.IPForwardEnabled {
+			meshAnomalies = append(meshAnomalies, "内核 ip_forward=1")
+		}
+	}
+	var expectedMeshSubnets []string
+	for _, a := range hostedAssets {
+		for _, sn := range a.MeshExpectedSubnets {
+			if t := strings.TrimSpace(sn); t != "" && !slices.Contains(expectedMeshSubnets, t) {
+				expectedMeshSubnets = append(expectedMeshSubnets, t)
 			}
 		}
-		if hasTunnelOrDockerAPI || hasTunnelServer || raw.EgressAudit.IMDSv1Exposed {
-			ssrfMatrix.RiskLevel = "critical"
-			if raw.EgressAudit.IMDSv1Exposed {
-				ssrfMatrix.Summary = fmt.Sprintf("高危 SSRF 跳板面：云元数据 IMDSv1 可无 Token 访问且同机存在公网 Web 暴露（另有 %d 个本机高敏端口），SSRF 可直窃云 IAM 凭据", len(localHighRisk))
-			} else {
-				ssrfMatrix.Summary = fmt.Sprintf("同机共驻高危跳板：公网 Web/业务与 %d 个本机高敏/穿透监听口共处同一网络命名空间，一旦发生 SSRF 可直接穿透内网或接管容器", len(localHighRisk))
-			}
-		} else {
-			ssrfMatrix.RiskLevel = "warning"
-			ssrfMatrix.Summary = fmt.Sprintf("同机存在公网 Web 业务与 %d 个本机数据库/管理监听口，需确保应用出网限制已封禁回环与私有网段", len(localHighRisk))
+	}
+	for _, wgBroad := range tunnelMesh.WireGuardBroadPeers {
+		if !isWireGuardFindingAllowlisted(wgBroad, expectedMeshSubnets) {
+			meshAnomalies = append(meshAnomalies, wgBroad)
 		}
 	}
+	for _, pr := range tunnelMesh.PolicyRouteAnomalies {
+		meshAnomalies = append(meshAnomalies, pr)
+	}
+	tunnelMesh.RouteAnomalies = meshAnomalies
 
-	// Evaluate EgressAudit summary issues (neutral display for all hosts; alert gated below on co-located SSRF surface)
-	egressAudit := raw.EgressAudit
-	if egressAudit.IMDSv1Exposed {
-		egressAudit.Issues = append(egressAudit.Issues, "云主机元数据接口 http://169.254.169.254/latest/meta-data/ 无 Token 返回 HTTP 200（IMDSv1 未禁用）")
-	}
-	if egressAudit.Checked && !isPrivateHost {
-		if !egressAudit.BlocksMetadata {
-			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式封禁云元数据地址 169.254.169.254")
-		}
-		if !egressAudit.BlocksPrivateNet {
-			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式限制私有内网段 (RFC1918) 外联")
-		}
-	}
-
-	// 3. Generate deterministic host-level events & compute DefenseScore
-	snap := &vault.HostDefenseSnapshot{
+	baseSnap := &vault.HostDefenseSnapshot{
 		ServerID:            srv.ID,
 		ServerName:          srv.Name,
 		ServerHost:          srv.Host,
@@ -1734,22 +1757,333 @@ func BuildHostDefenseSnapshot(
 		SSHDPosture:         raw.SSHDPosture,
 		ContainerRisks:      raw.ContainerRisks,
 		SystemdSandboxRisks: raw.SystemdSandboxRisks,
-		TunnelMesh:          raw.TunnelMesh,
-		EgressAudit:         egressAudit,
+		TunnelMesh:          tunnelMesh,
+		EgressAudit:         raw.EgressAudit,
 		OSDistroID:          raw.OSDistroID,
 		OSDistroVersion:     raw.OSDistroVersion,
 		Components:          raw.Components,
 		WebrootFindings:     raw.WebrootFindings,
 	}
 
+	return EvaluateHostDefenseSnapshot(baseSnap, srv.Port, policy, now)
+}
+
+func blackhole443RemediationGuidance(listenerProc string) (chokePoint, hint string) {
+	proc := strings.TrimSpace(listenerProc)
+	low := strings.ToLower(proc)
+	switch {
+	case strings.Contains(low, "xray") || strings.Contains(low, "v2ray") || strings.Contains(low, "sing-box") ||
+		strings.Contains(low, "hysteria") || strings.Contains(low, "trojan") || strings.Contains(low, "naive"):
+		return "在代理服务端 :443 TLS 入站启用 rejectUnknownSni: true（勿与 Nginx 争抢 :443），或迁移至 XTLS-Reality / 独立无关域名证书",
+			fmt.Sprintf("当前 :443 由代理进程 (%s) 监听而非 Nginx：请确认客户端已配置正确 SNI 后在入站 tlsSettings 启用 rejectUnknownSni: true，或改用 Reality 避免无 SNI 泄露业务域名 SAN。", proc)
+	case strings.Contains(low, "caddy"):
+		return "在 Caddy 配置严格 SNI 握手策略并避免在无 SNI 时返回默认业务证书",
+			"检查 Caddyfile 默认 443 站点与 on_demand / default_sni 设置，拒绝非合法 SNI 握手或使用自签占位黑洞证书。"
+	case strings.Contains(low, "traefik"):
+		return "在 Traefik TLS Options 中启用 sniStrict: true，拒绝未知/无 SNI 握手",
+			"在 Traefik 动态配置 tls.options.default 中设置 sniStrict: true，确保未匹配合法域名的请求不会返回业务证书。"
+	default:
+		return "在 Nginx/Caddy 配置 default_server 443 黑洞（ssl_reject_handshake on / return 444）",
+			"添加监听 443 default_server 的空站点并启用 ssl_reject_handshake on，拒绝非合法 SNI 握手。"
+	}
+}
+
+func privilegeInversionRemediationGuidance(findings []vault.PrivilegeInversionFinding) (chokePoint, hint string) {
+	hasExe, hasDir, hasCfg := false, false, false
+	for _, pi := range findings {
+		switch pi.PathKind {
+		case "exe":
+			hasExe = true
+		case "parent_dir":
+			hasDir = true
+		case "config":
+			hasCfg = true
+		}
+	}
+	var parts []string
+	if hasExe {
+		parts = append(parts, "可执行文件归属 root:root 并收紧至 0750/0700（保留执行位 +x）")
+	}
+	if hasDir {
+		parts = append(parts, "父目录归属 root:root（或 root:<服务组>）并收紧至 0755/0750")
+	}
+	if hasCfg {
+		parts = append(parts, "敏感配置归属 root:root 并收紧至 0600/0640")
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "root 进程二进制、父目录与配置归属 root:root 并移除非 root 写权限")
+	}
+	choke := "立即修正权限倒挂：" + strings.Join(parts, "；")
+	hint = "先核实同目录低权子进程对日志/数据子目录的写依赖，避免盲目递归 chown -R 或对可执行文件去除 +x 位；对非特权守护进程建议改用专用低权系统账号并配置 systemd 沙箱。"
+	return choke, hint
+}
+
+// EvaluateHostDefenseSnapshot deterministically evaluates host findings, audit score, and host events
+// from a collected HostDefenseSnapshot and opt-in HostAuditPolicy. It is idempotent and supports
+// instant in-memory re-evaluation whenever an operator updates per-host exemptions without a new SSH sweep.
+func EvaluateHostDefenseSnapshot(
+	in *vault.HostDefenseSnapshot,
+	srvPort int,
+	policy vault.HostAuditPolicy,
+	now time.Time,
+) (*vault.HostDefenseSnapshot, []vault.BusinessSecurityEvent) {
+	if in == nil {
+		return nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	pol := vault.NormalizeHostAuditPolicy(policy)
+
+	snap := *in
+	if in.Blackhole443.CheckedAt != nil {
+		t := *in.Blackhole443.CheckedAt
+		snap.Blackhole443.CheckedAt = &t
+	}
+	snap.Blackhole443.LeakedSANs = slices.Clone(in.Blackhole443.LeakedSANs)
+	snap.Blackhole443.PolicyExempted = false
+	snap.NetworkBoundary = slices.Clone(in.NetworkBoundary)
+	snap.SSRFRisk.PublicWebIndicators = slices.Clone(in.SSRFRisk.PublicWebIndicators)
+	snap.SSRFRisk.LocalHighRiskListeners = slices.Clone(in.SSRFRisk.LocalHighRiskListeners)
+	snap.SSRFRisk.PolicyExempted = false
+	snap.SSRFRisk.ExemptReason = ""
+	snap.PrivilegeInversions = slices.Clone(in.PrivilegeInversions)
+	snap.SSHDPosture.WeakFindings = nil
+	snap.SSHDPosture.ExemptedFindings = nil
+	snap.SSHDPosture.PolicyExempted = false
+	snap.SystemdSandboxRisks = slices.Clone(in.SystemdSandboxRisks)
+	snap.TunnelMesh.FRPProcesses = slices.Clone(in.TunnelMesh.FRPProcesses)
+	snap.TunnelMesh.FRPIssues = slices.Clone(in.TunnelMesh.FRPIssues)
+	snap.TunnelMesh.AdvertisedSubnets = slices.Clone(in.TunnelMesh.AdvertisedSubnets)
+	snap.TunnelMesh.WireGuardInterfaces = slices.Clone(in.TunnelMesh.WireGuardInterfaces)
+	snap.TunnelMesh.WireGuardBroadPeers = slices.Clone(in.TunnelMesh.WireGuardBroadPeers)
+	snap.TunnelMesh.PolicyRouteAnomalies = slices.Clone(in.TunnelMesh.PolicyRouteAnomalies)
+	snap.TunnelMesh.DockerBridgeSubnets = slices.Clone(in.TunnelMesh.DockerBridgeSubnets)
+	snap.TunnelMesh.RouteAnomalies = slices.Clone(in.TunnelMesh.RouteAnomalies)
+	snap.EgressAudit.EgressRulesFound = slices.Clone(in.EgressAudit.EgressRulesFound)
+	snap.EgressAudit.Issues = nil
+	snap.EgressAudit.PolicyExempted = false
+	snap.EgressAudit.ExemptReason = ""
+	snap.Components = slices.Clone(in.Components)
+	snap.WebrootFindings = slices.Clone(in.WebrootFindings)
+	snap.ExemptedRules = nil
+	snap.DefenseScore = 100
+	snap.ActiveIssueCount = 0
+	snap.CriticalCount = 0
+	snap.WarningCount = 0
+	snap.RiskLevel = vault.BusinessThreatSafe
+
+	// Backfill :443 listener process from NetworkBoundary when evaluating previously persisted snapshots.
+	if strings.TrimSpace(snap.Blackhole443.ListenerProcess) == "" {
+		for _, nb := range snap.NetworkBoundary {
+			if strings.HasPrefix(nb.Proto, "tcp") && nb.Port == 443 && strings.TrimSpace(nb.Process) != "" {
+				snap.Blackhole443.ListenerProcess = strings.TrimSpace(nb.Process)
+				break
+			}
+		}
+	}
+
+	isPrivateHost := snap.IsPrivateHost || isPrivateOrLocalHost(snap.ServerHost)
+	snap.IsPrivateHost = isPrivateHost
+
+	recordExemptedRule := func(ruleKind string) {
+		if ruleKind != "" && !slices.Contains(snap.ExemptedRules, ruleKind) {
+			snap.ExemptedRules = append(snap.ExemptedRules, ruleKind)
+		}
+	}
+
+	// 1. Evaluate EgressAudit & IMDSv1 posture (bare-metal unreachable IMDSv1 does not require explicit 169.254 drop)
+	egressAudit := snap.EgressAudit
+	imdsUnreachable := egressAudit.IMDSv1Checked && !egressAudit.IMDSv1Exposed && egressAudit.IMDSStatusCode == 0
+	egressAdequate := !egressAudit.IMDSv1Exposed && egressAudit.BlocksPrivateNet && (egressAudit.BlocksMetadata || imdsUnreachable)
+
+	if egressAudit.IMDSv1Exposed {
+		egressAudit.Issues = append(egressAudit.Issues, "云主机元数据接口 http://169.254.169.254/latest/meta-data/ 无 Token 返回 HTTP 200（IMDSv1 未禁用）")
+	}
+	if egressAudit.Checked && !isPrivateHost {
+		if !egressAudit.BlocksMetadata && !imdsUnreachable {
+			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式封禁云元数据地址 169.254.169.254")
+		}
+		if !egressAudit.BlocksPrivateNet {
+			egressAudit.Issues = append(egressAudit.Issues, "宿主机/Docker 出网规则未显式限制私有内网段 (RFC1918) 外联")
+		}
+	}
+
+	// 2. Evaluate SSRF Co-location Matrix (with ExpectedLocalPorts & Egress protection linkage)
+	hasPublicWeb := !isPrivateHost && snap.SSRFRisk.HasPublicWebExposure
+	hasTunnelServer := snap.SSRFRisk.HasTunnelServer
+	var activeLocal []vault.LocalListenerItem
+	exemptedLocalCount := 0
+	for i := range snap.SSRFRisk.LocalHighRiskListeners {
+		item := &snap.SSRFRisk.LocalHighRiskListeners[i]
+		item.Exempted = false
+		item.ExemptReason = ""
+		// Guardrail: ExpectedLocalPorts ONLY exempts non-public listeners (127.0.0.1 / Tailscale / private IP);
+		// a listener accidentally bound to 0.0.0.0 / :: is NEVER exempted.
+		if !item.PublicExposed && pol.IsExpectedLocalPort(item.Port) {
+			item.Exempted = true
+			item.ExemptReason = fmt.Sprintf("端口 :%d 已登记为主机预期本地/私网端口", item.Port)
+			exemptedLocalCount++
+			continue
+		}
+		activeLocal = append(activeLocal, *item)
+	}
+
+	ssrfMatrix := snap.SSRFRisk
+	ssrfMatrix.HasPublicWebExposure = hasPublicWeb
+	ssrfMatrix.MetadataV1Suspected = egressAudit.IMDSv1Exposed
+	ssrfMatrix.RiskLevel = "safe"
+	ssrfMatrix.Summary = ""
+
+	if isPrivateHost {
+		ssrfMatrix.Summary = "私网/局域网节点，已自动豁免公网共驻 SSRF 与出网隔离告警"
+	} else if hasPublicWeb && (len(activeLocal) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) {
+		hasTunnelOrDockerAPI := false
+		allActiveLocalPrivate := true
+		for _, item := range activeLocal {
+			if item.Category == "tunnel" || item.Category == "docker_api" {
+				hasTunnelOrDockerAPI = true
+			}
+			if item.PublicExposed {
+				allActiveLocalPrivate = false
+			}
+		}
+		if hasTunnelOrDockerAPI || hasTunnelServer || egressAudit.IMDSv1Exposed {
+			if !egressAudit.IMDSv1Exposed && pol.IsRuleExempted("biz_ssrf_colocation_jump") {
+				ssrfMatrix.RiskLevel = "safe"
+				ssrfMatrix.PolicyExempted = true
+				ssrfMatrix.ExemptReason = "主机策略已豁免同机 SSRF 共驻告警"
+				ssrfMatrix.Summary = "同机存在高敏共驻监听口，已按主机策略豁免"
+				recordExemptedRule("biz_ssrf_colocation_jump")
+			} else {
+				ssrfMatrix.RiskLevel = "critical"
+				if egressAudit.IMDSv1Exposed {
+					ssrfMatrix.Summary = fmt.Sprintf("高危 SSRF 跳板面：云元数据 IMDSv1 可无 Token 访问且同机存在公网 Web 暴露（另有 %d 个本机高敏端口），SSRF 可直窃云 IAM 凭据", len(activeLocal))
+				} else {
+					ssrfMatrix.Summary = fmt.Sprintf("同机共驻高危跳板：公网 Web/业务与 %d 个本机高敏/穿透监听口共处同一网络命名空间，一旦发生 SSRF 可直接穿透内网或接管容器", len(activeLocal))
+				}
+			}
+		} else if allActiveLocalPrivate && egressAudit.Checked && egressAdequate {
+			// Co-located local DB/admin port on loopback/Tailscale is protected by active egress filtering.
+			ssrfMatrix.RiskLevel = "safe"
+			ssrfMatrix.PolicyExempted = true
+			ssrfMatrix.ExemptReason = "同机仅存在非公网本地数据库/管理口且已检出有效应用出网隔离规则"
+			ssrfMatrix.Summary = "同机存在非公网本地数据库/管理监听口，已受有效出网隔离保护（SSRF 跳板风险受控）"
+		} else if pol.IsRuleExempted("biz_ssrf_colocation_jump") {
+			ssrfMatrix.RiskLevel = "safe"
+			ssrfMatrix.PolicyExempted = true
+			ssrfMatrix.ExemptReason = "主机策略已豁免同机 SSRF 共驻告警"
+			ssrfMatrix.Summary = "同机存在本地数据库/管理监听口，已按主机策略豁免"
+			recordExemptedRule("biz_ssrf_colocation_jump")
+		} else {
+			ssrfMatrix.RiskLevel = "warning"
+			ssrfMatrix.Summary = fmt.Sprintf("同机存在公网 Web 业务与 %d 个本机数据库/管理监听口，需确保应用出网限制已封禁回环与私有网段", len(activeLocal))
+		}
+	} else if hasPublicWeb && len(activeLocal) == 0 && exemptedLocalCount > 0 {
+		ssrfMatrix.RiskLevel = "safe"
+		ssrfMatrix.PolicyExempted = true
+		ssrfMatrix.ExemptReason = fmt.Sprintf("%d 个非公网本机端口已纳入主机预期本地端口白名单", exemptedLocalCount)
+		ssrfMatrix.Summary = "同机非公网数据库/管理监听口均已纳入主机预期本地端口白名单（策略豁免）"
+		recordExemptedRule("biz_ssrf_colocation_jump")
+	}
+	snap.SSRFRisk = ssrfMatrix
+
+	// 3. Evaluate SSHD effective posture (AllowSSHPasswordAuth / rule exemption NEVER allows PermitEmptyPasswords=yes)
+	if snap.SSHDPosture.Checked {
+		allowPwd := pol.AllowSSHPasswordAuth || pol.IsRuleExempted("biz_sshd_effective_weak")
+		if snap.SSHDPosture.PermitEmptyPasswords == "yes" {
+			snap.SSHDPosture.WeakFindings = append(snap.SSHDPosture.WeakFindings, "PermitEmptyPasswords=yes（允许空密码登录）")
+		}
+		var pwdFindings []string
+		if snap.SSHDPosture.PasswordAuth == "yes" {
+			pwdFindings = append(pwdFindings, "PasswordAuthentication=yes（仍启用 SSH 密码认证）")
+		}
+		if snap.SSHDPosture.KbdInteractiveAuth == "yes" {
+			pwdFindings = append(pwdFindings, "KbdInteractiveAuthentication=yes（仍启用键盘交互认证）")
+		}
+		if snap.SSHDPosture.PermitRootLogin == "yes" && (snap.SSHDPosture.PasswordAuth == "yes" || snap.SSHDPosture.KbdInteractiveAuth == "yes") {
+			pwdFindings = append(pwdFindings, "PermitRootLogin=yes 且未禁密码认证")
+		}
+		if len(pwdFindings) > 0 {
+			if allowPwd {
+				snap.SSHDPosture.ExemptedFindings = pwdFindings
+				snap.SSHDPosture.PolicyExempted = true
+				recordExemptedRule("biz_sshd_effective_weak")
+			} else {
+				snap.SSHDPosture.WeakFindings = append(snap.SSHDPosture.WeakFindings, pwdFindings...)
+			}
+		}
+	}
+
+	// 4. Evaluate Container Security Baseline with granular per-container check exemptions
+	var activeContainerRisks []vault.ContainerSecurityFinding
+	anyContainerExempted := false
+	if len(in.ContainerRisks) > 0 {
+		evaluated := make([]vault.ContainerSecurityFinding, 0, len(in.ContainerRisks))
+		for _, orig := range in.ContainerRisks {
+			cr := orig
+			cr.Issues = nil
+			cr.ExemptedIssues = nil
+			cr.PolicyExempted = false
+
+			type chkSpec struct {
+				triggered bool
+				token     string
+				critical  bool
+				msg       string
+			}
+			specs := []chkSpec{
+				{cr.Privileged, "privileged", true, "启用 --privileged 特权容器（等同宿主机 root）"},
+				{cr.DockerSockMounted, "docker_sock", true, "挂载宿主机 docker.sock（容器逃逸即可接管整机）"},
+				{cr.HostNetwork, "host_network", false, "使用 hostNetwork 共享宿主机网络命名空间"},
+				{cr.HostPID, "host_pid", true, "使用 hostPID 共享宿主机进程空间"},
+				{cr.NoMemLimit, "no_mem_limit", false, "未设置内存上限（易被攻击 OOM 拖垮宿主机）"},
+				{cr.NoPIDLimit, "no_pid_limit", false, "未设置 PID 数量上限（防 Fork 炸弹不足）"},
+			}
+			sev := ""
+			for _, sp := range specs {
+				if !sp.triggered {
+					continue
+				}
+				if pol.IsContainerCheckExempted(cr.Name, sp.token) {
+					cr.ExemptedIssues = append(cr.ExemptedIssues, sp.msg)
+					anyContainerExempted = true
+					continue
+				}
+				cr.Issues = append(cr.Issues, sp.msg)
+				if sp.critical {
+					sev = "critical"
+				} else if sev == "" {
+					sev = "warning"
+				}
+			}
+			if len(cr.Issues) == 0 && len(cr.ExemptedIssues) == 0 {
+				continue
+			}
+			if len(cr.Issues) == 0 {
+				cr.PolicyExempted = true
+				cr.Severity = "exempted"
+			} else {
+				cr.Severity = sev
+				activeContainerRisks = append(activeContainerRisks, cr)
+			}
+			evaluated = append(evaluated, cr)
+		}
+		snap.ContainerRisks = evaluated
+	}
+	if anyContainerExempted {
+		recordExemptedRule("biz_container_security_baseline")
+	}
+
+	// 5. Generate deterministic host-level events & compute DefenseScore
 	var events []vault.BusinessSecurityEvent
 	addHostEvent := func(ruleKind, cat, ruleName string, sev vault.AlertSeverity, title, summary, metric, dataSource, choke, hint string, ports []int, samples []string) {
 		ev := vault.BusinessSecurityEvent{
-			DedupKey:        fmt.Sprintf("bizhost|%s|%s", srv.ID, ruleKind),
+			DedupKey:        fmt.Sprintf("bizhost|%s|%s", snap.ServerID, ruleKind),
 			Scope:           "host",
 			Layer:           "inside_out",
-			ServerID:        srv.ID,
-			ServerName:      srv.Name,
+			ServerID:        snap.ServerID,
+			ServerName:      snap.ServerName,
 			Category:        cat,
 			RuleKind:        ruleKind,
 			RuleName:        ruleName,
@@ -1783,25 +2117,31 @@ func BuildHostDefenseSnapshot(
 		}
 	}
 
-	// Event: Pillar 1 - 443 Blackhole missing
-	if !isPrivateHost && blackhole.Status == "leaked" {
-		addHostEvent(
-			"biz_443_blackhole_missing", "anti_osint",
-			"公网 IP :443 缺失默认黑洞", vault.SeverityWarning,
-			"公网 IP:443 无/随机 SNI 泄露默认证书或指纹",
-			blackhole.Detail,
-			fmt.Sprintf("%d 个泄露 SAN", len(blackhole.LeakedSANs)),
-			"outside_in_443",
-			"在 Nginx/Caddy 配置 default_server 443 黑洞（ssl_reject_handshake on / return 444）",
-			"添加监听 443 default_server 的空站点并启用 ssl_reject_handshake on，拒绝非合法 SNI 握手。",
-			[]int{443}, blackhole.LeakedSANs,
-		)
+	// Event: Pillar 1 - 443 Blackhole missing (context-aware for Nginx vs Xray/Caddy/Traefik)
+	if !isPrivateHost && snap.Blackhole443.Status == "leaked" {
+		if pol.IsRuleExempted("biz_443_blackhole_missing") {
+			snap.Blackhole443.PolicyExempted = true
+			recordExemptedRule("biz_443_blackhole_missing")
+		} else {
+			choke443, hint443 := blackhole443RemediationGuidance(snap.Blackhole443.ListenerProcess)
+			addHostEvent(
+				"biz_443_blackhole_missing", "anti_osint",
+				"公网 IP :443 缺失默认黑洞", vault.SeverityWarning,
+				"公网 IP:443 无/随机 SNI 泄露默认证书或指纹",
+				snap.Blackhole443.Detail,
+				fmt.Sprintf("%d 个泄露 SAN", len(snap.Blackhole443.LeakedSANs)),
+				"outside_in_443",
+				choke443,
+				hint443,
+				[]int{443}, snap.Blackhole443.LeakedSANs,
+			)
+		}
 	}
 
-	// Event: Pillar 2 - Docker bypassing firewall & internal ports public & 4-way drift
+	// Event: Pillar 2 - Docker bypassing firewall (HARD REDLINE) & internal ports public (HARD REDLINE) & 4-way drift
 	var dockerBypassPorts, internalPublicPorts, driftPorts []int
 	var dockerSamples, internalSamples, driftSamples []string
-	for _, nb := range boundary {
+	for _, nb := range snap.NetworkBoundary {
 		if nb.BypassFirewall && !slices.Contains(dockerBypassPorts, nb.Port) {
 			dockerBypassPorts = append(dockerBypassPorts, nb.Port)
 			dockerSamples = append(dockerSamples, fmt.Sprintf(":%d (%s) 绕过 %s", nb.Port, nb.DockerContainer, nb.FirewallBackend))
@@ -1847,28 +2187,32 @@ func BuildHostDefenseSnapshot(
 		)
 	}
 	if len(driftPorts) > 0 {
-		addHostEvent(
-			"biz_fourway_boundary_drift", "network_boundary",
-			"四方网络边界对账不一致", vault.SeverityWarning,
-			fmt.Sprintf("发现 %d 个端口存在防火墙/白名单/公网实测口径偏差", len(driftPorts)),
-			strings.Join(driftSamples, "；"),
-			fmt.Sprintf("%d 项偏差", len(driftPorts)),
-			"fourway_reconcile",
-			"核对云安全组、宿主机防火墙与业务预期公开端口白名单",
-			"清理非预期暴露端口，或将合法公开端口登记至对应业务的预期公开端口白名单。",
-			driftPorts, driftSamples,
-		)
+		if pol.IsRuleExempted("biz_fourway_boundary_drift") {
+			recordExemptedRule("biz_fourway_boundary_drift")
+		} else {
+			addHostEvent(
+				"biz_fourway_boundary_drift", "network_boundary",
+				"四方网络边界对账不一致", vault.SeverityWarning,
+				fmt.Sprintf("发现 %d 个端口存在防火墙/白名单/公网实测口径偏差", len(driftPorts)),
+				strings.Join(driftSamples, "；"),
+				fmt.Sprintf("%d 项偏差", len(driftPorts)),
+				"fourway_reconcile",
+				"核对云安全组、宿主机防火墙与业务预期公开端口白名单",
+				"清理非预期暴露端口，或将合法公开端口登记至对应业务的预期公开端口白名单。",
+				driftPorts, driftSamples,
+			)
+		}
 	}
 
 	// Event: Pillar 5 - Co-location SSRF jump-host risk
-	if ssrfMatrix.RiskLevel != "safe" {
+	if snap.SSRFRisk.RiskLevel != "safe" {
 		sev := vault.SeverityWarning
-		if ssrfMatrix.RiskLevel == "critical" {
+		if snap.SSRFRisk.RiskLevel == "critical" {
 			sev = vault.SeverityCritical
 		}
 		var ssrfPorts []int
 		var ssrfSamples []string
-		for _, l := range localHighRisk {
+		for _, l := range activeLocal {
 			ssrfPorts = append(ssrfPorts, l.Port)
 			ssrfSamples = append(ssrfSamples, fmt.Sprintf("%s:%d (%s)", l.BindAddr, l.Port, l.ServiceLabel))
 		}
@@ -1876,63 +2220,68 @@ func BuildHostDefenseSnapshot(
 			"biz_ssrf_colocation_jump", "ssrf_colocation",
 			"同机共驻潜在本地 SSRF 跳板风险", sev,
 			"公网 Web 业务与本机高敏/穿透端口共驻同一主机",
-			ssrfMatrix.Summary,
-			fmt.Sprintf("%d 个本机跳板口", len(localHighRisk)),
+			snap.SSRFRisk.Summary,
+			fmt.Sprintf("%d 个本机跳板口", len(activeLocal)),
 			"ssrf_colocation_matrix",
-			"停用多余穿透监听与本机面板，将高风险公网 Web/CMS 与隧道服务端拆机隔离",
-			"在应用出网侧封禁 127.0.0.0/8、RFC1918、169.254.169.254，并关闭未使用的本地穿透映射。",
+			"停用多余穿透监听与本机面板，或在 DOCKER-USER 为对外容器配置精准出网隔离",
+			"在应用出网侧封禁无关私有网段与元数据地址（注意保留合法 Docker 桥与回环/Tailscale 业务链路），或为合法本地库端口登记主机预期端口白名单。",
 			ssrfPorts, ssrfSamples,
 		)
 	}
 
-	// Event: Pillar 7 - Privilege inversion
-	if len(raw.PrivilegeInversions) > 0 {
+	// Event: Pillar 7 - Privilege inversion (HARD REDLINE — never exemptible; path-kind-aware hints)
+	if len(snap.PrivilegeInversions) > 0 {
 		sev := vault.SeverityWarning
 		var samples []string
-		for _, pi := range raw.PrivilegeInversions {
+		for _, pi := range snap.PrivilegeInversions {
 			if pi.Severity == "critical" {
 				sev = vault.SeverityCritical
 			}
 			samples = append(samples, pi.Detail)
 		}
+		chokePI, hintPI := privilegeInversionRemediationGuidance(snap.PrivilegeInversions)
 		addHostEvent(
 			"biz_privilege_inversion", "host_privilege",
 			"高危权限倒挂检测", sev,
-			fmt.Sprintf("检测到 %d 处 root 进程文件/配置权限倒挂", len(raw.PrivilegeInversions)),
+			fmt.Sprintf("检测到 %d 处 root 进程文件/配置权限倒挂", len(snap.PrivilegeInversions)),
 			strings.Join(samples[:min(3, len(samples))], "；"),
-			fmt.Sprintf("%d 处倒挂", len(raw.PrivilegeInversions)),
+			fmt.Sprintf("%d 处倒挂", len(snap.PrivilegeInversions)),
 			"host_priv_audit",
-			"立即将 root 进程二进制、配置与父目录属主改为 root:root，敏感配置收敛至 0600/0640",
-			"对监听 >1024 端口的守护进程改为专用低权系统账号运行并配置 systemd 沙箱。",
+			chokePI,
+			hintPI,
 			nil, samples[:min(6, len(samples))],
 		)
 	}
 
 	// Event: Pillar 7 - sshd -T effective weak auth
-	if len(raw.SSHDPosture.WeakFindings) > 0 {
+	if len(snap.SSHDPosture.WeakFindings) > 0 {
 		sev := vault.SeverityWarning
-		if raw.SSHDPosture.PermitEmptyPasswords == "yes" ||
-			(raw.SSHDPosture.PermitRootLogin == "yes" && raw.SSHDPosture.PasswordAuth == "yes") {
+		if snap.SSHDPosture.PermitEmptyPasswords == "yes" ||
+			(snap.SSHDPosture.PermitRootLogin == "yes" && snap.SSHDPosture.PasswordAuth == "yes") {
 			sev = vault.SeverityCritical
+		}
+		sshPort := srvPort
+		if sshPort <= 0 {
+			sshPort = 22
 		}
 		addHostEvent(
 			"biz_sshd_effective_weak", "host_privilege",
 			"SSH 生效配置（sshd -T）弱认证告警", sev,
 			"sshd -T 最终生效配置仍允许密码/键盘交互认证",
-			strings.Join(raw.SSHDPosture.WeakFindings, "；"),
-			fmt.Sprintf("%d 项弱配置", len(raw.SSHDPosture.WeakFindings)),
+			strings.Join(snap.SSHDPosture.WeakFindings, "；"),
+			fmt.Sprintf("%d 项弱配置", len(snap.SSHDPosture.WeakFindings)),
 			"sshd_effective",
 			"排查 /etc/ssh/sshd_config.d/*.conf 覆盖项并强制关闭 PasswordAuthentication 与 KbdInteractiveAuthentication",
-			"确认公钥登录正常后禁用密码认证，执行 sshd -t 预检后再优雅重载 sshd。",
-			[]int{srv.Port}, raw.SSHDPosture.WeakFindings,
+			"确认公钥登录正常后禁用密码认证，执行 sshd -t 预检后再优雅重载 sshd（如为内网主机需保留密码登录，可在主机规则豁免中显式开启）。",
+			[]int{sshPort}, snap.SSHDPosture.WeakFindings,
 		)
 	}
 
-	// Event: Pillar 7 - Container security baseline
-	if len(raw.ContainerRisks) > 0 {
+	// Event: Pillar 7 - Container security baseline (computed only from unexempted issues)
+	if len(activeContainerRisks) > 0 {
 		sev := vault.SeverityWarning
 		var samples []string
-		for _, cr := range raw.ContainerRisks {
+		for _, cr := range activeContainerRisks {
 			if cr.Severity == "critical" {
 				sev = vault.SeverityCritical
 			}
@@ -1941,36 +2290,40 @@ func BuildHostDefenseSnapshot(
 		addHostEvent(
 			"biz_container_security_baseline", "host_privilege",
 			"容器安全基线与资源隔离风险", sev,
-			fmt.Sprintf("检测到 %d 个运行容器存在高危特权或缺少资源限制", len(raw.ContainerRisks)),
+			fmt.Sprintf("检测到 %d 个运行容器存在高危特权或缺少资源限制", len(activeContainerRisks)),
 			strings.Join(samples[:min(3, len(samples))], "；"),
-			fmt.Sprintf("%d 个容器", len(raw.ContainerRisks)),
+			fmt.Sprintf("%d 个容器", len(activeContainerRisks)),
 			"docker_inspect",
-			"移除 --privileged / docker.sock 挂载并为所有容器配置 mem_limit 与 pids_limit",
-			"遵循最小权限容器规范，避免单容器失陷或遭打爆拖垮整台宿主机。",
+			"为运行容器在线热补 mem_limit 与 pids_limit（docker update，零重启），并收敛非必要的特权或 docker.sock 挂载",
+			"遵循最小权限容器规范：生产容器可先通过 docker stats 摸底后用 docker update 热加宽松内存与 PID 上限，避免单容器失控拖垮宿主机。",
 			nil, samples[:min(6, len(samples))],
 		)
 	}
 
 	// Event: Pillar 7 - Systemd sandbox missing
-	if len(raw.SystemdSandboxRisks) > 0 {
-		var samples []string
-		for _, sb := range raw.SystemdSandboxRisks {
-			samples = append(samples, sb.Detail)
+	if len(snap.SystemdSandboxRisks) > 0 {
+		if pol.IsRuleExempted("biz_systemd_sandbox_missing") {
+			recordExemptedRule("biz_systemd_sandbox_missing")
+		} else {
+			var samples []string
+			for _, sb := range snap.SystemdSandboxRisks {
+				samples = append(samples, sb.Detail)
+			}
+			addHostEvent(
+				"biz_systemd_sandbox_missing", "host_privilege",
+				"守护进程缺少降权或 systemd 沙箱约束", vault.SeverityWarning,
+				fmt.Sprintf("%d 个非特权守护服务仍以 root 运行或缺少 systemd 沙箱", len(snap.SystemdSandboxRisks)),
+				strings.Join(samples[:min(3, len(samples))], "；"),
+				fmt.Sprintf("%d 个服务", len(snap.SystemdSandboxRisks)),
+				"systemd_sandbox",
+				"为服务配置独立无登录系统账号，并开启 NoNewPrivileges=yes、ProtectSystem=strict、PrivateTmp=yes",
+				"使用 systemd drop-in override 为业务守护进程启用最小沙箱边界。",
+				nil, samples[:min(5, len(samples))],
+			)
 		}
-		addHostEvent(
-			"biz_systemd_sandbox_missing", "host_privilege",
-			"守护进程缺少降权或 systemd 沙箱约束", vault.SeverityWarning,
-			fmt.Sprintf("%d 个非特权守护服务仍以 root 运行或缺少 systemd 沙箱", len(raw.SystemdSandboxRisks)),
-			strings.Join(samples[:min(3, len(samples))], "；"),
-			fmt.Sprintf("%d 个服务", len(raw.SystemdSandboxRisks)),
-			"systemd_sandbox",
-			"为服务配置独立无登录系统账号，并开启 NoNewPrivileges=yes、ProtectSystem=strict、PrivateTmp=yes",
-			"使用 systemd drop-in override 为业务守护进程启用最小沙箱边界。",
-			nil, samples[:min(5, len(samples))],
-		)
 	}
 
-	// Event: Pillar 5 - Cloud IMDSv1 exposed (always Critical)
+	// Event: Pillar 5 - Cloud IMDSv1 exposed (HARD REDLINE — always Critical, never exemptible)
 	if egressAudit.IMDSv1Exposed {
 		addHostEvent(
 			"biz_imdsv1_exposed", "ssrf_colocation",
@@ -1985,82 +2338,67 @@ func BuildHostDefenseSnapshot(
 		)
 	}
 
-	// Event: Pillar 5 - Application Egress Unrestricted (noise-controlled: only when public Web/CMS co-locates with local SSRF jump targets)
-	if !isPrivateHost && egressAudit.Checked && hasPublicWeb && (len(localHighRisk) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed) &&
-		!(egressAudit.BlocksPrivateNet && egressAudit.BlocksMetadata) {
-		var missingEg []string
-		if !egressAudit.BlocksMetadata {
-			missingEg = append(missingEg, "未封禁云元数据 169.254.169.254")
+	// Event: Pillar 5 - Application Egress Unrestricted (noise-controlled: respects bare-metal IMDS unreachability & ExpectedLocalPorts)
+	hasSSRFSurface := !isPrivateHost && egressAudit.Checked && hasPublicWeb && (len(activeLocal) > 0 || hasTunnelServer || egressAudit.IMDSv1Exposed)
+	if hasSSRFSurface && !egressAdequate {
+		if !egressAudit.IMDSv1Exposed && pol.IsRuleExempted("biz_egress_unrestricted") {
+			egressAudit.PolicyExempted = true
+			egressAudit.ExemptReason = "主机策略已豁免应用出网隔离告警"
+			recordExemptedRule("biz_egress_unrestricted")
+		} else {
+			var missingEg []string
+			if !egressAudit.BlocksMetadata && !imdsUnreachable {
+				missingEg = append(missingEg, "未封禁云元数据 169.254.169.254")
+			}
+			if !egressAudit.BlocksPrivateNet {
+				missingEg = append(missingEg, "未封禁 RFC1918 私有网段")
+			}
+			if !egressAudit.BlocksLoopback {
+				missingEg = append(missingEg, "未限制跨容器访问回环 127.0.0.0/8（可选加固）")
+			}
+			addHostEvent(
+				"biz_egress_unrestricted", "ssrf_colocation",
+				"公网 Web/CMS 共驻跳板面缺少应用出网 Egress 隔离", vault.SeverityWarning,
+				"同机存在公网 Web/CMS 与内网跳板面但未检出出网隔离规则",
+				strings.Join(missingEg, "；"),
+				fmt.Sprintf("缺失 %d 项出网阻断", len(missingEg)),
+				"host_egress_audit",
+				"在 DOCKER-USER 为对外容器配置精准出网阻断（首条放行 ESTABLISHED,RELATED，并避开业务 Docker 网桥与 Tailscale）",
+				"对可拉取外部 URL 的 Web/API 容器精准封禁无关私网段（如 10.0.0.0/8、192.168.0.0/16）及元数据单 IP 169.254.169.254/32，切勿误封业务 Docker 桥或回环。",
+				nil, missingEg,
+			)
 		}
-		if !egressAudit.BlocksPrivateNet {
-			missingEg = append(missingEg, "未封禁 RFC1918 私有网段")
-		}
-		if !egressAudit.BlocksLoopback {
-			missingEg = append(missingEg, "未限制跨容器访问回环 127.0.0.0/8（可选加固）")
-		}
-		addHostEvent(
-			"biz_egress_unrestricted", "ssrf_colocation",
-			"公网 Web/CMS 共驻跳板面缺少应用出网 Egress 隔离", vault.SeverityWarning,
-			"同机存在公网 Web/CMS 与内网跳板面但未检出出网隔离规则",
-			strings.Join(missingEg, "；"),
-			fmt.Sprintf("缺失 %d 项出网阻断", len(missingEg)),
-			"host_egress_audit",
-			"在 DOCKER-USER / nftables 为高风险 Web/CMS 容器配置出网封禁规则（拒绝 169.254.169.254 与非必要私有内网段）",
-			"对可拉取外部 URL 的 Web/CMS 应用所在容器或运行账号实施出网防火墙限制，阻断 SSRF 探测内网与元数据服务。",
-			nil, missingEg,
-		)
+	} else if !isPrivateHost && egressAudit.Checked && hasPublicWeb && len(activeLocal) == 0 && exemptedLocalCount > 0 && !hasTunnelServer && !egressAudit.IMDSv1Exposed {
+		egressAudit.PolicyExempted = true
+		egressAudit.ExemptReason = "同机高敏端口均已纳入预期本地端口白名单"
 	}
+	snap.EgressAudit = egressAudit
 
 	// Event: Pillar 6 - Tailscale / WireGuard / Policy Routing drift on host
-	var meshAnomalies []string
-	if raw.TunnelMesh.TailscaleRunning && (raw.TunnelMesh.ExitNodeAdvertised || len(raw.TunnelMesh.AdvertisedSubnets) > 0) {
-		if raw.TunnelMesh.ExitNodeAdvertised {
-			meshAnomalies = append(meshAnomalies, "Tailscale 已发布 Exit Node 出口节点")
+	if len(snap.TunnelMesh.RouteAnomalies) > 0 {
+		if pol.IsRuleExempted("biz_mesh_route_drift") {
+			recordExemptedRule("biz_mesh_route_drift")
+		} else {
+			anoms := snap.TunnelMesh.RouteAnomalies
+			addHostEvent(
+				"biz_mesh_route_drift", "tunnel_mesh",
+				"虚拟组网（Tailscale / WireGuard / 策略路由）异常漂移", vault.SeverityWarning,
+				fmt.Sprintf("检测到 %d 项虚拟组网或 Linux 策略路由异常漂移", len(anoms)),
+				strings.Join(anoms[:min(3, len(anoms))], "；"),
+				fmt.Sprintf("%d 项路由信号", len(anoms)),
+				"host_mesh_audit",
+				"收敛 WireGuard AllowedIPs 至精确主机 /32 网段，核查 ip rule/策略路由表并关闭非预期 Exit Node / Subnet Route",
+				"检查 wg show、/etc/wireguard/*.conf 与 ip rule / ip route show table all，防止全网流量劫持或横向内网渗透。",
+				nil, anoms[:min(6, len(anoms))],
+			)
 		}
-		if len(raw.TunnelMesh.AdvertisedSubnets) > 0 {
-			meshAnomalies = append(meshAnomalies, fmt.Sprintf("Tailscale 发布子网路由 (%s)", strings.Join(raw.TunnelMesh.AdvertisedSubnets, ", ")))
-		}
-		if raw.TunnelMesh.IPForwardEnabled {
-			meshAnomalies = append(meshAnomalies, "内核 ip_forward=1")
-		}
-	}
-	var expectedMeshSubnets []string
-	for _, a := range hostedAssets {
-		for _, sn := range a.MeshExpectedSubnets {
-			if t := strings.TrimSpace(sn); t != "" && !slices.Contains(expectedMeshSubnets, t) {
-				expectedMeshSubnets = append(expectedMeshSubnets, t)
-			}
-		}
-	}
-	for _, wgBroad := range raw.TunnelMesh.WireGuardBroadPeers {
-		if !isWireGuardFindingAllowlisted(wgBroad, expectedMeshSubnets) {
-			meshAnomalies = append(meshAnomalies, wgBroad)
-		}
-	}
-	for _, pr := range raw.TunnelMesh.PolicyRouteAnomalies {
-		meshAnomalies = append(meshAnomalies, pr)
-	}
-	if len(meshAnomalies) > 0 {
-		raw.TunnelMesh.RouteAnomalies = meshAnomalies
-		snap.TunnelMesh = raw.TunnelMesh
-		addHostEvent(
-			"biz_mesh_route_drift", "tunnel_mesh",
-			"虚拟组网（Tailscale / WireGuard / 策略路由）异常漂移", vault.SeverityWarning,
-			fmt.Sprintf("检测到 %d 项虚拟组网或 Linux 策略路由异常漂移", len(meshAnomalies)),
-			strings.Join(meshAnomalies[:min(3, len(meshAnomalies))], "；"),
-			fmt.Sprintf("%d 项路由信号", len(meshAnomalies)),
-			"host_mesh_audit",
-			"收敛 WireGuard AllowedIPs 至精确主机 /32 网段，核查 ip rule/策略路由表并关闭非预期 Exit Node / Subnet Route",
-			"检查 wg show、/etc/wireguard/*.conf 与 ip rule / ip route show table all，防止全网流量劫持或横向内网渗透。",
-			nil, meshAnomalies[:min(6, len(meshAnomalies))],
-		)
 	}
 
-	// Event: Pillar 8/9 - Webroot backup residue / recent suspicious scripts
-	if len(raw.WebrootFindings) > 0 {
+	// Event: Pillar 8/9 - Webroot backup residue / recent suspicious scripts (HARD REDLINE — never exemptible)
+	if len(snap.WebrootFindings) > 0 {
 		sev := vault.SeverityWarning
 		var samples []string
-		for _, wf := range raw.WebrootFindings {
+		for _, wf := range snap.WebrootFindings {
 			if wf.Severity == "critical" {
 				sev = vault.SeverityCritical
 			}
@@ -2069,9 +2407,9 @@ func BuildHostDefenseSnapshot(
 		addHostEvent(
 			"biz_webroot_ioc_or_backup", "ioc_attack",
 			"Web 目录备份残留或近期可疑脚本变更", sev,
-			fmt.Sprintf("Web 目录检出 %d 项备份残留或近期动态脚本变动", len(raw.WebrootFindings)),
+			fmt.Sprintf("Web 目录检出 %d 项备份残留或近期动态脚本变动", len(snap.WebrootFindings)),
 			strings.Join(samples[:min(3, len(samples))], "；"),
-			fmt.Sprintf("%d 项异常", len(raw.WebrootFindings)),
+			fmt.Sprintf("%d 项异常", len(snap.WebrootFindings)),
 			"webroot_ioc",
 			"立刻移出 Web 公开目录中的 .sql/.tar.gz/.bak/.env 备份文件并核验近期改动脚本",
 			"数据库备份应落盘至独立受限目录或异机只读拉取，严禁存放于 Web 根目录。",
@@ -2082,6 +2420,7 @@ func BuildHostDefenseSnapshot(
 	if snap.DefenseScore < 0 {
 		snap.DefenseScore = 0
 	}
+	sort.Strings(snap.ExemptedRules)
 	switch {
 	case snap.CriticalCount > 0 || snap.DefenseScore < 45:
 		snap.RiskLevel = vault.BusinessThreatCritical
@@ -2091,7 +2430,7 @@ func BuildHostDefenseSnapshot(
 		snap.RiskLevel = vault.BusinessThreatSafe
 	}
 
-	return snap, events
+	return &snap, events
 }
 
 // isNFTRuleSourceOrPrivateRestricted reports whether an nftables accept rule is scoped to

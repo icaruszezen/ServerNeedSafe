@@ -446,6 +446,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/business/assets/{id}", s.requireAuth(s.handleDeleteBusinessAsset))
 	s.mux.HandleFunc("POST /api/business/inspect", s.requireAuth(s.handleInspectBusiness))
 	s.mux.HandleFunc("PUT /api/business/policy", s.requireAuth(s.handleUpdateBusinessPolicy))
+	s.mux.HandleFunc("PUT /api/business/hosts/{id}/policy", s.requireAuth(s.handleUpdateBusinessHostPolicy))
 	s.mux.HandleFunc("POST /api/business/whitelist", s.requireAuth(s.handleAddBusinessWhitelist))
 	s.mux.HandleFunc("POST /api/business/events/status", s.requireAuth(s.handleUpdateBusinessEventStatus))
 	s.mux.HandleFunc("POST /api/business/events/clear-resolved", s.requireAuth(s.handleClearResolvedBusinessEvents))

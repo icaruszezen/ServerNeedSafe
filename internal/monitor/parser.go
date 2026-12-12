@@ -1015,6 +1015,12 @@ func ParseDeepTelemetry(raw string, snap *vault.ServerMonitorSnapshot, prev *vau
 	// 12. L3 Zero-AI Deep Security (FIM, Persistence, Suspicious Procs, High-Risk Outbound, Weak SSH Config)
 	var legacyPersistHash string
 	hasStructuredPersist := false
+	listeningTCPPorts := make(map[int]bool, len(snap.ListeningPorts))
+	for _, lp := range snap.ListeningPorts {
+		if strings.HasPrefix(strings.ToLower(lp.Proto), "tcp") && lp.Port > 0 {
+			listeningTCPPorts[lp.Port] = true
+		}
+	}
 	for _, l := range sections["SEC_DEEP"] {
 		switch {
 		case strings.HasPrefix(l, "FIM="):
@@ -1083,17 +1089,24 @@ func ParseDeepTelemetry(raw string, snap *vault.ServerMonitorSnapshot, prev *vau
 				snap.Security.SuspiciousProcs = append(snap.Security.SuspiciousProcs, sp)
 			}
 		case strings.HasPrefix(l, "OUTB="):
-			p := strings.SplitN(strings.TrimPrefix(l, "OUTB="), "|", 5)
+			p := strings.SplitN(strings.TrimPrefix(l, "OUTB="), "|", 6)
 			if len(p) >= 4 {
 				port, _ := strconv.Atoi(strings.TrimSpace(p[1]))
 				pid, _ := strconv.Atoi(strings.TrimSpace(p[2]))
+				if len(p) >= 6 {
+					lport, _ := strconv.Atoi(strings.TrimSpace(p[5]))
+					if lport > 0 && listeningTCPPorts[lport] {
+						// Defense-in-depth: skip inbound connections accepted on a known local TCP LISTEN port.
+						continue
+					}
+				}
 				oc := vault.OutboundConnStat{
 					RemoteIP:   strings.TrimSpace(p[0]),
 					RemotePort: port,
 					PID:        pid,
 					Process:    strings.TrimSpace(p[3]),
 				}
-				if len(p) == 5 {
+				if len(p) >= 5 {
 					oc.Reason = strings.TrimSpace(p[4])
 				}
 				snap.Security.SuspiciousOutbound = append(snap.Security.SuspiciousOutbound, oc)

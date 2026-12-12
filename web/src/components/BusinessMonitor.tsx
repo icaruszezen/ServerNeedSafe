@@ -71,13 +71,47 @@ import type {
   BusinessSettingsView,
   BusinessThreatLevel,
   CTDomainSnapshot,
+  ContainerExemptionRule,
   DualVerificationReport,
+  HostAuditPolicy,
   HostDefenseSnapshot,
   PreFlightGateReport,
   ServerView,
 } from '../types';
 
 export type BusinessSubTab = 'overview' | 'assets' | 'hosts' | 'backups' | 'events' | 'policy';
+
+const CONTAINER_CHECK_OPTIONS: { token: string; label: string; desc: string }[] = [
+  { token: 'host_network', label: 'hostNetwork', desc: '共享宿主机网络（如 3x-ui / RustDesk）' },
+  { token: 'docker_sock', label: 'docker.sock', desc: '挂载宿主机 Docker Socket（如 Dockge）' },
+  { token: 'no_mem_limit', label: '无内存上限', desc: '未配置 mem_limit' },
+  { token: 'no_pid_limit', label: '无 PID 上限', desc: '未配置 pids_limit' },
+  { token: 'privileged', label: 'privileged', desc: '特权模式（谨慎）' },
+  { token: 'host_pid', label: 'hostPID', desc: '共享宿主机进程空间（谨慎）' },
+];
+
+const EXEMPTIBLE_HOST_RULE_OPTIONS: { kind: string; label: string }[] = [
+  { kind: 'biz_443_blackhole_missing', label: '公网 IP :443 缺失默认黑洞' },
+  { kind: 'biz_fourway_boundary_drift', label: '四方网络边界对账偏差（非绕过/非高敏口）' },
+  { kind: 'biz_ssrf_colocation_jump', label: '同机共驻潜在本地 SSRF 跳板风险' },
+  { kind: 'biz_egress_unrestricted', label: '同机共驻缺少应用出网 Egress 隔离' },
+  { kind: 'biz_sshd_effective_weak', label: 'SSH 生效配置弱认证（仍强制拦截空密码）' },
+  { kind: 'biz_container_security_baseline', label: '容器安全基线整机豁免（推荐优先用单容器精确豁免）' },
+  { kind: 'biz_systemd_sandbox_missing', label: 'Systemd 守护进程沙箱缺失' },
+  { kind: 'biz_mesh_route_drift', label: '虚拟组网 / 策略路由异常漂移' },
+];
+
+function countHostPolicyExemptions(p?: HostAuditPolicy): number {
+  if (!p) return 0;
+  let cnt = 0;
+  if (p.allow_ssh_password_auth) cnt++;
+  if (p.allow_firewall_inactive) cnt++;
+  if (p.ignore_private_ssh_new_ip) cnt++;
+  cnt += p.expected_local_ports?.length || 0;
+  cnt += p.container_exemptions?.length || 0;
+  cnt += p.exempted_rules?.length || 0;
+  return cnt;
+}
 
 export interface BusinessMonitorProps {
   servers: ServerView[];
@@ -759,6 +793,12 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   // Safe IP block command preview modal
   const [blockModal, setBlockModal] = useState<{ ip: string; serverId?: string } | null>(null);
 
+  // Per-host audit policy / exemption modal
+  const [hostPolicyModalHost, setHostPolicyModalHost] = useState<HostDefenseSnapshot | null>(null);
+  const [hostPolicyDraft, setHostPolicyDraft] = useState<HostAuditPolicy>({});
+  const [hostPolicyPortsText, setHostPolicyPortsText] = useState('');
+  const [savingHostPolicy, setSavingHostPolicy] = useState(false);
+
   const serverMap = useMemo(() => {
     const m: Record<string, ServerView> = {};
     for (const s of servers) m[s.id] = s;
@@ -1427,7 +1467,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
 
   const triggerAIDiagnoseHost = (hs: HostDefenseSnapshot) => {
     const lines: string[] = [];
-    if (hs.blackhole_443.status === 'leaked') lines.push(`- 443 黑洞缺失：${hs.blackhole_443.detail}`);
+    if (hs.blackhole_443.status === 'leaked' && !hs.blackhole_443.policy_exempted)
+      lines.push(`- 443 黑洞缺失：${hs.blackhole_443.detail}`);
     const bypass = (hs.network_boundary || []).filter((n) => n.bypass_firewall || n.risk_level === 'critical');
     if (bypass.length > 0) lines.push(`- 四方网络边界高危项：${bypass.map((b) => `:${b.port}(${b.summary})`).join('；')}`);
     if (hs.privilege_inversions?.length) lines.push(`- 权限倒挂：${hs.privilege_inversions.map((p) => p.detail).join('；')}`);
@@ -1435,6 +1476,123 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     if (hs.ssrf_risk.risk_level !== 'safe') lines.push(`- 同机 SSRF 跳板：${hs.ssrf_risk.summary}`);
     const prompt = `请对主机「${hs.server_name} (${hs.server_host})」的主机纵深安全底座（当前得分 ${hs.defense_score}/100）做深度只读核查与加固方案：\n${lines.join('\n') || '请全面核查 443 黑洞、四方边界、权限倒挂与容器基线。'}`;
     onDiagnoseWithAI(hs.server_id, prompt);
+  };
+
+  const openHostPolicyModal = (hs: HostDefenseSnapshot) => {
+    const existing = overview?.settings?.host_policies?.[hs.server_id];
+    const cloned: HostAuditPolicy = {
+      allow_ssh_password_auth: Boolean(existing?.allow_ssh_password_auth),
+      allow_firewall_inactive: Boolean(existing?.allow_firewall_inactive),
+      ignore_private_ssh_new_ip: Boolean(existing?.ignore_private_ssh_new_ip),
+      expected_local_ports: [...(existing?.expected_local_ports || [])],
+      container_exemptions: (existing?.container_exemptions || []).map((ce) => ({
+        container: ce.container,
+        allowed_checks: [...(ce.allowed_checks || [])],
+        note: ce.note || '',
+      })),
+      exempted_rules: [...(existing?.exempted_rules || [])],
+      notes: existing?.notes || '',
+    };
+    setHostPolicyDraft(cloned);
+    setHostPolicyPortsText((cloned.expected_local_ports || []).join(', '));
+    setHostPolicyModalHost(hs);
+  };
+
+  const quickToggleContainerExemption = (containerName: string, token: string) => {
+    setHostPolicyDraft((prev) => {
+      const list = (prev.container_exemptions || []).map((ce) => ({
+        ...ce,
+        allowed_checks: [...(ce.allowed_checks || [])],
+      }));
+      const idx = list.findIndex((ce) => ce.container.toLowerCase() === containerName.toLowerCase());
+      if (idx >= 0) {
+        const cur = list[idx].allowed_checks;
+        if (cur.includes(token)) {
+          const nextChecks = cur.filter((c) => c !== token);
+          if (nextChecks.length === 0) {
+            list.splice(idx, 1);
+          } else {
+            list[idx].allowed_checks = nextChecks;
+          }
+        } else {
+          list[idx].allowed_checks = [...cur, token];
+        }
+      } else {
+        list.push({ container: containerName, allowed_checks: [token], note: '' });
+      }
+      return { ...prev, container_exemptions: list };
+    });
+  };
+
+  const quickAddExpectedLocalPort = (port: number) => {
+    const existing = hostPolicyPortsText
+      .split(/[\s,，;；]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+    if (!existing.includes(port)) {
+      const next = [...existing, port].sort((a, b) => a - b);
+      setHostPolicyPortsText(next.join(', '));
+    }
+  };
+
+  const handleSaveHostPolicy = async (e: React.FormEvent, resetAll = false) => {
+    e.preventDefault();
+    if (!hostPolicyModalHost || savingHostPolicy) return;
+    setSavingHostPolicy(true);
+    try {
+      let payload: HostAuditPolicy = {};
+      if (!resetAll) {
+        const parsedPorts: number[] = [];
+        for (const rawTok of hostPolicyPortsText.split(/[\s,，;；]+/)) {
+          const t = rawTok.trim();
+          if (!t) continue;
+          const n = Number(t);
+          if (!Number.isInteger(n) || n <= 0 || n > 65535) {
+            onNotify(`无效的本地端口号：${t}（须为 1~65535 整数）`);
+            setSavingHostPolicy(false);
+            return;
+          }
+          if (!parsedPorts.includes(n)) parsedPorts.push(n);
+        }
+        const cleanedContainers: ContainerExemptionRule[] = (hostPolicyDraft.container_exemptions || [])
+          .map((ce) => ({
+            container: ce.container.trim(),
+            allowed_checks: (ce.allowed_checks || []).filter(Boolean),
+            note: (ce.note || '').trim(),
+          }))
+          .filter((ce) => ce.container !== '' && ce.allowed_checks.length > 0);
+        payload = {
+          allow_ssh_password_auth: Boolean(hostPolicyDraft.allow_ssh_password_auth),
+          allow_firewall_inactive: Boolean(hostPolicyDraft.allow_firewall_inactive),
+          ignore_private_ssh_new_ip: Boolean(hostPolicyDraft.ignore_private_ssh_new_ip),
+          expected_local_ports: parsedPorts,
+          container_exemptions: cleanedContainers,
+          exempted_rules: hostPolicyDraft.exempted_rules || [],
+          notes: (hostPolicyDraft.notes || '').trim(),
+        };
+      }
+      const res = await api.updateBusinessHostPolicy(hostPolicyModalHost.server_id, payload);
+      onBadgeChange?.(
+        res.business_active_alerts,
+        res.business_undiscovered,
+        res.business_attack_chains
+      );
+      const monNote =
+        res.resolved_monitor_alerts && res.resolved_monitor_alerts > 0
+          ? `，并同步消除 ${res.resolved_monitor_alerts} 条监控中心告警`
+          : '';
+      onNotify(
+        resetAll
+          ? `已清空「${hostPolicyModalHost.server_name}」自定义豁免并重新计算评分`
+          : `已保存「${hostPolicyModalHost.server_name}」安全策略并立即重算评分（当前 ${res.host_snapshot?.defense_score ?? '—'}/100）${monNote}`
+      );
+      setHostPolicyModalHost(null);
+      await loadOverview(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存主机规则策略失败');
+    } finally {
+      setSavingHostPolicy(false);
+    }
   };
 
   const filteredAssets = useMemo(() => {
@@ -2926,6 +3084,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
             overview.host_snapshots.map((hs) => {
               const isOpen = expandedHosts[hs.server_id] !== false;
               const tm = threatMeta(hs.risk_level);
+              const hostPol = overview.settings?.host_policies?.[hs.server_id];
+              const hostPolCount = countHostPolicyExemptions(hostPol);
               return (
                 <div key={hs.server_id} className="panel biz-host-card">
                   <div
@@ -2941,9 +3101,17 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       {hs.is_private_host && (
                         <span
                           className="pill pill-teal"
-                          title="自动识别为私网/局域网节点，已豁免公网暴露与出网隔离类规则，仍保留内部权限/容器/SSHD基线审计"
+                          title="自动识别为私网/局域网节点，已豁免公网暴露与出网隔离类规则，仍保留内部权限/容器/SSHD基线审计（可在「规则豁免」按需放宽）"
                         >
                           私网节点
+                        </span>
+                      )}
+                      {hostPolCount > 0 && (
+                        <span
+                          className="pill pill-teal"
+                          title={`该主机已配置 ${hostPolCount} 项自定义审计豁免（点击右侧「规则豁免」管理）`}
+                        >
+                          策略豁免 {hostPolCount}
                         </span>
                       )}
                       <span className={`pill pill-${tm.tone}`}>{tm.label}</span>
@@ -2955,6 +3123,14 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       )}
                     </div>
                     <div className="inline-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => openHostPolicyModal(hs)}
+                        title="按主机配置允许项（如内网 SSH 密码登录、容器基线精细豁免、预期本地端口白名单）"
+                      >
+                        <SlidersHorizontal size={12} /> 规则豁免
+                      </button>
                       <button
                         type="button"
                         className="btn btn-secondary btn-xs"
@@ -2985,17 +3161,29 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       {/* Quick Posture Strip */}
                       <div className="biz-host-strip">
                         <div className="biz-strip-cell">
-                          <span className="biz-kv-label">公网 IP :443 默认黑洞</span>
+                          <span className="biz-kv-label">
+                            公网 IP :443 默认黑洞
+                            {hs.blackhole_443.listener_process && (
+                              <span className="mono muted-inline" style={{ marginLeft: 6 }}>
+                                ({hs.blackhole_443.listener_process})
+                              </span>
+                            )}
+                          </span>
                           <strong
                             className={
-                              hs.blackhole_443.status === 'leaked'
+                              hs.blackhole_443.policy_exempted
+                                ? 'text-teal'
+                                : hs.blackhole_443.status === 'leaked'
                                 ? 'text-danger'
                                 : hs.blackhole_443.status === 'protected'
                                 ? 'text-green'
                                 : ''
                             }
+                            title={hs.blackhole_443.detail || undefined}
                           >
-                            {hs.blackhole_443.status === 'leaked'
+                            {hs.blackhole_443.policy_exempted
+                              ? `策略已豁免（原始：${hs.blackhole_443.detail || '泄露'}）`
+                              : hs.blackhole_443.status === 'leaked'
                               ? `泄露 (${hs.blackhole_443.detail})`
                               : hs.blackhole_443.status === 'protected'
                               ? '黑洞保护有效'
@@ -3004,9 +3192,24 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         </div>
                         <div className="biz-strip-cell">
                           <span className="biz-kv-label">sshd -T 生效认证</span>
-                          <strong className={hs.sshd_posture.weak_findings?.length ? 'text-danger' : 'text-green'}>
+                          <strong
+                            className={
+                              hs.sshd_posture.weak_findings?.length
+                                ? 'text-danger'
+                                : hs.sshd_posture.policy_exempted
+                                ? 'text-teal'
+                                : 'text-green'
+                            }
+                            title={
+                              hs.sshd_posture.exempted_findings?.length
+                                ? `已按主机策略豁免：${hs.sshd_posture.exempted_findings.join('；')}`
+                                : undefined
+                            }
+                          >
                             {hs.sshd_posture.weak_findings?.length
                               ? hs.sshd_posture.weak_findings.join('；')
+                              : hs.sshd_posture.policy_exempted
+                              ? `策略已豁免（允许密码登录，仍禁空密码：${(hs.sshd_posture.exempted_findings || []).join('；')}）`
                               : hs.sshd_posture.checked
                               ? '仅公钥认证达标'
                               : '未检出'}
@@ -3020,8 +3223,11 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                                 ? 'text-danger'
                                 : hs.ssrf_risk.risk_level === 'warning'
                                 ? 'text-amber'
+                                : hs.ssrf_risk.policy_exempted
+                                ? 'text-teal'
                                 : 'text-green'
                             }
+                            title={hs.ssrf_risk.exempt_reason || undefined}
                           >
                             {hs.ssrf_risk.summary || '未发现公网 Web 与本地高敏口共驻风险'}
                           </strong>
@@ -3032,19 +3238,30 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                             className={
                               hs.egress_audit?.imds_v1_exposed
                                 ? 'text-danger'
+                                : hs.egress_audit?.policy_exempted
+                                ? 'text-teal'
                                 : hs.egress_audit?.issues?.length
                                 ? 'text-amber'
                                 : 'text-green'
                             }
+                            title={hs.egress_audit?.exempt_reason || undefined}
                           >
                             {hs.egress_audit?.imds_v1_exposed
                               ? `高危：IMDSv1 可直连 (HTTP ${hs.egress_audit.imds_status_code || 200})！请切 IMDSv2`
                               : hs.is_private_host
                               ? '私网节点（已豁免公网出网隔离规则）'
+                              : hs.egress_audit?.policy_exempted
+                              ? `策略已豁免（${hs.egress_audit.exempt_reason || '已按主机策略放行'}）`
                               : hs.egress_audit?.checked
-                              ? `${hs.egress_audit.imds_v1_checked ? 'IMDSv1 已禁用/不可达' : '未检出云元数据'} · ${
-                                  hs.egress_audit.blocks_private_net || hs.egress_audit.blocks_metadata
-                                    ? '已配置出网封禁'
+                              ? `${
+                                  hs.egress_audit.imds_v1_checked && hs.egress_audit.imds_status_code === 0
+                                    ? '裸金属/无 IMDS'
+                                    : hs.egress_audit.imds_v1_checked
+                                    ? 'IMDSv1 已禁用'
+                                    : '未检出云元数据'
+                                } · ${
+                                  hs.egress_audit.blocks_private_net
+                                    ? '已配置私网出网封禁'
                                     : '未检出出网私网封禁规则'
                                 }`
                               : '待下次纵深巡检'}
@@ -3240,8 +3457,27 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           ) : (
                             <ul className="biz-finding-list">
                               {(hs.container_risks || []).map((c, i) => (
-                                <li key={`c-${i}`} className={c.severity === 'critical' ? 'text-danger' : 'text-amber'}>
-                                  [容器 {c.name}] {c.issues.join('；')}
+                                <li
+                                  key={`c-${i}`}
+                                  className={
+                                    c.policy_exempted
+                                      ? 'muted-inline'
+                                      : c.severity === 'critical'
+                                      ? 'text-danger'
+                                      : 'text-amber'
+                                  }
+                                >
+                                  [容器 {c.name}]{' '}
+                                  {c.issues && c.issues.length > 0 ? c.issues.join('；') : ''}
+                                  {c.exempted_issues && c.exempted_issues.length > 0 && (
+                                    <span
+                                      className="pill pill-teal"
+                                      style={{ marginLeft: c.issues?.length ? 6 : 0, fontSize: 11 }}
+                                      title={`策略已豁免：${c.exempted_issues.join('；')}`}
+                                    >
+                                      策略已豁免：{c.exempted_issues.join('；')}
+                                    </span>
+                                  )}
                                 </li>
                               ))}
                               {(hs.systemd_sandbox_risks || []).map((s, i) => (
@@ -6226,6 +6462,362 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 <button type="submit" className="btn btn-primary btn-sm" disabled={savingDrill}>
                   <CheckCircle2 size={14} /> {savingDrill ? '记录中…' : '确认登记演练'}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================
+          MODAL: PER-HOST AUDIT POLICY & EXEMPTIONS
+      ================================================================ */}
+      {hostPolicyModalHost && (
+        <div
+          className="modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setHostPolicyModalHost(null)}
+        >
+          <div className="na-modal" style={{ maxWidth: 740 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">
+                  单主机安全规则豁免 · {hostPolicyModalHost.server_name}
+                </h3>
+                <p className="modal-subtitle">
+                  <span className="mono">{hostPolicyModalHost.server_host}</span>
+                  {hostPolicyModalHost.is_private_host ? ' · 私网/局域网节点' : ' · 公网节点'}
+                  {' · '}保存后立即基于当前快照重算评分与告警，原始状态仍保留「策略已豁免」审计标注
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm btn-icon"
+                aria-label="关闭弹窗"
+                onClick={() => setHostPolicyModalHost(null)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <form className="biz-modal-form" onSubmit={(e) => void handleSaveHostPolicy(e, false)}>
+              <div className="na-modal-body" style={{ maxHeight: '70vh', overflowY: 'auto' }}>
+                {/* Section 1: Semantic toggles */}
+                <div className="biz-subblock" style={{ marginTop: 0 }}>
+                  <div className="biz-subblock-title">
+                    <KeyRound size={13} /> 1. 认证与内网主机常用允许项
+                  </div>
+                  <div className="na-check-list">
+                    <label className="biz-modal-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(hostPolicyDraft.allow_ssh_password_auth)}
+                        onChange={(e) =>
+                          setHostPolicyDraft({
+                            ...hostPolicyDraft,
+                            allow_ssh_password_auth: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        允许 SSH 密码 / 键盘交互登录（适合内网软路由、局域网宿主机；
+                        <strong>仍强制拦截 PermitEmptyPasswords=yes 空密码</strong>）
+                      </span>
+                    </label>
+                    <label className="biz-modal-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(hostPolicyDraft.allow_firewall_inactive)}
+                        onChange={(e) =>
+                          setHostPolicyDraft({
+                            ...hostPolicyDraft,
+                            allow_firewall_inactive: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        允许宿主机关闭防火墙（监控中心 <code className="mono">firewall_inactive</code> 不再告警）
+                      </span>
+                    </label>
+                    <label className="biz-modal-check-row">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(hostPolicyDraft.ignore_private_ssh_new_ip)}
+                        onChange={(e) =>
+                          setHostPolicyDraft({
+                            ...hostPolicyDraft,
+                            ignore_private_ssh_new_ip: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        忽略内网 / Tailscale 动态来源 IP 登录告警（监控中心{' '}
+                        <code className="mono">ssh_new_login_ip</code> 放行 RFC1918/100.64/10，未知公网 IP 仍强制告警）
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Section 2: Container-level granular exemptions */}
+                <div className="biz-subblock" style={{ marginTop: 12 }}>
+                  <div className="biz-subblock-title" style={{ justifyContent: 'space-between' }}>
+                    <span>
+                      <Shield size={13} /> 2. 容器安全基线精确豁免（按容器名单独放行某项检查，其余限制继续生效）
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() =>
+                        setHostPolicyDraft((prev) => ({
+                          ...prev,
+                          container_exemptions: [
+                            ...(prev.container_exemptions || []),
+                            { container: '', allowed_checks: ['host_network'], note: '' },
+                          ],
+                        }))
+                      }
+                    >
+                      <Plus size={12} /> 新增容器行
+                    </button>
+                  </div>
+
+                  {/* Quick-add chips from currently observed containers */}
+                  {(hostPolicyModalHost.container_risks || []).length > 0 && (
+                    <div className="biz-tag-row" style={{ marginBottom: 8 }}>
+                      <span className="muted-inline" style={{ fontSize: 11 }}>
+                        快捷勾选当前容器：
+                      </span>
+                      {(hostPolicyModalHost.container_risks || []).flatMap((c) => {
+                        const chips: { key: string; token: string; label: string }[] = [];
+                        if (c.docker_sock_mounted)
+                          chips.push({ key: `${c.name}:docker_sock`, token: 'docker_sock', label: `${c.name} · docker.sock` });
+                        if (c.host_network)
+                          chips.push({ key: `${c.name}:host_network`, token: 'host_network', label: `${c.name} · hostNetwork` });
+                        if (c.no_mem_limit)
+                          chips.push({ key: `${c.name}:no_mem_limit`, token: 'no_mem_limit', label: `${c.name} · 无内存上限` });
+                        if (c.no_pid_limit)
+                          chips.push({ key: `${c.name}:no_pid_limit`, token: 'no_pid_limit', label: `${c.name} · 无PID上限` });
+                        return chips.map((ch) => {
+                          const active = (hostPolicyDraft.container_exemptions || []).some(
+                            (ce) =>
+                              ce.container.toLowerCase() === c.name.toLowerCase() &&
+                              ce.allowed_checks.includes(ch.token)
+                          );
+                          return (
+                            <button
+                              key={ch.key}
+                              type="button"
+                              className={`pill ${active ? 'pill-teal' : 'pill-muted'}`}
+                              style={{ cursor: 'pointer', border: 'none', fontSize: 11 }}
+                              onClick={() => quickToggleContainerExemption(c.name, ch.token)}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {ch.label}
+                            </button>
+                          );
+                        });
+                      })}
+                    </div>
+                  )}
+
+                  {(hostPolicyDraft.container_exemptions || []).length === 0 ? (
+                    <div className="muted-inline" style={{ fontSize: 12 }}>
+                      暂未配置单容器豁免规则。可点击上方快捷标签或「新增容器行」精准豁免（例如仅放行 dockge 的 docker.sock 或 3xui_node 的 hostNetwork）。
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {(hostPolicyDraft.container_exemptions || []).map((ce, idx) => (
+                        <div
+                          key={idx}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: '1px solid var(--border)',
+                            background: 'var(--bg-subtle, rgba(255,255,255,0.02))',
+                          }}
+                        >
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                            <input
+                              className="input mono"
+                              style={{ flex: 1 }}
+                              placeholder="精确容器名（如 dockge、3xui_node）或 *"
+                              value={ce.container}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setHostPolicyDraft((prev) => {
+                                  const next = [...(prev.container_exemptions || [])];
+                                  next[idx] = { ...next[idx], container: val };
+                                  return { ...prev, container_exemptions: next };
+                                });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              title="删除此容器规则"
+                              onClick={() =>
+                                setHostPolicyDraft((prev) => ({
+                                  ...prev,
+                                  container_exemptions: (prev.container_exemptions || []).filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                }))
+                              }
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                            {CONTAINER_CHECK_OPTIONS.map((opt) => {
+                              const checked = (ce.allowed_checks || []).includes(opt.token);
+                              return (
+                                <label
+                                  key={opt.token}
+                                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' }}
+                                  title={opt.desc}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      setHostPolicyDraft((prev) => {
+                                        const next = [...(prev.container_exemptions || [])];
+                                        const cur = next[idx].allowed_checks || [];
+                                        next[idx] = {
+                                          ...next[idx],
+                                          allowed_checks: e.target.checked
+                                            ? [...cur.filter((x) => x !== opt.token), opt.token]
+                                            : cur.filter((x) => x !== opt.token),
+                                        };
+                                        return { ...prev, container_exemptions: next };
+                                      });
+                                    }}
+                                  />
+                                  <span>{opt.label}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Section 3: Expected non-public local ports */}
+                <div className="biz-subblock" style={{ marginTop: 12 }}>
+                  <div className="biz-subblock-title">
+                    <Database size={13} /> 3. 同机预期非公网本地端口白名单（SSRF 共驻去噪）
+                  </div>
+                  {(hostPolicyModalHost.ssrf_risk?.local_high_risk_listeners || []).some(
+                    (l) => !l.public_exposed
+                  ) && (
+                    <div className="biz-tag-row" style={{ marginBottom: 8 }}>
+                      <span className="muted-inline" style={{ fontSize: 11 }}>
+                        当前本机非公网高敏口：
+                      </span>
+                      {(hostPolicyModalHost.ssrf_risk?.local_high_risk_listeners || [])
+                        .filter((l) => !l.public_exposed)
+                        .map((l) => (
+                          <button
+                            key={`${l.bind_addr}:${l.port}`}
+                            type="button"
+                            className="pill pill-muted mono"
+                            style={{ cursor: 'pointer', border: 'none', fontSize: 11 }}
+                            onClick={() => quickAddExpectedLocalPort(l.port)}
+                          >
+                            + :{l.port} ({l.service_label} @ {l.bind_addr})
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <input
+                      className="input mono"
+                      value={hostPolicyPortsText}
+                      onChange={(e) => setHostPolicyPortsText(e.target.value)}
+                      placeholder="逗号分隔端口号，例如：5432, 6379（仅对 127.0.0.1 / Tailscale 非公网绑定生效；若误绑 0.0.0.0 仍强制高危告警）"
+                    />
+                  </div>
+                </div>
+
+                {/* Section 4: Host-level exemptible rules */}
+                <div className="biz-subblock" style={{ marginTop: 12 }}>
+                  <div className="biz-subblock-title">
+                    <ShieldAlert size={13} /> 4. 按主机豁免业务规则（硬红线受护栏保护，不可豁免）
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+                      gap: '6px 14px',
+                    }}
+                  >
+                    {EXEMPTIBLE_HOST_RULE_OPTIONS.map((opt) => {
+                      const checked = (hostPolicyDraft.exempted_rules || []).includes(opt.kind);
+                      return (
+                        <label key={opt.kind} className="biz-modal-check-row">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setHostPolicyDraft((prev) => {
+                                const cur = prev.exempted_rules || [];
+                                return {
+                                  ...prev,
+                                  exempted_rules: e.target.checked
+                                    ? [...cur.filter((k) => k !== opt.kind), opt.kind]
+                                    : cur.filter((k) => k !== opt.kind),
+                                };
+                              });
+                            }}
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <div className="muted-inline" style={{ fontSize: 11, marginTop: 8 }}>
+                    强制安全护栏（不可豁免）：SSH 空密码（PermitEmptyPasswords=yes）、UID=0 权限倒挂、云元数据 IMDSv1 裸奔、Docker NAT 绕过防火墙、0.0.0.0 高敏口暴露与 Web 目录备份/IOC 残留。
+                  </div>
+                </div>
+
+                {/* Notes */}
+                <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+                  <label className="field-label">
+                    <span>豁免原因备注</span>
+                    <span className="field-hint">可选 · 方便后续审计追溯</span>
+                  </label>
+                  <input
+                    className="input"
+                    value={hostPolicyDraft.notes || ''}
+                    onChange={(e) =>
+                      setHostPolicyDraft({ ...hostPolicyDraft, notes: e.target.value })
+                    }
+                    placeholder="例如：家庭内网软路由允许 LAN 密码登录；主库 5432 仅监听 Tailscale 供备份"
+                  />
+                </div>
+              </div>
+              <div className="modal-footer" style={{ justifyContent: 'space-between' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={savingHostPolicy}
+                  onClick={(e) => void handleSaveHostPolicy(e, true)}
+                >
+                  <RotateCcw size={13} /> 清空本机豁免
+                </button>
+                <div className="inline-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setHostPolicyModalHost(null)}
+                  >
+                    取消
+                  </button>
+                  <button type="submit" className="btn btn-primary btn-sm" disabled={savingHostPolicy}>
+                    <Save size={14} /> {savingHostPolicy ? '保存并重算中…' : '保存并立即重算'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

@@ -100,6 +100,7 @@ import type {
   BusinessSettingsView,
   CTDomainSnapshot,
   DualVerificationReport,
+  HostAuditPolicy,
   HostDefenseSnapshot,
   PreFlightGateReport,
   WorkspaceBootstrapResponse,
@@ -1824,6 +1825,20 @@ export const api = {
       settings: BusinessSettingsView;
       runtime: BusinessRuntimeStatus;
     }>('PUT', '/api/business/policy', payload),
+
+  updateBusinessHostPolicy: (serverId: string, policy: HostAuditPolicy) =>
+    requestJSON<{
+      ok: boolean;
+      server_id: string;
+      policy: HostAuditPolicy;
+      settings: BusinessSettingsView;
+      host_snapshot?: HostDefenseSnapshot;
+      attack_chains?: AttackChainFinding[];
+      resolved_monitor_alerts?: number;
+      business_active_alerts: number;
+      business_undiscovered: number;
+      business_attack_chains: number;
+    }>('PUT', `/api/business/hosts/${encodeURIComponent(serverId)}/policy`, policy),
 
   addBusinessWhitelist: (ip: string, asset_id = '') =>
     requestJSON<{

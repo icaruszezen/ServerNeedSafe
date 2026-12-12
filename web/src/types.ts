@@ -2646,6 +2646,22 @@ export interface BusinessAssetView {
   updated_at: string;
 }
 
+export interface ContainerExemptionRule {
+  container: string;
+  allowed_checks: string[];
+  note?: string;
+}
+
+export interface HostAuditPolicy {
+  allow_ssh_password_auth?: boolean;
+  allow_firewall_inactive?: boolean;
+  ignore_private_ssh_new_ip?: boolean;
+  expected_local_ports?: number[];
+  container_exemptions?: ContainerExemptionRule[];
+  exempted_rules?: string[];
+  notes?: string;
+}
+
 export interface BusinessSettingsView {
   enabled: boolean;
   interval_sec: number;
@@ -2679,6 +2695,7 @@ export interface BusinessSettingsView {
   custom_webhook_display?: string;
   rules: BusinessRule[];
   assets: BusinessAssetView[];
+  host_policies?: Record<string, HostAuditPolicy>;
   ignored_discoveries: string[];
 }
 
@@ -2722,6 +2739,8 @@ export interface HostBlackhole443Result {
   leaked_redirect?: string;
   leaked_server_header?: string;
   vantage?: string;
+  listener_process?: string;
+  policy_exempted?: boolean;
   status: 'protected' | 'leaked' | 'closed' | 'error' | 'unchecked' | string;
   detail?: string;
   checked_at?: string;
@@ -2755,6 +2774,8 @@ export interface LocalListenerItem {
   category: string;
   service_label: string;
   public_exposed: boolean;
+  exempted?: boolean;
+  exempt_reason?: string;
 }
 
 export interface HostSSRFRiskMatrix {
@@ -2764,6 +2785,8 @@ export interface HostSSRFRiskMatrix {
   has_tunnel_server: boolean;
   metadata_v1_suspected?: boolean;
   risk_level: 'safe' | 'warning' | 'critical' | string;
+  policy_exempted?: boolean;
+  exempt_reason?: string;
   summary?: string;
 }
 
@@ -2787,6 +2810,8 @@ export interface SSHDEffectivePosture {
   permit_root_login?: string;
   permit_empty_passwords?: string;
   weak_findings?: string[];
+  exempted_findings?: string[];
+  policy_exempted?: boolean;
 }
 
 export interface ContainerSecurityFinding {
@@ -2801,7 +2826,9 @@ export interface ContainerSecurityFinding {
   no_mem_limit: boolean;
   no_pid_limit: boolean;
   issues: string[];
-  severity: 'warning' | 'critical' | string;
+  exempted_issues?: string[];
+  policy_exempted?: boolean;
+  severity: 'exempted' | 'warning' | 'critical' | string;
 }
 
 export interface SystemdSandboxFinding {
@@ -2834,6 +2861,8 @@ export interface HostEgressAudit {
   blocks_metadata?: boolean;
   egress_rules_found?: string[];
   issues?: string[];
+  policy_exempted?: boolean;
+  exempt_reason?: string;
 }
 
 export interface HostTunnelMeshSummary {
@@ -2882,6 +2911,7 @@ export interface HostDefenseSnapshot {
   os_distro_version?: string;
   components?: HostComponentFingerprint[];
   webroot_findings?: WebrootIOCFinding[];
+  exempted_rules?: string[];
   active_issue_count: number;
   critical_count: number;
   warning_count: number;
