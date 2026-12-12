@@ -126,12 +126,12 @@ type InspectResult struct {
 // Service manages 7x24 unified business monitoring, host defense-in-depth posture sweeps,
 // full-stack discovery, cross-layer attack chain synthesis, and bidirectional AlertCenter/Webhook/QQBot delivery.
 type Service struct {
-	store           *vault.Store
-	monitor         *monitor.Engine
-	httpClient      *http.Client
-	scriptRunner      ScriptRunner
-	ctBaseURL         string
-	disableAutoLoop   bool
+	store               *vault.Store
+	monitor             *monitor.Engine
+	httpClient          *http.Client
+	scriptRunner        ScriptRunner
+	ctBaseURL           string
+	disableAutoLoop     bool
 	limiter             *targetRateLimiter
 	postHostSweepHook   func()
 	postHostHookRunning bool
@@ -1060,7 +1060,8 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 	}
 
 	durationMs := max(1, time.Since(start).Milliseconds())
-	snap, hostEvents := BuildHostDefenseSnapshot(srv, raw, blackhole, pubReach, pubVantage, hostedAssets, durationMs, now)
+	hostPolicy := s.store.GetHostAuditPolicy(srv.ID)
+	snap, hostEvents := BuildHostDefenseSnapshotWithPolicy(srv, raw, blackhole, pubReach, pubVantage, hostedAssets, hostPolicy, durationMs, now)
 	snap.SkippedHeavy = skipHeavy
 
 	// Preserve previous webroot IOC findings when heavy filesystem scan was shed due to host CPU overload.
@@ -1119,6 +1120,82 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 		s.triggerPostHostSweepHook()
 	}
 	return snap, nil
+}
+
+// ReconcileHostPolicy immediately re-evaluates a host's latest cached HostDefenseSnapshot against its updated
+// HostAuditPolicy in memory (no SSH roundtrip required), resolves/re-opens stateful host alerts in both
+// business_runtime and AlertCenter, and re-synthesizes cross-layer attack chains.
+func (s *Service) ReconcileHostPolicy(serverID string) (*vault.HostDefenseSnapshot, []vault.AttackChainFinding, error) {
+	if s == nil || s.store == nil || !s.store.IsReady() {
+		return nil, nil, vault.ErrVaultLocked
+	}
+	sid := strings.TrimSpace(serverID)
+	if sid == "" {
+		return nil, nil, vault.ErrInvalidInput
+	}
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return nil, nil, err
+	}
+	rt := s.store.GetBusinessRuntimeState()
+	prev := rt.HostSnapshots[sid]
+	if prev == nil || !prev.Reachable {
+		chains := s.recomputeAndDispatchAttackChains()
+		return prev, chains, nil
+	}
+
+	srvPort := 22
+	if servers, sErr := s.store.ListServers(); sErr == nil {
+		for _, srv := range servers {
+			if srv.ID == sid {
+				srvPort = srv.Port
+				break
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	hostPolicy := s.store.GetHostAuditPolicy(sid)
+	updatedSnap, hostEvents := EvaluateHostDefenseSnapshot(prev, srvPort, hostPolicy, now)
+
+	enabledRules := make(map[string]bool, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		enabledRules[r.Kind] = r.Enabled
+	}
+	var activeEvents []vault.BusinessSecurityEvent
+	for _, ev := range hostEvents {
+		if en, ok := enabledRules[ev.RuleKind]; !ok || en {
+			activeEvents = append(activeEvents, ev)
+		}
+	}
+
+	statefulHostRules := map[string]bool{
+		"biz_docker_bypass_firewall":      true,
+		"biz_internal_port_public":        true,
+		"biz_fourway_boundary_drift":      true,
+		"biz_ssrf_colocation_jump":        true,
+		"biz_imdsv1_exposed":              true,
+		"biz_egress_unrestricted":         true,
+		"biz_privilege_inversion":         true,
+		"biz_sshd_effective_weak":         true,
+		"biz_container_security_baseline": true,
+		"biz_systemd_sandbox_missing":     true,
+		"biz_mesh_route_drift":            true,
+	}
+	if updatedSnap.Blackhole443.Checked && updatedSnap.Blackhole443.Status != "unchecked" && updatedSnap.Blackhole443.Status != "error" {
+		statefulHostRules["biz_443_blackhole_missing"] = true
+	}
+	if !updatedSnap.SkippedHeavy {
+		statefulHostRules["biz_webroot_ioc_or_backup"] = true
+	}
+
+	triggered, resolved, recErr := s.store.RecordHostDefenseSweep(updatedSnap, activeEvents, statefulHostRules)
+	if recErr != nil {
+		return nil, nil, recErr
+	}
+	s.dispatchAlerts(cfg, triggered, resolved)
+	chains := s.recomputeAndDispatchAttackChains()
+	return updatedSnap, chains, nil
 }
 
 func (s *Service) inspectAssetInternal(

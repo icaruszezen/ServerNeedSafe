@@ -49,7 +49,7 @@ func SynthesizeAttackChains(
 				continue
 			}
 		}
-		hasOSINTLeak := hsnap.Blackhole443.Status == "leaked"
+		hasOSINTLeak := hsnap.Blackhole443.Status == "leaked" && !hsnap.Blackhole443.PolicyExempted
 		osintEvidence := hsnap.Blackhole443.Detail
 
 		var relatedAssetIDs, relatedAssetNames []string
@@ -108,6 +108,7 @@ func SynthesizeAttackChains(
 				sev = vault.SeverityCritical
 				conf = "high"
 			}
+			choke443Step, _ := blackhole443RemediationGuidance(hsnap.Blackhole443.ListenerProcess)
 			chains = append(chains, vault.AttackChainFinding{
 				ID:          "chain-osint-ssrf-" + sid,
 				ChainType:   "osint_ssrf_intranet",
@@ -118,8 +119,8 @@ func SynthesizeAttackChains(
 				ChokePoint:  "立刻停用多余本地穿透监听与面板 + 补齐 443 默认黑洞 + 边缘 CMS 与跳板机拆离",
 				RemediationSteps: []string{
 					"从客户端与服务端双侧清理已停用或非必要的本地穿透监听端口",
-					"在反代补齐 default_server 443 黑洞（ssl_reject_handshake on）并拆分跨组 SAN 证书",
-					"高风险 CMS / 可拉取外部 URL 的 Web 服务与穿透服务端物理拆机隔离，并在应用出网侧封禁 127.0.0.0/8 与 RFC1918",
+					choke443Step + "，并拆分跨组 SAN 证书",
+					"高风险 CMS / 可拉取外部 URL 的 Web 服务与穿透服务端物理拆机隔离，并在应用出网侧封禁无关私有网段与元数据地址",
 				},
 				ServerIDs:   []string{sid},
 				ServerNames: []string{hsnap.ServerName},
@@ -172,6 +173,13 @@ func SynthesizeAttackChains(
 			chainConf = "high"
 			chainTitle = fmt.Sprintf("[%s] 公网 Web 低权 → 权限倒挂秒提 Root 攻击链", hsnap.ServerName)
 		}
+		firstStep := fmt.Sprintf("立即修正配置文件 %s 属主为 root:root 并收紧权限为 0600/0640（当前 %s / %s）", topPI.Path, topPI.Owner, topPI.Mode)
+		switch topPI.PathKind {
+		case "exe":
+			firstStep = fmt.Sprintf("立即修正可执行文件 %s 属主为 root:root 并收紧权限为 0750/0700（保留执行位 +x，当前 %s / %s）", topPI.Path, topPI.Owner, topPI.Mode)
+		case "parent_dir":
+			firstStep = fmt.Sprintf("立即修正父目录 %s 属主为 root:root（或 root:<服务组>）并收紧权限为 0755/0750（防止非 root 替换二进制，当前 %s / %s）", topPI.Path, topPI.Owner, topPI.Mode)
+		}
 		chains = append(chains, vault.AttackChainFinding{
 			ID:          "chain-web-privinv-" + sid,
 			ChainType:   "web_priv_inversion_root",
@@ -179,11 +187,11 @@ func SynthesizeAttackChains(
 			Severity:    chainSev,
 			Confidence:  chainConf,
 			BlastRadius: "整台宿主机 Root 失陷并横向波及同集群其他节点",
-			ChokePoint:  "立即消除权限倒挂（程序与配置归属 root:root 0640 + 非特权守护进程降权独立账号 + systemd 沙箱）",
+			ChokePoint:  "立即消除权限倒挂（可执行文件 root:root 0750/0700 保留 +x、父目录 0755/0750、敏感配置 0600/0640 + 守护进程降权与 systemd 沙箱）",
 			RemediationSteps: []string{
-				fmt.Sprintf("立即修正 %s 属主为 root:root 并收紧权限为 0600/0640（当前 %s / %s）", topPI.Path, topPI.Owner, topPI.Mode),
-				"为端口 >1024 的业务或穿透守护进程创建专用 nologin 系统账号，取消 root 运行",
-				"在 systemd unit 开启 NoNewPrivileges=yes、ProtectSystem=strict、PrivateTmp=yes",
+				firstStep,
+				"核实同目录低权子进程对日志/数据子目录的写需求，避免盲目递归 chown -R 影响服务",
+				"为端口 >1024 的业务或穿透守护进程创建专用 nologin 系统账号，并在 systemd unit 开启 NoNewPrivileges=yes、ProtectSystem=strict、PrivateTmp=yes",
 			},
 			ServerIDs:   []string{sid},
 			ServerNames: []string{hsnap.ServerName},

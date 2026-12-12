@@ -3,8 +3,10 @@ package vault
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 )
@@ -264,24 +266,24 @@ type BusinessAssetView struct {
 
 // BusinessSettings configures the unified 7x24 Business & Defense-in-Depth Security Monitor inside secrets.enc.
 type BusinessSettings struct {
-	Enabled                     bool            `json:"enabled"`
-	IntervalSec                 int             `json:"interval_sec"`                    // Fast tier: 20..3600, default 60
-	PostureIntervalMin          int             `json:"posture_interval_min"`            // Deep posture & host boundary tier: 5..1440, default 30
-	ActiveProbeIntervalMin      int             `json:"active_probe_interval_min"`       // Opt-in active mutation probe tier: 30..10080, default 360
-	AdminAPIIntervalSec         int             `json:"admin_api_interval_sec"`          // NewAPI admin telemetry: 60..3600, default 180
-	DiscoveryIntervalMin        int             `json:"discovery_interval_min"`          // Full-stack discovery: 5..1440, default 30
-	MaxLogLinesPerSweep         int             `json:"max_log_lines_per_sweep"`         // 200..10000, default 2000
-	OverloadCPUThreshold        float64         `json:"overload_cpu_threshold"`          // 50..99, default 85
-	RetentionPoints             int             `json:"retention_points"`                // 30..2000, default 360
-	MaxEvents                   int             `json:"max_events"`                      // 100..5000, default 1500
-	ProbeServerID               string          `json:"probe_server_id,omitempty"`       // Optional external SSH vantage node
-	GlobalHTTPProxyURL          string          `json:"global_http_proxy_url,omitempty"` // encrypted at rest
-	ProbeAllowHeaderName        string          `json:"probe_allow_header_name,omitempty"`
-	ProbeAllowHeaderValue       string          `json:"probe_allow_header_value,omitempty"` // encrypted at rest
-	ActiveMutationGlobalEnabled bool            `json:"active_mutation_global_enabled"`     // Master toggle for scheduled active mutation probes
-	ProbeMaxQPS                 int             `json:"probe_max_qps"`                      // 1..20, default 4
-	TrustedIPs                  []string        `json:"trusted_ips"`
-	TrustedCDNCIDRs             []string        `json:"trusted_cdn_cidrs,omitempty"`
+	Enabled                     bool     `json:"enabled"`
+	IntervalSec                 int      `json:"interval_sec"`                    // Fast tier: 20..3600, default 60
+	PostureIntervalMin          int      `json:"posture_interval_min"`            // Deep posture & host boundary tier: 5..1440, default 30
+	ActiveProbeIntervalMin      int      `json:"active_probe_interval_min"`       // Opt-in active mutation probe tier: 30..10080, default 360
+	AdminAPIIntervalSec         int      `json:"admin_api_interval_sec"`          // NewAPI admin telemetry: 60..3600, default 180
+	DiscoveryIntervalMin        int      `json:"discovery_interval_min"`          // Full-stack discovery: 5..1440, default 30
+	MaxLogLinesPerSweep         int      `json:"max_log_lines_per_sweep"`         // 200..10000, default 2000
+	OverloadCPUThreshold        float64  `json:"overload_cpu_threshold"`          // 50..99, default 85
+	RetentionPoints             int      `json:"retention_points"`                // 30..2000, default 360
+	MaxEvents                   int      `json:"max_events"`                      // 100..5000, default 1500
+	ProbeServerID               string   `json:"probe_server_id,omitempty"`       // Optional external SSH vantage node
+	GlobalHTTPProxyURL          string   `json:"global_http_proxy_url,omitempty"` // encrypted at rest
+	ProbeAllowHeaderName        string   `json:"probe_allow_header_name,omitempty"`
+	ProbeAllowHeaderValue       string   `json:"probe_allow_header_value,omitempty"` // encrypted at rest
+	ActiveMutationGlobalEnabled bool     `json:"active_mutation_global_enabled"`     // Master toggle for scheduled active mutation probes
+	ProbeMaxQPS                 int      `json:"probe_max_qps"`                      // 1..20, default 4
+	TrustedIPs                  []string `json:"trusted_ips"`
+	TrustedCDNCIDRs             []string `json:"trusted_cdn_cidrs,omitempty"`
 	// CT Log Monitoring (Optional, disabled by default)
 	CTMonitorEnabled    bool     `json:"ct_monitor_enabled,omitempty"`
 	CTIntervalHours     int      `json:"ct_interval_hours,omitempty"` // 6..168, default 24
@@ -290,54 +292,371 @@ type BusinessSettings struct {
 	// Data Backup Resilience Targets
 	BackupTargets []BusinessBackupTarget `json:"backup_targets,omitempty"`
 
-	SyncToAlertCenter           bool            `json:"sync_to_alert_center"`
-	NotifyWebhook               bool            `json:"notify_webhook"`
-	ReuseMonitorWebhook         bool            `json:"reuse_monitor_webhook"`
-	ReuseAIPatrolWebhook        bool            `json:"reuse_ai_patrol_webhook"`
-	NotifyQQBot                 bool            `json:"notify_qqbot"`
-	CustomWebhookURL            string          `json:"custom_webhook_url,omitempty"` // encrypted at rest
-	Rules                       []BusinessRule  `json:"rules"`
-	Assets                      []BusinessAsset `json:"assets"`
-	IgnoredDiscoveries          []string        `json:"ignored_discoveries,omitempty"`
-	MigratedFromNewAPI          bool            `json:"migrated_from_newapi,omitempty"`
-	Initialized                 bool            `json:"initialized,omitempty"`
+	SyncToAlertCenter    bool                       `json:"sync_to_alert_center"`
+	NotifyWebhook        bool                       `json:"notify_webhook"`
+	ReuseMonitorWebhook  bool                       `json:"reuse_monitor_webhook"`
+	ReuseAIPatrolWebhook bool                       `json:"reuse_ai_patrol_webhook"`
+	NotifyQQBot          bool                       `json:"notify_qqbot"`
+	CustomWebhookURL     string                     `json:"custom_webhook_url,omitempty"` // encrypted at rest
+	Rules                []BusinessRule             `json:"rules"`
+	Assets               []BusinessAsset            `json:"assets"`
+	HostPolicies         map[string]HostAuditPolicy `json:"host_policies,omitempty"` // keyed by server_id
+	IgnoredDiscoveries   []string                   `json:"ignored_discoveries,omitempty"`
+	MigratedFromNewAPI   bool                       `json:"migrated_from_newapi,omitempty"`
+	Initialized          bool                       `json:"initialized,omitempty"`
+}
+
+// ContainerExemptionRule defines granular allowed baseline checks for one container (or "*" wildcard) on a host.
+// Valid AllowedChecks: "host_network", "docker_sock", "no_mem_limit", "no_pid_limit", "privileged", "host_pid".
+type ContainerExemptionRule struct {
+	Container     string   `json:"container"`
+	AllowedChecks []string `json:"allowed_checks,omitempty"`
+	Note          string   `json:"note,omitempty"`
+}
+
+// HostAuditPolicy defines opt-in per-host security audit allowances spanning both Business Defense-in-Depth
+// and Infrastructure Monitor. Hard security redlines (PermitEmptyPasswords=yes, biz_privilege_inversion,
+// biz_imdsv1_exposed, biz_docker_bypass_firewall, biz_internal_port_public, biz_webroot_ioc_or_backup)
+// are NEVER exemptible.
+type HostAuditPolicy struct {
+	AllowSSHPasswordAuth  bool                     `json:"allow_ssh_password_auth,omitempty"`
+	AllowFirewallInactive bool                     `json:"allow_firewall_inactive,omitempty"`
+	IgnorePrivateSSHNewIP bool                     `json:"ignore_private_ssh_new_ip,omitempty"`
+	ExpectedLocalPorts    []int                    `json:"expected_local_ports,omitempty"`
+	ContainerExemptions   []ContainerExemptionRule `json:"container_exemptions,omitempty"`
+	ExemptedRules         []string                 `json:"exempted_rules,omitempty"`
+	Notes                 string                   `json:"notes,omitempty"`
+}
+
+// AllowedContainerCheckTokens lists valid container security baseline check keys for per-container exemption.
+var AllowedContainerCheckTokens = map[string]bool{
+	"host_network": true,
+	"docker_sock":  true,
+	"no_mem_limit": true,
+	"no_pid_limit": true,
+	"privileged":   true,
+	"host_pid":     true,
+}
+
+// ExemptibleHostRuleKinds lists business host-level rules that may be opted out per host.
+// Hard security redlines (biz_privilege_inversion, biz_imdsv1_exposed, biz_docker_bypass_firewall,
+// biz_internal_port_public, biz_webroot_ioc_or_backup) are intentionally excluded and cannot be exempted.
+var ExemptibleHostRuleKinds = map[string]bool{
+	"biz_443_blackhole_missing":       true,
+	"biz_fourway_boundary_drift":      true,
+	"biz_ssrf_colocation_jump":        true,
+	"biz_egress_unrestricted":         true,
+	"biz_sshd_effective_weak":         true,
+	"biz_container_security_baseline": true,
+	"biz_systemd_sandbox_missing":     true,
+	"biz_mesh_route_drift":            true,
+}
+
+// HardRedlineHostRuleKinds explicitly names host rules that are permanently protected by security guardrails.
+var HardRedlineHostRuleKinds = map[string]bool{
+	"biz_privilege_inversion":    true,
+	"biz_imdsv1_exposed":         true,
+	"biz_docker_bypass_firewall": true,
+	"biz_internal_port_public":   true,
+	"biz_webroot_ioc_or_backup":  true,
+}
+
+var cgnatPrivatePrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsPrivateOrLocalIP reports whether raw IP is loopback, RFC1918 private, Tailscale/CGNAT (100.64.0.0/10),
+// IPv6 ULA (fc00::/7), or link-local. Returns false for public IPs and unparseable strings.
+func IsPrivateOrLocalIP(raw string) bool {
+	s := strings.Trim(strings.TrimSpace(raw), "[]")
+	if idx := strings.IndexByte(s, '%'); idx > 0 {
+		s = s[:idx]
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() || addr.IsPrivate() || cgnatPrivatePrefix.Contains(addr)
+}
+
+// IsEmpty reports whether a HostAuditPolicy has no active toggles, exemptions, ports, or notes.
+func (p HostAuditPolicy) IsEmpty() bool {
+	return !p.AllowSSHPasswordAuth &&
+		!p.AllowFirewallInactive &&
+		!p.IgnorePrivateSSHNewIP &&
+		len(p.ExpectedLocalPorts) == 0 &&
+		len(p.ContainerExemptions) == 0 &&
+		len(p.ExemptedRules) == 0 &&
+		strings.TrimSpace(p.Notes) == ""
+}
+
+// ActiveCount returns the number of configured exemption entries/toggles on this host policy.
+func (p HostAuditPolicy) ActiveCount() int {
+	cnt := 0
+	if p.AllowSSHPasswordAuth {
+		cnt++
+	}
+	if p.AllowFirewallInactive {
+		cnt++
+	}
+	if p.IgnorePrivateSSHNewIP {
+		cnt++
+	}
+	cnt += len(p.ExpectedLocalPorts)
+	cnt += len(p.ContainerExemptions)
+	cnt += len(p.ExemptedRules)
+	return cnt
+}
+
+// IsRuleExempted reports whether a given exemptible host rule_kind is opted out on this host.
+// Hard security redlines always return false regardless of stored values.
+func (p HostAuditPolicy) IsRuleExempted(ruleKind string) bool {
+	k := strings.ToLower(strings.TrimSpace(ruleKind))
+	if !ExemptibleHostRuleKinds[k] {
+		return false
+	}
+	return slices.Contains(p.ExemptedRules, k)
+}
+
+// IsExpectedLocalPort reports whether port is declared as an expected non-public local/private listener.
+func (p HostAuditPolicy) IsExpectedLocalPort(port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	return slices.Contains(p.ExpectedLocalPorts, port)
+}
+
+// IsContainerCheckExempted reports whether checkToken (e.g. "host_network", "docker_sock", "no_mem_limit")
+// is allowed for containerName by either a host-wide rule exemption or a matching ContainerExemptionRule.
+func (p HostAuditPolicy) IsContainerCheckExempted(containerName, checkToken string) bool {
+	tok := strings.ToLower(strings.TrimSpace(checkToken))
+	if !AllowedContainerCheckTokens[tok] {
+		return false
+	}
+	if p.IsRuleExempted("biz_container_security_baseline") {
+		return true
+	}
+	target := strings.TrimPrefix(strings.TrimSpace(containerName), "/")
+	for _, ce := range p.ContainerExemptions {
+		pat := strings.TrimPrefix(strings.TrimSpace(ce.Container), "/")
+		if pat == "" {
+			continue
+		}
+		if pat == "*" || strings.EqualFold(pat, target) {
+			if slices.Contains(ce.AllowedChecks, tok) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NormalizeHostAuditPolicy cleans, deduplicates, sorts, and enforces hard-redline guardrails on a HostAuditPolicy.
+func NormalizeHostAuditPolicy(in HostAuditPolicy) HostAuditPolicy {
+	out := HostAuditPolicy{
+		AllowSSHPasswordAuth:  in.AllowSSHPasswordAuth,
+		AllowFirewallInactive: in.AllowFirewallInactive,
+		IgnorePrivateSSHNewIP: in.IgnorePrivateSSHNewIP,
+		Notes:                 strings.TrimSpace(in.Notes),
+	}
+	if len(out.Notes) > 500 {
+		out.Notes = out.Notes[:500]
+	}
+
+	if len(in.ExpectedLocalPorts) > 0 {
+		seen := make(map[int]bool, len(in.ExpectedLocalPorts))
+		ports := make([]int, 0, len(in.ExpectedLocalPorts))
+		for _, p := range in.ExpectedLocalPorts {
+			if p > 0 && p <= 65535 && !seen[p] {
+				seen[p] = true
+				ports = append(ports, p)
+			}
+		}
+		sort.Ints(ports)
+		if len(ports) > 64 {
+			ports = ports[:64]
+		}
+		out.ExpectedLocalPorts = ports
+	}
+
+	if len(in.ExemptedRules) > 0 {
+		seen := make(map[string]bool, len(in.ExemptedRules))
+		rules := make([]string, 0, len(in.ExemptedRules))
+		for _, raw := range in.ExemptedRules {
+			k := strings.ToLower(strings.TrimSpace(raw))
+			if ExemptibleHostRuleKinds[k] && !seen[k] {
+				seen[k] = true
+				rules = append(rules, k)
+			}
+		}
+		sort.Strings(rules)
+		out.ExemptedRules = rules
+	}
+
+	if len(in.ContainerExemptions) > 0 {
+		byKey := make(map[string]ContainerExemptionRule, len(in.ContainerExemptions))
+		order := make([]string, 0, len(in.ContainerExemptions))
+		for _, raw := range in.ContainerExemptions {
+			name := strings.TrimPrefix(strings.TrimSpace(raw.Container), "/")
+			if name == "" {
+				continue
+			}
+			if len(name) > 128 {
+				name = name[:128]
+			}
+			key := strings.ToLower(name)
+			seenChk := make(map[string]bool, len(raw.AllowedChecks))
+			var checks []string
+			if prev, exists := byKey[key]; exists {
+				for _, c := range prev.AllowedChecks {
+					seenChk[c] = true
+					checks = append(checks, c)
+				}
+			}
+			for _, rawChk := range raw.AllowedChecks {
+				chk := strings.ToLower(strings.TrimSpace(rawChk))
+				if AllowedContainerCheckTokens[chk] && !seenChk[chk] {
+					seenChk[chk] = true
+					checks = append(checks, chk)
+				}
+			}
+			if len(checks) == 0 {
+				continue
+			}
+			sort.Strings(checks)
+			note := strings.TrimSpace(raw.Note)
+			if len(note) > 200 {
+				note = note[:200]
+			}
+			if _, exists := byKey[key]; !exists {
+				order = append(order, key)
+			} else if note == "" {
+				note = byKey[key].Note
+			}
+			byKey[key] = ContainerExemptionRule{
+				Container:     name,
+				AllowedChecks: checks,
+				Note:          note,
+			}
+		}
+		sort.Strings(order)
+		if len(order) > 64 {
+			order = order[:64]
+		}
+		cleaned := make([]ContainerExemptionRule, 0, len(order))
+		for _, k := range order {
+			cleaned = append(cleaned, byKey[k])
+		}
+		out.ContainerExemptions = cleaned
+	}
+
+	return out
+}
+
+// ValidateHostAuditPolicyStrict rejects attempts to exempt non-exemptible hard redline rules or invalid tokens.
+func ValidateHostAuditPolicyStrict(in HostAuditPolicy) (HostAuditPolicy, error) {
+	for _, p := range in.ExpectedLocalPorts {
+		if p <= 0 || p > 65535 {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 无效的预期本地端口 %d（须在 1~65535 之间）", ErrInvalidInput, p)
+		}
+	}
+	for _, raw := range in.ExemptedRules {
+		k := strings.ToLower(strings.TrimSpace(raw))
+		if k == "" {
+			continue
+		}
+		if HardRedlineHostRuleKinds[k] {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 规则 %s 属于强制安全红线，禁止通过主机策略豁免", ErrInvalidInput, k)
+		}
+		if !ExemptibleHostRuleKinds[k] {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 不支持按主机豁免的规则标识 %s", ErrInvalidInput, k)
+		}
+	}
+	for _, ce := range in.ContainerExemptions {
+		name := strings.TrimPrefix(strings.TrimSpace(ce.Container), "/")
+		if name == "" {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 容器豁免规则缺少容器名称（可填写精确容器名或 *）", ErrInvalidInput)
+		}
+		if len(ce.AllowedChecks) == 0 {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 容器 %s 至少需勾选 1 项允许豁免的检查项", ErrInvalidInput, name)
+		}
+		for _, rawChk := range ce.AllowedChecks {
+			chk := strings.ToLower(strings.TrimSpace(rawChk))
+			if !AllowedContainerCheckTokens[chk] {
+				return HostAuditPolicy{}, fmt.Errorf("%w: 容器 %s 包含不支持的检查项 %q", ErrInvalidInput, name, rawChk)
+			}
+		}
+	}
+	return NormalizeHostAuditPolicy(in), nil
+}
+
+func cloneHostAuditPolicy(in HostAuditPolicy) HostAuditPolicy {
+	cp := in
+	cp.ExpectedLocalPorts = slices.Clone(in.ExpectedLocalPorts)
+	cp.ExemptedRules = slices.Clone(in.ExemptedRules)
+	if len(in.ContainerExemptions) > 0 {
+		cp.ContainerExemptions = make([]ContainerExemptionRule, len(in.ContainerExemptions))
+		for i, ce := range in.ContainerExemptions {
+			cc := ce
+			cc.AllowedChecks = slices.Clone(ce.AllowedChecks)
+			cp.ContainerExemptions[i] = cc
+		}
+	}
+	return cp
+}
+
+func cloneHostAuditPoliciesMap(in map[string]HostAuditPolicy) map[string]HostAuditPolicy {
+	out := make(map[string]HostAuditPolicy, len(in))
+	for sid, p := range in {
+		cleanID := strings.TrimSpace(sid)
+		if cleanID == "" {
+			continue
+		}
+		norm := NormalizeHostAuditPolicy(p)
+		if norm.IsEmpty() {
+			continue
+		}
+		out[cleanID] = cloneHostAuditPolicy(norm)
+	}
+	return out
 }
 
 // BusinessSettingsView is the secret-redacted settings representation returned to HTTP APIs.
 type BusinessSettingsView struct {
-	Enabled                     bool                `json:"enabled"`
-	IntervalSec                 int                 `json:"interval_sec"`
-	PostureIntervalMin          int                 `json:"posture_interval_min"`
-	ActiveProbeIntervalMin      int                 `json:"active_probe_interval_min"`
-	AdminAPIIntervalSec         int                 `json:"admin_api_interval_sec"`
-	DiscoveryIntervalMin        int                 `json:"discovery_interval_min"`
-	MaxLogLinesPerSweep         int                 `json:"max_log_lines_per_sweep"`
-	OverloadCPUThreshold        float64             `json:"overload_cpu_threshold"`
-	RetentionPoints             int                 `json:"retention_points"`
-	MaxEvents                   int                 `json:"max_events"`
-	ProbeServerID               string              `json:"probe_server_id,omitempty"`
-	HasGlobalHTTPProxy          bool                `json:"has_global_http_proxy"`
-	GlobalHTTPProxyDisplay      string              `json:"global_http_proxy_display,omitempty"`
-	ProbeAllowHeaderName        string              `json:"probe_allow_header_name,omitempty"`
-	HasProbeAllowHeaderValue    bool                `json:"has_probe_allow_header_value"`
-	ActiveMutationGlobalEnabled bool                `json:"active_mutation_global_enabled"`
-	ProbeMaxQPS                 int                 `json:"probe_max_qps"`
-	TrustedIPs                  []string            `json:"trusted_ips"`
-	TrustedCDNCIDRs             []string            `json:"trusted_cdn_cidrs"`
-	CTMonitorEnabled            bool                   `json:"ct_monitor_enabled"`
-	CTIntervalHours             int                    `json:"ct_interval_hours"`
-	CTAllowedSubdomains         []string               `json:"ct_allowed_subdomains"`
-	BackupTargets               []BusinessBackupTarget `json:"backup_targets"`
-	SyncToAlertCenter           bool                   `json:"sync_to_alert_center"`
-	NotifyWebhook               bool                `json:"notify_webhook"`
-	ReuseMonitorWebhook         bool                `json:"reuse_monitor_webhook"`
-	ReuseAIPatrolWebhook        bool                `json:"reuse_ai_patrol_webhook"`
-	NotifyQQBot                 bool                `json:"notify_qqbot"`
-	HasCustomWebhook            bool                `json:"has_custom_webhook"`
-	CustomWebhookDisplay        string              `json:"custom_webhook_display,omitempty"`
-	Rules                       []BusinessRule      `json:"rules"`
-	Assets                      []BusinessAssetView `json:"assets"`
-	IgnoredDiscoveries          []string            `json:"ignored_discoveries"`
+	Enabled                     bool                       `json:"enabled"`
+	IntervalSec                 int                        `json:"interval_sec"`
+	PostureIntervalMin          int                        `json:"posture_interval_min"`
+	ActiveProbeIntervalMin      int                        `json:"active_probe_interval_min"`
+	AdminAPIIntervalSec         int                        `json:"admin_api_interval_sec"`
+	DiscoveryIntervalMin        int                        `json:"discovery_interval_min"`
+	MaxLogLinesPerSweep         int                        `json:"max_log_lines_per_sweep"`
+	OverloadCPUThreshold        float64                    `json:"overload_cpu_threshold"`
+	RetentionPoints             int                        `json:"retention_points"`
+	MaxEvents                   int                        `json:"max_events"`
+	ProbeServerID               string                     `json:"probe_server_id,omitempty"`
+	HasGlobalHTTPProxy          bool                       `json:"has_global_http_proxy"`
+	GlobalHTTPProxyDisplay      string                     `json:"global_http_proxy_display,omitempty"`
+	ProbeAllowHeaderName        string                     `json:"probe_allow_header_name,omitempty"`
+	HasProbeAllowHeaderValue    bool                       `json:"has_probe_allow_header_value"`
+	ActiveMutationGlobalEnabled bool                       `json:"active_mutation_global_enabled"`
+	ProbeMaxQPS                 int                        `json:"probe_max_qps"`
+	TrustedIPs                  []string                   `json:"trusted_ips"`
+	TrustedCDNCIDRs             []string                   `json:"trusted_cdn_cidrs"`
+	CTMonitorEnabled            bool                       `json:"ct_monitor_enabled"`
+	CTIntervalHours             int                        `json:"ct_interval_hours"`
+	CTAllowedSubdomains         []string                   `json:"ct_allowed_subdomains"`
+	BackupTargets               []BusinessBackupTarget     `json:"backup_targets"`
+	SyncToAlertCenter           bool                       `json:"sync_to_alert_center"`
+	NotifyWebhook               bool                       `json:"notify_webhook"`
+	ReuseMonitorWebhook         bool                       `json:"reuse_monitor_webhook"`
+	ReuseAIPatrolWebhook        bool                       `json:"reuse_ai_patrol_webhook"`
+	NotifyQQBot                 bool                       `json:"notify_qqbot"`
+	HasCustomWebhook            bool                       `json:"has_custom_webhook"`
+	CustomWebhookDisplay        string                     `json:"custom_webhook_display,omitempty"`
+	Rules                       []BusinessRule             `json:"rules"`
+	Assets                      []BusinessAssetView        `json:"assets"`
+	HostPolicies                map[string]HostAuditPolicy `json:"host_policies"`
+	IgnoredDiscoveries          []string                   `json:"ignored_discoveries"`
 }
 
 // BusinessDiscoveredCandidate represents an unmonitored business service discovered across managed servers.
@@ -382,7 +701,9 @@ type HostBlackhole443Result struct {
 	LeakedRedirect     string     `json:"leaked_redirect,omitempty"`
 	LeakedServerHeader string     `json:"leaked_server_header,omitempty"`
 	Vantage            string     `json:"vantage,omitempty"` // local, proxy, remote:<server_name>
-	Status             string     `json:"status"`            // protected, leaked, closed, error, unchecked
+	ListenerProcess    string     `json:"listener_process,omitempty"`
+	PolicyExempted     bool       `json:"policy_exempted,omitempty"`
+	Status             string     `json:"status"` // protected, leaked, closed, error, unchecked
 	Detail             string     `json:"detail,omitempty"`
 	CheckedAt          *time.Time `json:"checked_at,omitempty"`
 }
@@ -417,6 +738,8 @@ type LocalListenerItem struct {
 	Category      string `json:"category"` // database, tunnel, dashboard, docker_api, internal_admin
 	ServiceLabel  string `json:"service_label"`
 	PublicExposed bool   `json:"public_exposed"`
+	Exempted      bool   `json:"exempted,omitempty"`
+	ExemptReason  string `json:"exempt_reason,omitempty"`
 }
 
 // HostSSRFRiskMatrix evaluates co-location risk between public Web/CMS/AI entrypoints and local jump targets.
@@ -427,6 +750,8 @@ type HostSSRFRiskMatrix struct {
 	HasTunnelServer        bool                `json:"has_tunnel_server"`
 	MetadataV1Suspected    bool                `json:"metadata_v1_suspected,omitempty"`
 	RiskLevel              string              `json:"risk_level"` // safe, warning, critical
+	PolicyExempted         bool                `json:"policy_exempted,omitempty"`
+	ExemptReason           string              `json:"exempt_reason,omitempty"`
 	Summary                string              `json:"summary,omitempty"`
 }
 
@@ -452,6 +777,8 @@ type SSHDEffectivePosture struct {
 	PermitRootLogin      string   `json:"permit_root_login,omitempty"`
 	PermitEmptyPasswords string   `json:"permit_empty_passwords,omitempty"`
 	WeakFindings         []string `json:"weak_findings,omitempty"`
+	ExemptedFindings     []string `json:"exempted_findings,omitempty"`
+	PolicyExempted       bool     `json:"policy_exempted,omitempty"`
 }
 
 // ContainerSecurityFinding captures privilege and resource-limit risks of a running container.
@@ -467,7 +794,9 @@ type ContainerSecurityFinding struct {
 	NoMemLimit        bool     `json:"no_mem_limit"`
 	NoPIDLimit        bool     `json:"no_pid_limit"`
 	Issues            []string `json:"issues"`
-	Severity          string   `json:"severity"` // warning, critical
+	ExemptedIssues    []string `json:"exempted_issues,omitempty"`
+	PolicyExempted    bool     `json:"policy_exempted,omitempty"`
+	Severity          string   `json:"severity"` // exempted, warning, critical
 }
 
 // SystemdSandboxFinding captures non-privileged daemons running as root or lacking systemd sandboxing.
@@ -503,6 +832,8 @@ type HostEgressAudit struct {
 	BlocksMetadata   bool     `json:"blocks_metadata,omitempty"`
 	EgressRulesFound []string `json:"egress_rules_found,omitempty"`
 	Issues           []string `json:"issues,omitempty"`
+	PolicyExempted   bool     `json:"policy_exempted,omitempty"`
+	ExemptReason     string   `json:"exempt_reason,omitempty"`
 }
 
 // HostTunnelMeshSummary summarizes FRP/Tailscale/WireGuard posture and Linux policy routing observed directly on a host.
@@ -554,6 +885,7 @@ type HostDefenseSnapshot struct {
 	OSDistroVersion     string                      `json:"os_distro_version,omitempty"`
 	Components          []HostComponentFingerprint  `json:"components,omitempty"`
 	WebrootFindings     []WebrootIOCFinding         `json:"webroot_findings,omitempty"`
+	ExemptedRules       []string                    `json:"exempted_rules,omitempty"`
 	ActiveIssueCount    int                         `json:"active_issue_count"`
 	CriticalCount       int                         `json:"critical_count"`
 	WarningCount        int                         `json:"warning_count"`
@@ -862,12 +1194,12 @@ type BusinessBackupTarget struct {
 	ServerID           string     `json:"server_id"`
 	AssetID            string     `json:"asset_id,omitempty"` // Optional linkage to a specific BusinessAsset
 	BackupDir          string     `json:"backup_dir"`
-	FilePattern        string     `json:"file_pattern,omitempty"`         // Glob pattern e.g. *.sql.gz, *.tar.gz (default *)
-	MaxAgeHours        int        `json:"max_age_hours,omitempty"`        // Max allowed age in hours (default 24)
-	MinSizeBytes       int64      `json:"min_size_bytes,omitempty"`       // Optional minimum expected size
+	FilePattern        string     `json:"file_pattern,omitempty"`          // Glob pattern e.g. *.sql.gz, *.tar.gz (default *)
+	MaxAgeHours        int        `json:"max_age_hours,omitempty"`         // Max allowed age in hours (default 24)
+	MinSizeBytes       int64      `json:"min_size_bytes,omitempty"`        // Optional minimum expected size
 	MaxSizeDropPercent int        `json:"max_size_drop_percent,omitempty"` // Max allowed drop vs historical mean (default 50)
-	VerifyIntegrity    bool       `json:"verify_integrity"`               // Run bounded archive readability + sha256 prefix check
-	DrillIntervalDays  int        `json:"drill_interval_days,omitempty"`  // Optional restore drill reminder interval (days)
+	VerifyIntegrity    bool       `json:"verify_integrity"`                // Run bounded archive readability + sha256 prefix check
+	DrillIntervalDays  int        `json:"drill_interval_days,omitempty"`   // Optional restore drill reminder interval (days)
 	LastDrillAt        *time.Time `json:"last_drill_at,omitempty"`
 	LastDrillNote      string     `json:"last_drill_note,omitempty"`
 	DBEngine           string     `json:"db_engine,omitempty"`         // "", "mysql", "postgres"
@@ -1420,6 +1752,7 @@ func DefaultBusinessSettings() BusinessSettings {
 		NotifyQQBot:                 true,
 		Rules:                       DefaultBusinessRules(),
 		Assets:                      []BusinessAsset{},
+		HostPolicies:                map[string]HostAuditPolicy{},
 		IgnoredDiscoveries:          []string{},
 		Initialized:                 true,
 	}
@@ -1580,6 +1913,8 @@ func NormalizeBusinessSettings(in BusinessSettings) BusinessSettings {
 		}
 		out.Assets = cleaned
 	}
+
+	out.HostPolicies = cloneHostAuditPoliciesMap(out.HostPolicies)
 
 	if out.IgnoredDiscoveries == nil {
 		out.IgnoredDiscoveries = []string{}
@@ -1892,6 +2227,7 @@ func (s BusinessSettings) ToView() BusinessSettingsView {
 		CustomWebhookDisplay:        redactWebhookDisplay(n.CustomWebhookURL),
 		Rules:                       slices.Clone(n.Rules),
 		Assets:                      assets,
+		HostPolicies:                cloneHostAuditPoliciesMap(n.HostPolicies),
 		IgnoredDiscoveries:          nonNilStrings(n.IgnoredDiscoveries),
 	}
 }
@@ -2418,6 +2754,7 @@ func cloneBusinessSettings(in BusinessSettings) BusinessSettings {
 	cp.CTAllowedSubdomains = slices.Clone(in.CTAllowedSubdomains)
 	cp.BackupTargets = cloneBusinessBackupTargets(in.BackupTargets)
 	cp.Rules = slices.Clone(in.Rules)
+	cp.HostPolicies = cloneHostAuditPoliciesMap(in.HostPolicies)
 	cp.IgnoredDiscoveries = slices.Clone(in.IgnoredDiscoveries)
 	if in.Assets != nil {
 		cp.Assets = make([]BusinessAsset, len(in.Assets))
@@ -2453,11 +2790,13 @@ func cloneHostDefenseSnapshot(in *HostDefenseSnapshot) *HostDefenseSnapshot {
 	cp.SSRFRisk.LocalHighRiskListeners = slices.Clone(in.SSRFRisk.LocalHighRiskListeners)
 	cp.PrivilegeInversions = slices.Clone(in.PrivilegeInversions)
 	cp.SSHDPosture.WeakFindings = slices.Clone(in.SSHDPosture.WeakFindings)
+	cp.SSHDPosture.ExemptedFindings = slices.Clone(in.SSHDPosture.ExemptedFindings)
 	if len(in.ContainerRisks) > 0 {
 		cp.ContainerRisks = make([]ContainerSecurityFinding, len(in.ContainerRisks))
 		for i, c := range in.ContainerRisks {
 			cc := c
 			cc.Issues = slices.Clone(c.Issues)
+			cc.ExemptedIssues = slices.Clone(c.ExemptedIssues)
 			cp.ContainerRisks[i] = cc
 		}
 	}
@@ -2488,6 +2827,7 @@ func cloneHostDefenseSnapshot(in *HostDefenseSnapshot) *HostDefenseSnapshot {
 		}
 	}
 	cp.WebrootFindings = slices.Clone(in.WebrootFindings)
+	cp.ExemptedRules = slices.Clone(in.ExemptedRules)
 	return &cp
 }
 

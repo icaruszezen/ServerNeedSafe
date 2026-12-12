@@ -215,11 +215,58 @@ func (s *Server) handleUpdateBusinessPolicy(w http.ResponseWriter, r *http.Reque
 		writeDomainError(w, err)
 		return
 	}
+	if req.HostPolicies != nil {
+		if servers, sErr := s.cfg.Store.ListServers(); sErr == nil {
+			for _, srv := range servers {
+				_, _, _ = s.cfg.Business.ReconcileHostPolicy(srv.ID)
+				_ = s.cfg.Store.ReconcileMonitorHostPolicy(srv.ID)
+			}
+		}
+	}
 	s.cfg.Business.Wake()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"settings": settingsView,
 		"runtime":  s.cfg.Business.RuntimeStatus(),
+	})
+}
+
+func (s *Server) handleUpdateBusinessHostPolicy(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Business == nil {
+		writeError(w, http.StatusServiceUnavailable, "BUSINESS_UNAVAILABLE", "业务安全监控服务尚未就绪")
+		return
+	}
+	serverID := strings.TrimSpace(r.PathValue("id"))
+	if serverID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "缺少目标主机 ID")
+		return
+	}
+	var req vault.HostAuditPolicy
+	if err := decodeJSON(r, &req, 64*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "主机规则豁免策略格式错误")
+		return
+	}
+	savedPolicy, settingsView, err := s.cfg.Store.UpdateBusinessHostPolicy(serverID, req, extractClientIP(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	updatedSnap, chains, _ := s.cfg.Business.ReconcileHostPolicy(serverID)
+	resolvedMon := s.cfg.Store.ReconcileMonitorHostPolicy(serverID)
+	s.cfg.Business.Wake()
+
+	activeCnt, undiscCnt, chainCnt := s.cfg.Store.CountBusinessBadge()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"server_id":               serverID,
+		"policy":                  savedPolicy,
+		"settings":                settingsView,
+		"host_snapshot":           updatedSnap,
+		"attack_chains":           chains,
+		"resolved_monitor_alerts": len(resolvedMon),
+		"business_active_alerts":  activeCnt,
+		"business_undiscovered":   undiscCnt,
+		"business_attack_chains":  chainCnt,
 	})
 }
 

@@ -811,6 +811,7 @@ func evaluateSnapshotRules(
 	srv ServerConfig,
 	settings MonitorSettings,
 	rules []MonitorAlertRule,
+	hostPolicy HostAuditPolicy,
 	driftedPorts []ListeningPortStat,
 	handledEvents map[string]map[string]time.Time,
 	currentEventFPs map[string]map[string]bool,
@@ -1275,7 +1276,7 @@ func evaluateSnapshotRules(
 			})
 		}
 	}
-	if r, ok := ruleMap["firewall_inactive"]; ok && strings.EqualFold(snap.Security.FirewallStatus, "inactive") {
+	if r, ok := ruleMap["firewall_inactive"]; ok && strings.EqualFold(snap.Security.FirewallStatus, "inactive") && !hostPolicy.AllowFirewallInactive {
 		fwName := snap.Security.FirewallDetail
 		if fwName == "" {
 			fwName = "主机防火墙"
@@ -1358,6 +1359,9 @@ func evaluateSnapshotRules(
 		for _, rawIP := range snap.Security.NewSSHLoginIPs {
 			ip := NormalizeSSHLoginIP(rawIP)
 			if ip == "" {
+				continue
+			}
+			if hostPolicy.IgnorePrivateSSHNewIP && IsPrivateOrLocalIP(ip) {
 				continue
 			}
 			dedup := fmt.Sprintf("%s|ssh_new_login_ip|%s", srv.ID, ip)
@@ -1698,6 +1702,7 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 	}
 	monSettings := cloneMonitorSettings(s.secrets.MonitorSettings)
 	rules := slices.Clone(s.secrets.MonitorRules)
+	hostPolicies := cloneHostAuditPoliciesMap(s.secrets.BusinessSettings.HostPolicies)
 	autoSyncMem := s.secrets.AISettings.MemoryConfig.AutoSyncMonitorToMemory
 	srvByID := make(map[string]ServerConfig, len(s.secrets.Servers))
 	for _, srv := range s.secrets.Servers {
@@ -1938,7 +1943,7 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 
 		// Evaluate candidate breaches (filtering out discrete event fingerprints already manually handled)
 		currentEventFPs := make(map[string]map[string]bool)
-		breaches := evaluateSnapshotRules(incoming, srvCfg, monSettings, rules, driftedPorts, mon.HandledEvents, currentEventFPs)
+		breaches := evaluateSnapshotRules(incoming, srvCfg, monSettings, rules, hostPolicies[srvCfg.ID], driftedPorts, mon.HandledEvents, currentEventFPs)
 
 		// Update breach streaks, apply strict consecutive debounce, handle escalation & de-escalation
 		activeBreachMap := make(map[string]CandidateBreach, len(breaches))
@@ -3362,4 +3367,75 @@ func (s *Store) ClearMonitorHistory(serverID, clientIP string) error {
 	s.rtMu.Unlock()
 	s.triggerFlush()
 	return nil
+}
+
+// ReconcileMonitorHostPolicy immediately reconciles active infrastructure monitor alerts
+// (firewall_inactive and private-IP ssh_new_login_ip) against a server's updated HostAuditPolicy.
+func (s *Store) ReconcileMonitorHostPolicy(serverID string) []MonitorAlert {
+	sid := strings.TrimSpace(serverID)
+	if sid == "" || !s.IsReady() {
+		return nil
+	}
+	policy := s.GetHostAuditPolicy(sid)
+	if !policy.AllowFirewallInactive && !policy.IgnorePrivateSSHNewIP {
+		return nil
+	}
+
+	now := time.Now().UTC()
+	var resolved []MonitorAlert
+	s.rtMu.Lock()
+	if s.monitorRT != nil {
+		changed := false
+		if policy.AllowFirewallInactive {
+			fwKey := sid + "|firewall_inactive|"
+			if _, ok := s.monitorRT.BreachStreaks[fwKey]; ok {
+				delete(s.monitorRT.BreachStreaks, fwKey)
+				changed = true
+			}
+		}
+		sshPrefix := sid + "|ssh_new_login_ip|"
+		if policy.IgnorePrivateSSHNewIP {
+			for k := range s.monitorRT.BreachStreaks {
+				if strings.HasPrefix(k, sshPrefix) {
+					ip := strings.TrimPrefix(k, sshPrefix)
+					if IsPrivateOrLocalIP(ip) {
+						delete(s.monitorRT.BreachStreaks, k)
+						changed = true
+					}
+				}
+			}
+		}
+		for i := range s.monitorRT.Alerts {
+			al := &s.monitorRT.Alerts[i]
+			if al.ServerID != sid || al.Status == AlertStatusResolved {
+				continue
+			}
+			shouldResolve := false
+			if policy.AllowFirewallInactive && al.RuleKind == "firewall_inactive" {
+				shouldResolve = true
+			} else if policy.IgnorePrivateSSHNewIP && al.RuleKind == "ssh_new_login_ip" && strings.HasPrefix(al.DedupKey, sshPrefix) {
+				ip := strings.TrimPrefix(al.DedupKey, sshPrefix)
+				if IsPrivateOrLocalIP(ip) {
+					shouldResolve = true
+				}
+			}
+			if shouldResolve {
+				t := now
+				al.Status = AlertStatusResolved
+				al.ResolvedAt = &t
+				al.LastSeenAt = now
+				resolved = append(resolved, cloneMonitorAlert(*al))
+				changed = true
+			}
+		}
+		if changed {
+			recomputeSnapshotHealthLocked(s.monitorRT, sid, nil)
+			s.dirtyMonitor = true
+		}
+	}
+	s.rtMu.Unlock()
+	if len(resolved) > 0 {
+		s.triggerFlush()
+	}
+	return resolved
 }

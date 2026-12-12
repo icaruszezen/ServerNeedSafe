@@ -1170,10 +1170,21 @@ if [ "$SNS_OS" != "Darwin" ]; then
   done 2>/dev/null | head -n 10
   # L3.4 High-risk outbound port scan (mining pools & reverse-shell common ports; kernel-filtered established TCP)
   if command -v ss >/dev/null 2>&1; then
-    sns_to 2 ss -Htnp state established | awk '
+    L_TCP_PORTS=$(sns_to 2 ss -Htnl | awk '{
+      loc = $4;
+      n = match(loc, /:[0-9]+$/);
+      if (n > 1) print substr(loc, n+1);
+    }' | sort -u | tr '\n' ',' || true)
+    sns_to 2 ss -Htnp state established | awk -v lports=",$L_TCP_PORTS" '
       {
+        loc = $3;
         peer = $4;
         if (peer == "") next;
+        ln = match(loc, /:[0-9]+$/);
+        lport = (ln > 1) ? substr(loc, ln+1) : "";
+        # Skip inbound connections accepted on a local TCP LISTEN port (e.g. :443/:80/:22),
+        # preventing remote client ephemeral source ports from colliding with miner/C2 ports.
+        if (lport != "" && index(lports, "," lport ",") > 0) next;
         n = match(peer, /:[0-9]+$/);
         if (n <= 1) next;
         port = substr(peer, n+1)+0;
@@ -1191,7 +1202,7 @@ if [ "$SNS_OS" != "Darwin" ]; then
             split(s, pp, "\",pid=");
             proc = pp[1]; pid = pp[2]+0;
           }
-          printf "OUTB=%s|%d|%d|%s|%s\n", ip, port, pid, proc, reason;
+          printf "OUTB=%s|%d|%d|%s|%s|%s\n", ip, port, pid, proc, reason, lport;
         }
       }
     ' | head -n 10

@@ -13,37 +13,38 @@ import (
 // BusinessSettingsUpdateInput represents a partial or full policy update from the Web UI.
 // Secret fields preserve stored values when omitted unless Clear* is explicitly set.
 type BusinessSettingsUpdateInput struct {
-	Enabled                     *bool           `json:"enabled,omitempty"`
-	IntervalSec                 *int            `json:"interval_sec,omitempty"`
-	PostureIntervalMin          *int            `json:"posture_interval_min,omitempty"`
-	ActiveProbeIntervalMin      *int            `json:"active_probe_interval_min,omitempty"`
-	AdminAPIIntervalSec         *int            `json:"admin_api_interval_sec,omitempty"`
-	DiscoveryIntervalMin        *int            `json:"discovery_interval_min,omitempty"`
-	MaxLogLinesPerSweep         *int            `json:"max_log_lines_per_sweep,omitempty"`
-	OverloadCPUThreshold        *float64        `json:"overload_cpu_threshold,omitempty"`
-	RetentionPoints             *int            `json:"retention_points,omitempty"`
-	MaxEvents                   *int            `json:"max_events,omitempty"`
-	ProbeServerID               *string         `json:"probe_server_id,omitempty"`
-	GlobalHTTPProxyURL          *string         `json:"global_http_proxy_url,omitempty"`
-	ClearGlobalHTTPProxy        bool            `json:"clear_global_http_proxy,omitempty"`
-	ProbeAllowHeaderName        *string         `json:"probe_allow_header_name,omitempty"`
-	ProbeAllowHeaderValue       *string         `json:"probe_allow_header_value,omitempty"`
-	ClearProbeAllowHeaderValue  bool            `json:"clear_probe_allow_header_value,omitempty"`
-	ActiveMutationGlobalEnabled *bool           `json:"active_mutation_global_enabled,omitempty"`
-	ProbeMaxQPS                 *int            `json:"probe_max_qps,omitempty"`
-	TrustedIPs                  *[]string       `json:"trusted_ips,omitempty"`
-	TrustedCDNCIDRs             *[]string       `json:"trusted_cdn_cidrs,omitempty"`
-	CTMonitorEnabled            *bool           `json:"ct_monitor_enabled,omitempty"`
-	CTIntervalHours             *int            `json:"ct_interval_hours,omitempty"`
-	CTAllowedSubdomains         *[]string       `json:"ct_allowed_subdomains,omitempty"`
-	SyncToAlertCenter           *bool           `json:"sync_to_alert_center,omitempty"`
-	NotifyWebhook               *bool           `json:"notify_webhook,omitempty"`
-	ReuseMonitorWebhook         *bool           `json:"reuse_monitor_webhook,omitempty"`
-	ReuseAIPatrolWebhook        *bool           `json:"reuse_ai_patrol_webhook,omitempty"`
-	NotifyQQBot                 *bool           `json:"notify_qqbot,omitempty"`
-	CustomWebhookURL            *string         `json:"custom_webhook_url,omitempty"`
-	ClearCustomWebhook          bool            `json:"clear_custom_webhook,omitempty"`
-	Rules                       *[]BusinessRule `json:"rules,omitempty"`
+	Enabled                     *bool                       `json:"enabled,omitempty"`
+	IntervalSec                 *int                        `json:"interval_sec,omitempty"`
+	PostureIntervalMin          *int                        `json:"posture_interval_min,omitempty"`
+	ActiveProbeIntervalMin      *int                        `json:"active_probe_interval_min,omitempty"`
+	AdminAPIIntervalSec         *int                        `json:"admin_api_interval_sec,omitempty"`
+	DiscoveryIntervalMin        *int                        `json:"discovery_interval_min,omitempty"`
+	MaxLogLinesPerSweep         *int                        `json:"max_log_lines_per_sweep,omitempty"`
+	OverloadCPUThreshold        *float64                    `json:"overload_cpu_threshold,omitempty"`
+	RetentionPoints             *int                        `json:"retention_points,omitempty"`
+	MaxEvents                   *int                        `json:"max_events,omitempty"`
+	ProbeServerID               *string                     `json:"probe_server_id,omitempty"`
+	GlobalHTTPProxyURL          *string                     `json:"global_http_proxy_url,omitempty"`
+	ClearGlobalHTTPProxy        bool                        `json:"clear_global_http_proxy,omitempty"`
+	ProbeAllowHeaderName        *string                     `json:"probe_allow_header_name,omitempty"`
+	ProbeAllowHeaderValue       *string                     `json:"probe_allow_header_value,omitempty"`
+	ClearProbeAllowHeaderValue  bool                        `json:"clear_probe_allow_header_value,omitempty"`
+	ActiveMutationGlobalEnabled *bool                       `json:"active_mutation_global_enabled,omitempty"`
+	ProbeMaxQPS                 *int                        `json:"probe_max_qps,omitempty"`
+	TrustedIPs                  *[]string                   `json:"trusted_ips,omitempty"`
+	TrustedCDNCIDRs             *[]string                   `json:"trusted_cdn_cidrs,omitempty"`
+	CTMonitorEnabled            *bool                       `json:"ct_monitor_enabled,omitempty"`
+	CTIntervalHours             *int                        `json:"ct_interval_hours,omitempty"`
+	CTAllowedSubdomains         *[]string                   `json:"ct_allowed_subdomains,omitempty"`
+	SyncToAlertCenter           *bool                       `json:"sync_to_alert_center,omitempty"`
+	NotifyWebhook               *bool                       `json:"notify_webhook,omitempty"`
+	ReuseMonitorWebhook         *bool                       `json:"reuse_monitor_webhook,omitempty"`
+	ReuseAIPatrolWebhook        *bool                       `json:"reuse_ai_patrol_webhook,omitempty"`
+	NotifyQQBot                 *bool                       `json:"notify_qqbot,omitempty"`
+	CustomWebhookURL            *string                     `json:"custom_webhook_url,omitempty"`
+	ClearCustomWebhook          bool                        `json:"clear_custom_webhook,omitempty"`
+	Rules                       *[]BusinessRule             `json:"rules,omitempty"`
+	HostPolicies                *map[string]HostAuditPolicy `json:"host_policies,omitempty"`
 }
 
 // BusinessAssetMutationInput represents a create/update payload for a monitored business asset.
@@ -267,6 +268,23 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 		if in.Rules != nil {
 			cur.Rules = mergeDefaultBusinessRules(*in.Rules)
 		}
+		if in.HostPolicies != nil {
+			cleaned := make(map[string]HostAuditPolicy, len(*in.HostPolicies))
+			for rawSID, rawPol := range *in.HostPolicies {
+				sid := strings.TrimSpace(rawSID)
+				if sid == "" {
+					continue
+				}
+				validPol, vErr := ValidateHostAuditPolicyStrict(rawPol)
+				if vErr != nil {
+					return vErr
+				}
+				if !validPol.IsEmpty() {
+					cleaned[sid] = validPol
+				}
+			}
+			cur.HostPolicies = cleaned
+		}
 
 		cur.Initialized = true
 		norm := NormalizeBusinessSettings(cur)
@@ -290,58 +308,129 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 		disabledKinds["biz_ct_shadow_subdomain"] = true
 	}
 	if len(disabledKinds) > 0 {
-			now := time.Now().UTC()
-			s.rtMu.Lock()
-			if s.businessRT != nil {
-				touchedAssets := make(map[string]bool)
-				touchedHosts := make(map[string]bool)
-				bizChanged := false
-				for i := range s.businessRT.Events {
-					ev := &s.businessRT.Events[i]
-					if disabledKinds[ev.RuleKind] && ev.Status != AlertStatusResolved {
-						t := now
-						ev.Status = AlertStatusResolved
-						ev.ResolvedAt = &t
-						if ev.AssetID != "" {
-							touchedAssets[ev.AssetID] = true
-						}
-						if ev.Scope == "host" && ev.ServerID != "" {
-							touchedHosts[ev.ServerID] = true
-						}
-						bizChanged = true
+		now := time.Now().UTC()
+		s.rtMu.Lock()
+		if s.businessRT != nil {
+			touchedAssets := make(map[string]bool)
+			touchedHosts := make(map[string]bool)
+			bizChanged := false
+			for i := range s.businessRT.Events {
+				ev := &s.businessRT.Events[i]
+				if disabledKinds[ev.RuleKind] && ev.Status != AlertStatusResolved {
+					t := now
+					ev.Status = AlertStatusResolved
+					ev.ResolvedAt = &t
+					if ev.AssetID != "" {
+						touchedAssets[ev.AssetID] = true
 					}
-				}
-				if bizChanged {
-					for aid := range touchedAssets {
-						s.recomputeAssetActiveEventCountLocked(aid)
+					if ev.Scope == "host" && ev.ServerID != "" {
+						touchedHosts[ev.ServerID] = true
 					}
-					for sid := range touchedHosts {
-						s.recomputeHostActiveIssueCountLocked(sid)
-					}
-					s.dirtyBusiness = true
+					bizChanged = true
 				}
 			}
-			if s.monitorRT != nil {
-				monChanged := false
-				for i := range s.monitorRT.Alerts {
-					al := &s.monitorRT.Alerts[i]
-					if disabledKinds[al.RuleKind] && al.Status != AlertStatusResolved {
-						t := now
-						al.Status = AlertStatusResolved
-						al.ResolvedAt = &t
-						al.LastSeenAt = now
-						monChanged = true
-					}
+			if bizChanged {
+				for aid := range touchedAssets {
+					s.recomputeAssetActiveEventCountLocked(aid)
 				}
-				if monChanged {
-					s.dirtyMonitor = true
+				for sid := range touchedHosts {
+					s.recomputeHostActiveIssueCountLocked(sid)
+				}
+				s.dirtyBusiness = true
+			}
+		}
+		if s.monitorRT != nil {
+			monChanged := false
+			for i := range s.monitorRT.Alerts {
+				al := &s.monitorRT.Alerts[i]
+				if disabledKinds[al.RuleKind] && al.Status != AlertStatusResolved {
+					t := now
+					al.Status = AlertStatusResolved
+					al.ResolvedAt = &t
+					al.LastSeenAt = now
+					monChanged = true
 				}
 			}
+			if monChanged {
+				s.dirtyMonitor = true
+			}
+		}
 		s.rtMu.Unlock()
 		s.triggerFlush()
 	}
 	s.RecordAudit("business.policy.update", "business-monitor", "更新业务安全纵深监控策略与规则阈值", clientIP, true)
 	return out.ToView(), nil
+}
+
+// GetHostAuditPolicy returns the normalized per-host security audit policy for serverID (or empty default if unset).
+func (s *Store) GetHostAuditPolicy(serverID string) HostAuditPolicy {
+	sid := strings.TrimSpace(serverID)
+	if sid == "" {
+		return HostAuditPolicy{}
+	}
+	s.secMu.RLock()
+	defer s.secMu.RUnlock()
+	if s.secrets == nil {
+		return HostAuditPolicy{}
+	}
+	p, ok := s.secrets.BusinessSettings.HostPolicies[sid]
+	if !ok {
+		return HostAuditPolicy{}
+	}
+	return cloneHostAuditPolicy(NormalizeHostAuditPolicy(p))
+}
+
+// UpdateBusinessHostPolicy validates and persists opt-in audit exemptions for one managed host inside secrets.enc.
+// Hard security redlines are strictly rejected by ValidateHostAuditPolicyStrict.
+func (s *Store) UpdateBusinessHostPolicy(serverID string, in HostAuditPolicy, clientIP string) (HostAuditPolicy, BusinessSettingsView, error) {
+	sid := strings.TrimSpace(serverID)
+	if sid == "" {
+		return HostAuditPolicy{}, BusinessSettingsView{}, fmt.Errorf("%w: 缺少目标服务器 ID", ErrInvalidInput)
+	}
+	validPol, err := ValidateHostAuditPolicyStrict(in)
+	if err != nil {
+		return HostAuditPolicy{}, BusinessSettingsView{}, err
+	}
+
+	var outSettings BusinessSettings
+	var targetName string
+	err = s.mutateSecrets(func(sec *SecretsState) error {
+		found := false
+		for _, srv := range sec.Servers {
+			if srv.ID == sid {
+				found = true
+				targetName = srv.Name
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: 目标服务器不存在", ErrNotFound)
+		}
+		cur := NormalizeBusinessSettings(sec.BusinessSettings)
+		if cur.HostPolicies == nil {
+			cur.HostPolicies = make(map[string]HostAuditPolicy)
+		}
+		if validPol.IsEmpty() {
+			delete(cur.HostPolicies, sid)
+		} else {
+			cur.HostPolicies[sid] = cloneHostAuditPolicy(validPol)
+		}
+		cur.Initialized = true
+		norm := NormalizeBusinessSettings(cur)
+		sec.BusinessSettings = norm
+		outSettings = cloneBusinessSettings(norm)
+		return nil
+	})
+	if err != nil {
+		return HostAuditPolicy{}, BusinessSettingsView{}, err
+	}
+
+	summary := fmt.Sprintf("更新主机 [%s] 安全审计策略（有效豁免项 %d 个）", targetName, validPol.ActiveCount())
+	if validPol.IsEmpty() {
+		summary = fmt.Sprintf("清空主机 [%s] 自定义审计豁免，恢复默认严格检测", targetName)
+	}
+	s.RecordAudit("business.host_policy.update", targetName, summary, clientIP, true)
+	return cloneHostAuditPolicy(validPol), outSettings.ToView(), nil
 }
 
 // UpsertBusinessAsset creates or updates a monitored business asset inside encrypted secrets.enc.
