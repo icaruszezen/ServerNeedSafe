@@ -14,6 +14,32 @@ import (
 
 var (
 	newapiNameHintRe   = regexp.MustCompile(`(?i)(^|[^a-z0-9])(new[-_]?api|calciumion/new-api)([^a-z0-9]|$)`)
+	infraImageBaseSet  = map[string]bool{
+		"postgres":      true,
+		"postgresql":    true,
+		"postgis":       true,
+		"timescaledb":   true,
+		"mysql":         true,
+		"mariadb":       true,
+		"redis":         true,
+		"valkey":        true,
+		"mongo":         true,
+		"mongodb":       true,
+		"memcached":     true,
+		"nginx":         true,
+		"openresty":     true,
+		"caddy":         true,
+		"traefik":       true,
+		"haproxy":       true,
+		"clickhouse":    true,
+		"elasticsearch": true,
+		"rabbitmq":      true,
+		"minio":         true,
+		"adminer":       true,
+		"phpmyadmin":    true,
+		"pgadmin":       true,
+		"pgadmin4":      true,
+	}
 	hostPortBindingRe  = regexp.MustCompile(`(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]|::|\*):(\d+)->(\d+)/tcp`)
 	simplePortBindRe   = regexp.MustCompile(`(\d+)->(\d+)/tcp`)
 	safeWordStripRe    = regexp.MustCompile(`[^a-zA-Z0-9._:@/-]`)
@@ -101,7 +127,31 @@ func DiscoverFromMonitorSnapshots(
 	return out
 }
 
-func matchContainerNameOrImage(name, image string) []string {
+// IsInfrastructureContainerImage reports whether a container image belongs to a known database,
+// cache, reverse-proxy, or admin utility (so e.g. postgres_newapi_1650 is never misclassified as NewAPI).
+func IsInfrastructureContainerImage(image string) bool {
+	img := strings.ToLower(strings.TrimSpace(image))
+	if img == "" {
+		return false
+	}
+	if idx := strings.IndexByte(img, '@'); idx >= 0 {
+		img = img[:idx]
+	}
+	if slash := strings.LastIndexByte(img, '/'); slash >= 0 {
+		img = img[slash+1:]
+	}
+	if colon := strings.IndexByte(img, ':'); colon >= 0 {
+		img = img[:colon]
+	}
+	return infraImageBaseSet[img]
+}
+
+// MatchNewAPIContainer reports whether a Docker container name/image looks like an actual NewAPI service,
+// excluding companion database/cache/proxy infrastructure images (e.g. postgres:15 named postgres_newapi_1650).
+func MatchNewAPIContainer(name, image string) []string {
+	if IsInfrastructureContainerImage(image) {
+		return nil
+	}
 	var reasons []string
 	if newapiNameHintRe.MatchString(image) {
 		reasons = append(reasons, "Docker 镜像匹配 NewAPI ("+image+")")
@@ -110,6 +160,10 @@ func matchContainerNameOrImage(name, image string) []string {
 		reasons = append(reasons, "Docker 容器名匹配 NewAPI ("+name+")")
 	}
 	return reasons
+}
+
+func matchContainerNameOrImage(name, image string) []string {
+	return MatchNewAPIContainer(name, image)
 }
 
 func extractSensitivePortsFromSnapshot(snap *vault.ServerMonitorSnapshot, containerPort int) []int {
@@ -157,7 +211,8 @@ func ensurePortIncluded(ports []int, p int) []int {
 //   - Scans Nginx / OpenResty / 1Panel / BaoTa / Caddy configs to infer public SiteURL and access_log path
 //   - Lists listening companion sensitive ports (MySQL, Postgres, Redis, Docker, panels)
 func BuildDiscoveryScript() string {
-	return `export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+	return `[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
+export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 SNS_TO() {
   _t="$1"; shift
   if command -v timeout >/dev/null 2>&1; then

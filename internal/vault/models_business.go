@@ -397,7 +397,7 @@ type NetworkBoundaryEntry struct {
 	ServiceLabel       string `json:"service_label,omitempty"`
 	Listening          bool   `json:"listening"`
 	FirewallBackend    string `json:"firewall_backend,omitempty"`
-	FirewallAllows     string `json:"firewall_allows"` // allow, deny, unknown
+	FirewallAllows     string `json:"firewall_allows"` // allow, restricted, deny, unknown
 	DockerNATExposed   bool   `json:"docker_nat_exposed"`
 	DockerContainer    string `json:"docker_container,omitempty"`
 	PublicReachable    string `json:"public_reachable"` // open, closed, unchecked
@@ -537,6 +537,7 @@ type HostDefenseSnapshot struct {
 	CollectedAt         time.Time                   `json:"collected_at"`
 	DurationMs          int64                       `json:"duration_ms"`
 	Reachable           bool                        `json:"reachable"`
+	IsPrivateHost       bool                        `json:"is_private_host,omitempty"`
 	SkippedHeavy        bool                        `json:"skipped_heavy,omitempty"`
 	DefenseScore        int                         `json:"defense_score"` // 0..100
 	RiskLevel           BusinessThreatLevel         `json:"risk_level"`

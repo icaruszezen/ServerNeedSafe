@@ -1005,13 +1005,17 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 	if isPublicOrRoutableHost(srv.Host) {
 		has443 := false
 		var portsToCheck []int
+		knownListening := make(map[int]bool, len(raw.Listening)+len(raw.DockerNATPorts))
 		for _, lp := range raw.Listening {
+			if lp.Port > 0 {
+				knownListening[lp.Port] = true
+			}
 			if lp.Port == 443 && lp.PublicExposed {
 				has443 = true
 			}
 			if strings.HasPrefix(lp.Proto, "tcp") && (lp.PublicExposed || raw.DockerNATPorts[lp.Port] != "") {
 				// Prioritize high-risk ports, Docker NAT ports, and non-80/443/22 ports
-				if _, isHigh := highRiskInternalPorts[lp.Port]; isHigh || raw.DockerNATPorts[lp.Port] != "" || (lp.Port != 80 && lp.Port != 443 && lp.Port != srv.Port) {
+				if _, isHigh := highRiskInternalPortInfo(lp.Port, lp.Process); isHigh || raw.DockerNATPorts[lp.Port] != "" || (lp.Port != 80 && lp.Port != 443 && lp.Port != srv.Port) {
 					if !slices.Contains(portsToCheck, lp.Port) {
 						portsToCheck = append(portsToCheck, lp.Port)
 					}
@@ -1020,6 +1024,9 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 		}
 		// Include Docker NAT ports not listed in ss (e.g. --userland-proxy=false)
 		for p := range raw.DockerNATPorts {
+			if p > 0 {
+				knownListening[p] = true
+			}
 			if p == 443 {
 				has443 = true
 			}
@@ -1040,7 +1047,15 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 			}
 		}
 		if len(portsToCheck) > 0 {
-			pubReach, pubVantage = ProbePublicTCPPorts(ctx, srv.Host, portsToCheck, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter)
+			pubReach, pubVantage = ProbePublicTCPPortsWithKnownOpen(ctx, srv.Host, portsToCheck, knownListening, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter)
+		}
+	} else {
+		blackhole = vault.HostBlackhole443Result{
+			Checked:   false,
+			TargetIP:  srv.Host,
+			Status:    "unchecked",
+			Detail:    "私网/局域网节点，已自动跳过公网 :443 黑洞与外网端口探测",
+			CheckedAt: &now,
 		}
 	}
 

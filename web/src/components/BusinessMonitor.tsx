@@ -2938,6 +2938,14 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       {isOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
                       <strong>{hs.server_name}</strong>
                       <span className="mono muted-inline">{hs.server_host}</span>
+                      {hs.is_private_host && (
+                        <span
+                          className="pill pill-teal"
+                          title="自动识别为私网/局域网节点，已豁免公网暴露与出网隔离类规则，仍保留内部权限/容器/SSHD基线审计"
+                        >
+                          私网节点
+                        </span>
+                      )}
                       <span className={`pill pill-${tm.tone}`}>{tm.label}</span>
                       <span className={`pill pill-${scoreTone(hs.defense_score)}`}>
                         纵深分 {hs.defense_score}/100
@@ -3031,6 +3039,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           >
                             {hs.egress_audit?.imds_v1_exposed
                               ? `高危：IMDSv1 可直连 (HTTP ${hs.egress_audit.imds_status_code || 200})！请切 IMDSv2`
+                              : hs.is_private_host
+                              ? '私网节点（已豁免公网出网隔离规则）'
                               : hs.egress_audit?.checked
                               ? `${hs.egress_audit.imds_v1_checked ? 'IMDSv1 已禁用/不可达' : '未检出云元数据'} · ${
                                   hs.egress_audit.blocks_private_net || hs.egress_audit.blocks_metadata
@@ -3112,6 +3122,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                         <div className="biz-subblock">
                           <div className="biz-subblock-title">
                             <Network size={13} /> 四方网络边界对账（ss 监听 × 宿主机防火墙 × Docker NAT × 公网实测）
+                            {hs.network_boundary.some((nb) => nb.public_probe_vantage === 'local:proxy_interference') && (
+                              <span
+                                className="pill pill-amber"
+                                style={{ marginLeft: 8, fontSize: 11 }}
+                                title="本地网络存在透明代理（如 OpenClash/TUN）代答 TCP 握手导致假 OPEN，已自动降级为 unchecked 避免误报"
+                              >
+                                透明代理干扰 · 建议配置外部 ProbeServerID
+                              </span>
+                            )}
                           </div>
                           <div className="table-scroll">
                             <table className="data-table">
@@ -3135,7 +3154,15 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                                       {nb.bind_addr} · {nb.service_label || nb.process || '—'}
                                     </td>
                                     <td>
-                                      {nb.firewall_backend || 'none'} ({nb.firewall_allows})
+                                      {nb.firewall_allows === 'restricted' ? (
+                                        <span className="pill pill-teal" title="已按源 IP / 私网接口配置白名单限制">
+                                          {nb.firewall_backend || 'fw'} (白名单受限)
+                                        </span>
+                                      ) : (
+                                        <>
+                                          {nb.firewall_backend || 'none'} ({nb.firewall_allows})
+                                        </>
+                                      )}
                                     </td>
                                     <td>
                                       {nb.docker_nat_exposed ? (
@@ -3157,12 +3184,18 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                                         }
                                       >
                                         {nb.public_reachable}
-                                        {nb.public_probe_vantage ? ` (${nb.public_probe_vantage})` : ''}
+                                        {nb.public_probe_vantage === 'local:proxy_interference'
+                                          ? ' (透明代理干扰)'
+                                          : nb.public_probe_vantage
+                                          ? ` (${nb.public_probe_vantage})`
+                                          : ''}
                                       </span>
                                     </td>
                                     <td>
                                       {nb.risk_level === 'safe' ? (
-                                        <span className="pill pill-green">正常</span>
+                                        <span className="pill pill-green" title={nb.summary || undefined}>
+                                          {nb.firewall_allows === 'restricted' && !hs.is_private_host ? '正常 · 白名单' : '正常'}
+                                        </span>
                                       ) : (
                                         <span className={`pill pill-${nb.risk_level === 'critical' ? 'danger' : 'amber'}`}>
                                           {nb.summary || nb.risk_level}
