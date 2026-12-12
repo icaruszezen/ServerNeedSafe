@@ -3,6 +3,78 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.13.1 (2026-12-12)
+
+## 中文更新说明
+
+> 本版本显著降低主机与业务巡检误报，增强私网和透明代理场景适配，并全面修复业务监控页面滚动、策略配置和弹窗交互。
+
+### 🔒 主机审计与安全判定修复
+- 修复主机权限倒挂采集误报：排除内核线程和空 `cmdline` 进程，拒绝 `/proc/*`、`/sys/*`、`(deleted)` 等无效或伪路径，并在检查二进制、配置及其父目录时统一使用 `stat -L` 解引用软链接目标。（#52）
+- 加强容器与宿主机进程隔离：通过对比 `/proc/1/root` 的设备与 inode，以及 `/proc/1/ns/pid` 的 PID namespace 跳过容器进程，同时保留具有独立 mount namespace 的宿主机 systemd 服务检测能力。（#52）
+- 增加 `/root` 等受限祖先目录豁免：规范路径中的任何严格祖先目录若由 root 所有且禁止其他用户穿越，则静默跳过权限倒挂告警，避免 Cursor 等用户目录产生误报；解析层也继续兜底过滤内核线程、procfs、sysfs 和已删除二进制。（#52）（#55）
+- 对主机权限倒挂检出按路径类型和路径去重，并刷新巡检证据与告警严重性，修复旧 `kthreadd` 或已消失风险仍残留在告警详情中的问题。（#52）（#55）
+
+### 🌐 网络边界与私网场景加固
+- 自动识别 RFC1918、CGNAT、IPv6 ULA、loopback、link-local 和 `.local` 私网节点，并豁免公共暴露类误报，同时保留主机权限、`sshd -T`、容器基线、systemd 沙箱、Webroot IOC、策略路由和 IMDSv1 等内部安全检查。（#55）
+- 完善 UFW 与 nftables 源 IP/CIDR 和私网接口白名单判定：受 Tailscale、WireGuard、Docker 等接口或特定源网段限制的端口会标记为 `restricted`，不会再被误认为公共入口；Docker NAT 绕过防火墙的真实风险仍会完整保留。（#55）
+- 精准识别 OpenClash 默认透明代理策略路由 `fwmark 0x162 lookup 354`，避免误报路由漂移；将 Clash 等代理控制进程监听的 `:9090` 排除为默认的 Prometheus/Metrics 高危监听，同时保留公共主机上真实 `prometheus` 进程的告警。（#55）
+- 为本机 TCP 公网探测增加透明代理哨兵校验：本地代理伪造 SYN-ACK 时统一降级为 `unchecked` 与 `local:proxy_interference` 状态，并提示配置外部探测参考节点，避免伪造的开放结果污染边界判定。（#55）
+- 补充 macOS / zsh 兼容预处理，并优化状态证据刷新与容器发现去噪逻辑，减少基础设施容器和非目标容器被误判为 NewAPI 等业务资产。（#55）
+
+### 🛡️ Webroot 与业务巡检精度提升
+- Webroot 扫描改为解析真实 Web 服务配置：覆盖 Nginx、宝塔面板、1Panel、Caddy 和 Apache 的 `root`、`alias` 与 `DocumentRoot`，并跳过 `.bak`、`.disabled`、默认占位目录及 `/www/server/stop` 等无效目标。（#55）
+- 取消盲扫 `/www/wwwroot` 父目录，仅在未配置显式 WebRoot 且宿主机没有发现任何已配置的 Web 服务时才回退检查 `/var/www/html`，显著降低生产实网中的误报。（#55）
+- 优化全栈资产发现与容器匹配：针对基础设施镜像、数据库、代理、面板及相似名称进行更严格的排除，降低自动发现中的无关候选资产和重复命中。（#55）
+
+### ✨ 业务监控界面与交互修复
+- 重构业务安全纵深监控页面壳体，引入统一工作区、固定页头和独立可滚动正文，修复整页无法上下滚动、首屏以下内容被裁切以及切换标签时位置错乱的问题。（#54）
+- 补齐缺失的页头、KPI、筛选胶囊、图表、按钮和空状态等 CSS 类，并修复筛选下拉框、次级按钮悬停变量、单点折线、时序延迟压平及原始 emoji 缺字等样式与渲染问题。（#54）
+- 全面重构策略与规则设置界面：新增巡检状态、未保存变更和放弃修改横幅；按采集周期、外部探测、可信 IP、告警路由、CT 日志和规则矩阵分卡片管理，并加入周期预设、高级参数折叠、拨动开关和 QQ 机器人配置入口。（#54）
+- 修正多行 IP/CIDR 和白名单文本框高度与间距，补齐表单标签和分层卡片，并为规则矩阵增加分类筛选、搜索、启用计数及阈值方向提示，编辑后可直接保存，无需滚回顶部。（#54）
+- 将弹窗操作栏移出可滚动正文并固定在底部，补充移动端底部抽屉适配，同时修复嵌套标签误触及其他弹窗布局问题。（#54）
+
+---
+
+## English Release Notes
+
+> This release substantially reduces host and business audit false positives, improves private-network and transparent-proxy handling, and comprehensively fixes monitoring-page scrolling, policy configuration, and modal interactions.
+
+### 🔒 Host Audit & Security Detection Fixes
+- Fixed host privilege-inversion false positives by excluding kernel threads and empty `cmdline` processes, rejecting `/proc/*`, `/sys/*`, and `(deleted)` pseudo-paths, and using `stat -L` consistently to inspect binary, configuration, and parent-directory targets behind symlinks. (#52)
+- Strengthened container-versus-host separation by comparing `/proc/1/root` device/inode identities and `/proc/1/ns/pid` PID namespaces, while preserving checks for host systemd services that use independent mount namespaces. (#52)
+- Added `/root`-style ancestor-directory exemptions: if every relevant strict ancestor is root-owned and blocks traversal, the finding is silently skipped; legitimate privileged files under open ancestors are still detected. The parser also continues to reject kernel threads, procfs/sysfs paths, and deleted binaries. (#52) (#55)
+- Deduplicated privilege-inversion findings by path kind and path, and refreshed host evidence and severity when subsequent sweeps remove stale findings or downgrade their risk level. (#52) (#55)
+
+### 🌐 Network Boundary & Private-Network Hardening
+- Added automatic private-host detection for RFC1918, CGNAT, IPv6 ULA, loopback, link-local, and `.local` addresses, suppressing only public-exposure findings while retaining host-internal security checks. (#55)
+- Improved UFW and nftables source/CIDR and private-interface parsing. Ports restricted to Tailscale, WireGuard, Docker, or specific source ranges are now marked `restricted` instead of universally allowed, while Docker NAT firewall-bypass risks remain detectable. (#55)
+- Recognized the standard OpenClash `fwmark 0x162 lookup 354` route to prevent policy-route false positives. Clash-style `:9090` control ports are no longer assumed to be Prometheus listeners, while real Prometheus processes on public hosts remain detected. (#55)
+- Added transparent-proxy interference sentinels for local TCP probes. SYN-ACK forgery now degrades public reachability to `unchecked` / `local:proxy_interference` and recommends configuring an external probe node instead of producing misleading open-port results. (#55)
+- Added macOS/zsh compatibility preambles and improved state-evidence refresh and container-discovery filtering to reduce infrastructure-container false matches. (#55)
+
+### 🛡️ Webroot & Business Inspection Accuracy
+- Changed Webroot scanning to derive real targets from Nginx, Baota, 1Panel, Caddy, and Apache configuration, including `root`, `alias`, and `DocumentRoot` directives. (#55)
+- Skips disabled, backup, placeholder, and `/www/server/stop` paths instead of blindly scanning the `/www/wwwroot` parent, and falls back to `/var/www/html` only when no explicit WebRoot or configured Web server is detected. (#55)
+- Tightened full-stack asset discovery and NewAPI/container matching to exclude infrastructure images, databases, reverse proxies, panels, and unrelated name variants from business candidate results. (#55)
+
+### ✨ Business Monitor UI & Interaction Fixes
+- Rebuilt the Business Monitor page shell with the standard workspace surface, fixed page header, sub-navigation bar, and independently scrollable `.page-body`, restoring page scrolling and consistent tab/detail navigation behavior. (#54)
+- Added missing page-header, KPI, chip, chart, icon, empty-state, and form CSS classes; fixed narrow filter dropdowns, secondary-button hover variables, Lucide icon rendering, sparkline scaling, and single-point chart points. (#54)
+- Redesigned policy settings with unsaved-change and discard/save banners, organized cards for scheduling, external probing, trusted IPs/CDNs, alert routing, CT monitoring, and the unified rule matrix, plus presets, advanced parameters, encrypted proxy/secret fields, and a QQ Bot shortcut. (#54)
+- Replaced compressed textarea misuse with correctly sized multiline controls and improved switch cards, labels, rule category filters, search, enabled-rule counts, threshold direction hints, and in-place rule saving. (#54)
+- Kept modal action bars outside scrollable content and added mobile bottom-sheet behavior for all relevant dialogs, preventing long forms from hiding or moving their footer actions. (#54)
+
+---
+
+### Included Changes / 包含的变更
+
+- #52 fix(business): skip kernel threads and dereference symlinks in host_priv_audit (@icaruszezen)
+- #54 fix(web): overhaul BusinessMonitor scrolling, layout, modals, and policy settings UI (@icaruszezen)
+- #55 fix(business): eliminate host audit, boundary, webroot, and discovery false positives (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.13.0...v2.13.1
+
 ## v2.13.0 (2026-12-11)
 
 ## 中文更新说明
