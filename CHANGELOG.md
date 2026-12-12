@@ -3,6 +3,56 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.14.0 (2026-12-12)
+
+## 中文更新说明
+
+> 本次版本新增分层按主机安全策略管理，显著降低生产环境误报，同时强化容器、SSRF、SSH 与基础监控的精准诊断和即时重算能力。
+
+### ✨ 新功能与核心增强
+- 新增按主机保存和管理审计豁免策略的 UI 与 `PUT /api/business/hosts/{id}/policy` 接口，支持配置 SSH 密码登录、关闭防火墙告警、内网动态来源 IP 放行、预期本地端口、容器检查豁免及业务规则豁免；策略保存后立即重算防御评分、主机快照、攻击链及监控告警，无需等待下一轮 SSH巡检。（#59）
+- 容器安全基线支持按精确容器名称或 `*` 豁免单项检查，包括 `docker.sock`、`hostNetwork`、`hostPID`、特权模式、内存上限和 PID 上限，并保留同一容器中未豁免检查项的告警。（#59）
+- 新增非公网本地端口白名单及 443 缺失黑洞、SSRF 共驻、Egress 隔离、SSH 弱认证、容器基线、Systemd 沙箱和虚拟组网等可选主机规则豁免；`0.0.0.0`/`::` 公网暴露监听端口不会因白名单而豁免。（#59）
+
+### 🔒 安全与权限加固
+- 强制保留安全硬红线：`PermitEmptyPasswords=yes`、UID=0 权限倒挂、IMDSv1 裸奔、Docker 绕过防火墙、公网暴露高敏端口及 Web 目录备份/IOC 残留均不可豁免；API 和评估层双重校验非法豁免请求并拒绝无效规则。（#59）
+- 完善 SSRF 与出网审计降噪：裸金属或无元数据服务主机不再强制阻断 IMDS 地址，云主机返回异常/开放状态时仍要求阻断；仅存在非公网本地数据库或管理监听且已验证有效 Egress 隔离时，可将同机跳板告警降级为安全状态。（#59）
+- 新增基础监控按主机豁免能力，可允许关闭防火墙，或忽略 RFC1918、Tailscale/CGNAT 等内网来源 IP 的 SSH 新登录告警；未知公网来源仍强制告警，策略变更会立即同步消除既有监控告警。（#59）
+
+### 🐛 问题修复与稳定性提升
+- 修复内存采集中的可疑出网误报：入站连接落在本机 `:443`、`:80`、`:22` 等监听端口时不再因随机高源端口撞库而误判为挖矿或反连流量，同时保留真正的本地向外连接告警。（#59）
+- 修正特权倒挂和攻击链修复建议，按可执行文件、父目录和配置文件分别给出保留执行位的 `0750/0700`、目录 `0755/0750` 或配置文件 `0600/0640` 权限方案。（#59）
+- 根据实际监听进程优化 `:443` 黑洞建议：Xray/V2Ray/Sing-box 等代理进程提示启用 `rejectUnknownSni: true` 或迁移到独立防护方案；不再对代理监听误套用 Nginx `default_server` 方案。（#59）
+
+---
+
+## English Release Notes
+
+> This release introduces layered per-host security policies, substantially reducing false positives while improving container, SSRF, SSH, monitoring, and instant recalculation capabilities.
+
+### ✨ New Features & Highlights
+- Added a persisted per-host audit policy UI and `PUT /api/business/hosts/{id}/policy` API for SSH password authentication, firewall monitoring, private SSH source IPs, expected local ports, container exemptions, and host-level rule exemptions. Saving a policy immediately recalculates host snapshots, defense scores, attack chains, and monitoring alerts without waiting for the next SSH sweep. (#59)
+- Added container-specific baseline exemptions by exact container name or `*`, covering `docker.sock`, `hostNetwork`, `hostPID`, privileged mode, memory limits, and PID limits while preserving alerts for checks that remain active on the same container. (#59)
+- Added an expected non-public local-port allowlist and opt-outs for 443 blackhole, SSRF co-location, Egress isolation, SSH weak-auth, container baseline, systemd sandbox, and network mesh drift findings. Public listeners bound to `0.0.0.0` or `::` are never exempted through the allowlist. (#59)
+
+### 🔒 Security & Hardening
+- Preserved strict hard-redline protections for `PermitEmptyPasswords=yes`, UID=0 privilege inversion, exposed IMDSv1 metadata, Docker firewall bypass, publicly exposed sensitive ports, and web-root backup/IOC residue. Invalid exemption requests are rejected by both API validation and the evaluation layer. (#59)
+- Improved SSRF and Egress audit accuracy: bare-metal or metadata-less hosts no longer require IMDS blocking, while cloud hosts that expose metadata or return unexpected reachable states still require blocking. Local database/admin listeners can be treated as controlled when effective application Egress filtering is detected. (#59)
+- Added per-host infrastructure monitoring options to allow inactive firewalls or ignore private/RFC1918, Tailscale, and CGNAT SSH source-IP alerts. Unknown public sources remain alerting, and policy updates immediately reconcile and resolve existing matching monitor alerts. (#59)
+
+### 🐛 Bug Fixes & Reliability
+- Fixed suspicious-outbound false positives where inbound client source ports collided with mining-pool or reverse-shell destinations on local listening ports such as `:443`, `:80`, and `:22`, while retaining genuine outbound high-risk connections. (#59)
+- Corrected privilege-inversion remediation by file type: executable files receive `0750/0700` guidance with execute permissions preserved, parent directories receive `0755/0750`, and configuration files receive `0600/0640`. (#59)
+- Made `:443` blackhole remediation listener-aware: Xray, V2Ray, Sing-box, and similar proxy listeners now receive `rejectUnknownSni: true` or Reality/isolation guidance instead of an incorrect Nginx `default_server` recommendation. (#59)
+
+---
+
+### Included Changes / 包含的变更
+
+- #59 feat: per-host audit policy exemptions & false-positive rule optimizations (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.13.2...v2.14.0
+
 ## v2.13.2 (2026-12-12)
 
 ## 中文更新说明
