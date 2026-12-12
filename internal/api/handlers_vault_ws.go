@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -511,12 +512,20 @@ func (s *Server) handleWebSocketTerminal(w http.ResponseWriter, r *http.Request)
 		return wsConn.WriteMessage(websocket.BinaryMessage, chunk)
 	}
 
+	var exitSent atomic.Bool
+	writeExitFrame := func(v map[string]any) {
+		if !exitSent.CompareAndSwap(false, true) {
+			return
+		}
+		_ = writeJSONFrame(v)
+	}
+
 	doneCh := make(chan struct{})
 	var closeOnce sync.Once
 	signalDone := func() {
 		closeOnce.Do(func() {
-			close(doneCh)
 			_ = wsConn.Close()
+			close(doneCh)
 		})
 	}
 
@@ -540,7 +549,7 @@ func (s *Server) handleWebSocketTerminal(w http.ResponseWriter, r *http.Request)
 				}
 			},
 			OnExitDetail: func(ev sshmanager.TerminalExitEvent) {
-				_ = writeJSONFrame(map[string]any{
+				writeExitFrame(map[string]any{
 					"type":           "exit",
 					"message":        ev.Message,
 					"abnormal":       ev.Abnormal,
@@ -604,7 +613,7 @@ func (s *Server) handleWebSocketTerminal(w http.ResponseWriter, r *http.Request)
 
 			if _, ok := s.validateRequestSession(r, isInput); !ok {
 				vault.ZeroBytes(payload)
-				_ = writeJSONFrame(map[string]any{
+				writeExitFrame(map[string]any{
 					"type":    "exit",
 					"message": sessionGoneTerminalMsg,
 				})
@@ -644,7 +653,7 @@ func (s *Server) handleWebSocketTerminal(w http.ResponseWriter, r *http.Request)
 			return
 		case <-pingTicker.C:
 			if _, ok := s.validateRequestSession(r, false); !ok {
-				_ = writeJSONFrame(map[string]any{
+				writeExitFrame(map[string]any{
 					"type":    "exit",
 					"message": sessionGoneTerminalMsg,
 				})

@@ -883,9 +883,10 @@ sys.exit(1)
 	}
 	recID := runRes["record"].(map[string]any)["id"].(string)
 
-	pollRecord := func(targetState string) (map[string]any, map[string]any) {
+	pollRecord := func(targetState string, ready func(map[string]any) bool) (map[string]any, map[string]any) {
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
+		var lastRec map[string]any
 		for time.Now().Before(deadline) {
 			c, res := doJSON("GET", "/api/ai/patrol/records?limit=20", nil)
 			if c != 200 {
@@ -893,17 +894,23 @@ sys.exit(1)
 			}
 			for _, item := range res["records"].([]any) {
 				m := item.(map[string]any)
-				if m["id"] == recID && m["analysis_state"] == targetState {
-					return m, res["patrol_status"].(map[string]any)
+				if m["id"] == recID {
+					lastRec = m
+					if m["analysis_state"] == targetState && (ready == nil || ready(m)) {
+						return m, res["patrol_status"].(map[string]any)
+					}
 				}
 			}
 			time.Sleep(40 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for patrol record %s to reach state %q", recID, targetState)
+		t.Fatalf("timed out waiting for patrol record %s to reach state %q (last=%+v)", recID, targetState, lastRec)
 		return nil, nil
 	}
 
-	failedRec, failedStatus := pollRecord("analysis_failed")
+	// Wait for both state transition to analysis_failed AND async fallback webhook dispatch/mark.
+	failedRec, failedStatus := pollRecord("analysis_failed", func(m map[string]any) bool {
+		return m["webhook_notified"] == true
+	})
 	if failedRec["ai_analyzed"] == true {
 		t.Fatalf("expected ai_analyzed=false on analysis_failed, got %+v", failedRec)
 	}
@@ -942,7 +949,7 @@ sys.exit(1)
 		t.Fatalf("expected analyzing/completed right after retry, got %+v", retryRes)
 	}
 
-	doneRec, _ := pollRecord("completed")
+	doneRec, _ := pollRecord("completed", nil)
 	if doneRec["ai_analyzed"] != true {
 		t.Fatalf("expected ai_analyzed=true after retry, got %+v", doneRec)
 	}
@@ -957,13 +964,14 @@ sys.exit(1)
 	if len(freshEv) != 1 || freshEv[0].(string) != "fresh-evidence-after-retry" {
 		t.Fatalf("expected fresh deep_evidence replacing failure trace, got %+v", freshEv)
 	}
-	// Wait briefly for post-submit webhook mark
+	// Wait for post-submit deep webhook delivery AND store AIWebhookNotified persistence mark
 	whDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(whDeadline) {
 		whMu.Lock()
 		n := len(whPayloads)
 		whMu.Unlock()
-		if n >= 2 {
+		reloaded, gErr := store.GetPatrolRecord(recID)
+		if n >= 2 && gErr == nil && reloaded != nil && reloaded.AIWebhookNotified {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -1077,7 +1085,7 @@ sys.exit(1)
 		t.Fatalf("local takeover retry on stale external claim failed: %d %+v", code, takeoverRes)
 	}
 	recID = extRec.ID
-	takenOver, takeoverStatus := pollRecord("completed")
+	takenOver, takeoverStatus := pollRecord("completed", nil)
 	if takenOver["ai_analyzed"] != true || takenOver["ai_source"] != "antigravity_cli" {
 		t.Fatalf("expected stale external record completed via local antigravity_cli takeover, got %+v", takenOver)
 	}
