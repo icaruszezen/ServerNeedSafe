@@ -3,6 +3,36 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.13.2 (2026-12-12)
+
+## 中文更新说明
+
+> 增强终端会话退出提示的可靠性，并消除巡检异步 webhook 测试中的竞态问题。
+
+### 🐛 问题修复与稳定性提升
+- 修复终端 WebSocket 在会话注销或过期时可能下发重复 `exit` 帧的问题：新增原子操作守卫确保每条连接仅发送一次权威退出信息，并避免后续关闭回调覆盖前端提示，从而提升失效会话提示的一致性与准确性 (#57)。
+- 调整终端关闭流程，在关闭 WebSocket 连接后再触发会话关闭回道，避免 SSH 关闭回调抢先向仍在使用中的退出连接写入重复或冲突的状态信息 (#57)。
+- 增强巡检异步 webhook 的测试与轮询逻辑：在失败回退及重试成功阶段等待异步通知落盘完成后再进行断言，覆盖第二条 webhook 与持久化通知标记，降低 CI 偶发失败并提升并发时序可靠性 (#57)。
+
+---
+
+## English Release Notes
+
+> Improves terminal session exit notification reliability and eliminates racing in patrol asynchronous webhook tests.
+
+### 🐛 Bug Fixes & Reliability
+- Prevented terminal WebSocket sessions from emitting duplicate `exit` frames when a session is revoked or expires. An atomic guard now ensures each connection sends only one authoritative exit notification, avoiding later close callbacks that could overwrite the user-facing terminal message (#57).
+- Improved terminal shutdown ordering by closing the WebSocket connection before closing the SSH session, preventing session callbacks from racing to write conflicting exit state onto an already prepared connection (#57).
+- Strengthened patrol asynchronous webhook polling and assertions. Tests now wait for fallback webhook delivery and persistence state in failure scenarios, and for the second webhook plus storage notification state after a successful retry, reducing flaky CI timing failures (#57).
+
+---
+
+### Included Changes / 包含的变更
+
+- #57 fix(api): prevent duplicate terminal exit frames and flaky patrol webhook assertions (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.13.1...v2.13.2
+
 ## v2.13.1 (2026-12-12)
 
 ## 中文更新说明
