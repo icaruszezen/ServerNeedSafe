@@ -1311,7 +1311,10 @@
   }
 
   .modal-panel,
-  .modal-panel.wide {
+  .modal-panel.wide,
+  .modal-panel.vuln-picker-modal,
+  .modal-panel.vuln-settings-modal {
+    width: 100%;
     max-width: 100%;
     max-height: 92vh;
     max-height: 92dvh;

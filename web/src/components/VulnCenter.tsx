@@ -829,15 +829,15 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
   const isBusySync = syncingManual || Boolean(runtime?.syncing);
 
   return (
-    <div className="page-container" id="vuln-center-page">
+    <div className="workspace-surface" id="vuln-center-page">
       {/* Page Header */}
       <header className="page-header">
-        <div className="page-header-left">
-          <div className="page-title-row">
-            <h1 className="page-title">
-              <ShieldAlert size={20} style={{ color: 'var(--danger-text)', flexShrink: 0 }} />
+        <div className="page-header-title">
+          <div className="vuln-header-title-row">
+            <h2>
+              <ShieldAlert size={18} style={{ color: 'var(--danger-text)', flexShrink: 0 }} />
               漏洞监测
-            </h1>
+            </h2>
             <span className="pill pill-teal mono" style={{ fontSize: 11.5 }}>
               已监看 {watchedCatalogApps.length} / {catalog.length || 35} 款
             </span>
@@ -847,7 +847,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
               </span>
             )}
           </div>
-          <p className="page-subtitle">
+          <p>
             滚动追踪各大主流应用官方最新安全公告与补丁修复版本 · 默认仅监看 4 款核心底座，可随时按需自选扩展
           </p>
         </div>
@@ -893,7 +893,8 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
         </div>
       </header>
 
-      <div className="page-body vuln-page-body">
+      <div className="page-body vuln-page-body" id="vuln-center-body">
+        <div className="vuln-shell">
         {/* Top Live Rolling Ticker Banner */}
         <section className="vuln-ticker-bar" aria-label="最新官方漏洞修复动态实时滚动播报">
           <div className="vuln-ticker-label">
@@ -1085,7 +1086,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
         )}
 
         {/* Multi-Dimensional Filter Panel */}
-        <section className="card vuln-filter-card" aria-label="漏洞筛选器">
+        <section className="vuln-filter-card" aria-label="漏洞筛选器">
           {/* Row 1: Triage tabs + Search + Time Range + Quick Switches */}
           <div className="vuln-filter-row">
             <div className="vuln-triage-tabs" role="tablist" aria-label="值守状态筛选">
@@ -1321,12 +1322,12 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
           </div>
 
           {loading ? (
-            <div className="card vuln-empty-card">
+            <div className="vuln-empty-card">
               <RefreshCw size={24} className="spin" style={{ color: 'var(--accent-teal)' }} />
               <div style={{ fontWeight: 600 }}>正在加载漏洞情报流…</div>
             </div>
           ) : watchedCatalogApps.length === 0 ? (
-            <div className="card vuln-empty-card">
+            <div className="vuln-empty-card">
               <SlidersHorizontal size={28} style={{ color: 'var(--text-muted)' }} />
               <div style={{ fontWeight: 600, fontSize: 15 }}>当前未勾选任何监看应用</div>
               <p style={{ color: 'var(--text-muted)', fontSize: 13, maxWidth: 440 }}>
@@ -1337,7 +1338,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
               </button>
             </div>
           ) : advisories.length === 0 ? (
-            <div className="card vuln-empty-card">
+            <div className="vuln-empty-card">
               <ShieldCheck size={28} style={{ color: 'var(--accent-teal)' }} />
               <div style={{ fontWeight: 600, fontSize: 15 }}>
                 {hasActiveFilters ? '当前筛选条件下暂无匹配的漏洞记录' : '尚未拉取到漏洞数据'}
@@ -1589,6 +1590,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
             </>
           )}
         </section>
+        </div>
       </div>
 
       {/* Advisory Detail Slide-Over Drawer */}
@@ -1997,7 +1999,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
           aria-label="自选监看应用管理"
           onClick={() => setAppPickerOpen(false)}
         >
-          <div className="modal-card vuln-picker-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-panel vuln-picker-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">自选监看应用管理</h3>
@@ -2288,7 +2290,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
           aria-label="漏洞监测同步配置与数据源健康"
           onClick={() => setSettingsOpen(false)}
         >
-          <div className="modal-card vuln-settings-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-panel vuln-settings-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <div>
                 <h3 className="modal-title">同步策略与官方数据源诊断</h3>
@@ -2358,7 +2360,7 @@ export const VulnCenter: React.FC<VulnCenterProps> = ({
                 )}
               </div>
             ) : (
-              <form onSubmit={(e) => void handleSaveSettings(e)}>
+              <form className="vuln-settings-form" onSubmit={(e) => void handleSaveSettings(e)}>
                 <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 500 }}>
                     <input
