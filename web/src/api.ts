@@ -89,6 +89,8 @@ import type {
   BackupTargetSnapshot,
   BusinessAssetDetailResponse,
   BusinessAssetMutationPayload,
+  BusinessAssetRedetectRequest,
+  BusinessAssetRedetectResult,
   BusinessAssetSnapshot,
   BusinessAssetView,
   BusinessBackupTarget,
@@ -1788,6 +1790,12 @@ export const api = {
       business_undiscovered: number;
       business_attack_chains: number;
     }>('POST', '/api/business/assets', payload),
+
+  redetectBusinessAsset: (payload: BusinessAssetRedetectRequest) =>
+    requestJSON<{
+      ok: boolean;
+      result: BusinessAssetRedetectResult;
+    }>('POST', '/api/business/assets/redetect', payload),
 
   deleteBusinessAsset: (id: string) =>
     requestJSON<{

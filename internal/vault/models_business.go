@@ -326,9 +326,28 @@ type HostAuditPolicy struct {
 	AllowFirewallInactive bool                     `json:"allow_firewall_inactive,omitempty"`
 	IgnorePrivateSSHNewIP bool                     `json:"ignore_private_ssh_new_ip,omitempty"`
 	ExpectedLocalPorts    []int                    `json:"expected_local_ports,omitempty"`
+	ExpectedPublicPorts   []int                    `json:"expected_public_ports,omitempty"`
 	ContainerExemptions   []ContainerExemptionRule `json:"container_exemptions,omitempty"`
 	ExemptedRules         []string                 `json:"exempted_rules,omitempty"`
 	Notes                 string                   `json:"notes,omitempty"`
+}
+
+// HardRedlinePublicPorts lists database, Docker API, and internal debug/exporter ports that
+// are strictly protected by hard security redlines and may NEVER be allowlisted as expected public ports.
+// Custom service ports, tunnel control ports (7000), and explicitly declared admin dashboards (8888/9999/9000/7500)
+// remain eligible for per-host expected_public_ports.
+var HardRedlinePublicPorts = map[int]string{
+	2375:  "Docker API (明文未加密)",
+	2376:  "Docker API TLS",
+	3306:  "MySQL / MariaDB",
+	5432:  "PostgreSQL",
+	6379:  "Redis",
+	27017: "MongoDB",
+	9200:  "Elasticsearch",
+	5672:  "RabbitMQ",
+	11211: "Memcached",
+	6060:  "Go pprof 调试口",
+	9100:  "Node Exporter Metrics",
 }
 
 // AllowedContainerCheckTokens lists valid container security baseline check keys for per-container exemption.
@@ -388,6 +407,7 @@ func (p HostAuditPolicy) IsEmpty() bool {
 		!p.AllowFirewallInactive &&
 		!p.IgnorePrivateSSHNewIP &&
 		len(p.ExpectedLocalPorts) == 0 &&
+		len(p.ExpectedPublicPorts) == 0 &&
 		len(p.ContainerExemptions) == 0 &&
 		len(p.ExemptedRules) == 0 &&
 		strings.TrimSpace(p.Notes) == ""
@@ -406,6 +426,7 @@ func (p HostAuditPolicy) ActiveCount() int {
 		cnt++
 	}
 	cnt += len(p.ExpectedLocalPorts)
+	cnt += len(p.ExpectedPublicPorts)
 	cnt += len(p.ContainerExemptions)
 	cnt += len(p.ExemptedRules)
 	return cnt
@@ -427,6 +448,18 @@ func (p HostAuditPolicy) IsExpectedLocalPort(port int) bool {
 		return false
 	}
 	return slices.Contains(p.ExpectedLocalPorts, port)
+}
+
+// IsExpectedPublicPort reports whether port is declared as an expected public port on this host.
+// Hard-redline database / Docker API / internal debug ports always return false regardless of stored values.
+func (p HostAuditPolicy) IsExpectedPublicPort(port int) bool {
+	if port <= 0 || port > 65535 {
+		return false
+	}
+	if _, redline := HardRedlinePublicPorts[port]; redline {
+		return false
+	}
+	return slices.Contains(p.ExpectedPublicPorts, port)
 }
 
 // IsContainerCheckExempted reports whether checkToken (e.g. "host_network", "docker_sock", "no_mem_limit")
@@ -480,6 +513,25 @@ func NormalizeHostAuditPolicy(in HostAuditPolicy) HostAuditPolicy {
 			ports = ports[:64]
 		}
 		out.ExpectedLocalPorts = ports
+	}
+
+	if len(in.ExpectedPublicPorts) > 0 {
+		seen := make(map[int]bool, len(in.ExpectedPublicPorts))
+		ports := make([]int, 0, len(in.ExpectedPublicPorts))
+		for _, p := range in.ExpectedPublicPorts {
+			if _, redline := HardRedlinePublicPorts[p]; redline {
+				continue
+			}
+			if p > 0 && p <= 65535 && !seen[p] {
+				seen[p] = true
+				ports = append(ports, p)
+			}
+		}
+		sort.Ints(ports)
+		if len(ports) > 64 {
+			ports = ports[:64]
+		}
+		out.ExpectedPublicPorts = ports
 	}
 
 	if len(in.ExemptedRules) > 0 {
@@ -563,6 +615,14 @@ func ValidateHostAuditPolicyStrict(in HostAuditPolicy) (HostAuditPolicy, error) 
 			return HostAuditPolicy{}, fmt.Errorf("%w: 无效的预期本地端口 %d（须在 1~65535 之间）", ErrInvalidInput, p)
 		}
 	}
+	for _, p := range in.ExpectedPublicPorts {
+		if p <= 0 || p > 65535 {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 无效的预期公网端口 %d（须在 1~65535 之间）", ErrInvalidInput, p)
+		}
+		if label, redline := HardRedlinePublicPorts[p]; redline {
+			return HostAuditPolicy{}, fmt.Errorf("%w: 端口 %d（%s）属于强制安全红线，禁止加入主机公网开放白名单", ErrInvalidInput, p, label)
+		}
+	}
 	for _, raw := range in.ExemptedRules {
 		k := strings.ToLower(strings.TrimSpace(raw))
 		if k == "" {
@@ -596,6 +656,7 @@ func ValidateHostAuditPolicyStrict(in HostAuditPolicy) (HostAuditPolicy, error) 
 func cloneHostAuditPolicy(in HostAuditPolicy) HostAuditPolicy {
 	cp := in
 	cp.ExpectedLocalPorts = slices.Clone(in.ExpectedLocalPorts)
+	cp.ExpectedPublicPorts = slices.Clone(in.ExpectedPublicPorts)
 	cp.ExemptedRules = slices.Clone(in.ExemptedRules)
 	if len(in.ContainerExemptions) > 0 {
 		cp.ContainerExemptions = make([]ContainerExemptionRule, len(in.ContainerExemptions))
@@ -727,9 +788,10 @@ type NetworkBoundaryEntry struct {
 	DockerNATExposed   bool   `json:"docker_nat_exposed"`
 	DockerContainer    string `json:"docker_container,omitempty"`
 	PublicReachable    string `json:"public_reachable"` // open, closed, unchecked
-	PublicProbeVantage string `json:"public_probe_vantage,omitempty"`
-	ExpectedAllowed    bool   `json:"expected_allowed"`
-	BypassFirewall     bool   `json:"bypass_firewall"`
+	PublicProbeVantage    string `json:"public_probe_vantage,omitempty"`
+	ExpectedAllowed       bool   `json:"expected_allowed"`
+	ExpectedAllowedSource string `json:"expected_allowed_source,omitempty"` // default, asset, host_policy
+	BypassFirewall        bool   `json:"bypass_firewall"`
 	ConfigPortMismatch bool   `json:"config_port_mismatch,omitempty"`
 	RiskLevel          string `json:"risk_level"` // safe, warning, critical
 	Summary            string `json:"summary,omitempty"`

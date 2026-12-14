@@ -230,27 +230,53 @@ if command -v curl >/dev/null 2>&1; then
       *) printf "LOOP_HOST_PORT=%%s\n" "$MAP_PORT" ;;
     esac
   fi
-  if ! sns_probe_loop "$LOOP_URL"; then
-    if [ "$LOOP_EXPLICIT" = "0" ] && [ -n "${CTR_REF:-}" ] && command -v docker >/dev/null 2>&1; then
-      _saved_url="$LP_URL"; _saved_meta="$LP_META"; _saved_ok="$LP_OK"; _saved_srv="$LP_SRV"; _saved_snip="$LP_SNIP"
-      _fb_hit=0
-      if [ -n "$MAP_PORT" ]; then
-        _cand="http://127.0.0.1:${MAP_PORT}/api/status"
-        if [ "$_cand" != "$LOOP_URL" ] && sns_probe_loop "$_cand"; then
-          _fb_hit=1
+  _probed=0
+  if [ "$LOOP_EXPLICIT" = "0" ] && [ -n "${CTR_REF:-}" ] && [ -n "${INS:-}" ] && command -v docker >/dev/null 2>&1; then
+    _netmode=$(sns_low 2 docker inspect --format '{{.HostConfig.NetworkMode}}' "$CTR_REF" | head -n 1)
+    _cip=$(sns_low 2 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}}{{println}}{{end}}{{end}}' "$CTR_REF" | head -n 1)
+    _eport=$(sns_low 2 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CTR_REF" | awk -F= '$1 == "PORT" && $2 ~ /^[0-9]+$/ {print $2; exit}')
+    _cport="${_eport:-3000}"
+    if [ -n "$MAP_PORT" ]; then
+      _probed=1
+      _cand="http://127.0.0.1:${MAP_PORT}/api/status"
+      if ! sns_probe_loop "$_cand"; then
+        _saved_url="$LP_URL"; _saved_meta="$LP_META"; _saved_ok="$LP_OK"; _saved_srv="$LP_SRV"; _saved_snip="$LP_SNIP"
+        if [ -z "$_cip" ] || ! sns_probe_loop "http://${_cip}:${_cport}/api/status"; then
+          LP_URL="$_saved_url"; LP_META="$_saved_meta"; LP_OK="$_saved_ok"; LP_SRV="$_saved_srv"; LP_SNIP="$_saved_snip"
         fi
       fi
-      if [ "$_fb_hit" = "0" ]; then
-        _cip=$(sns_low 2 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}}{{println}}{{end}}{{end}}' "$CTR_REF" | head -n 1)
-        if [ -n "$_cip" ]; then
-          _cand="http://${_cip}:3000/api/status"
-          if sns_probe_loop "$_cand"; then
+    elif [ "$_netmode" != "host" ] && [ -n "$_cip" ]; then
+      # Bridge-only container with no host port mapping: probe container IP directly and never hit an unrelated host :3000 listener.
+      _probed=1
+      sns_probe_loop "http://${_cip}:${_cport}/api/status" || true
+    elif [ "$_netmode" = "host" ] && [ -n "$_eport" ]; then
+      _probed=1
+      sns_probe_loop "http://127.0.0.1:${_eport}/api/status" || true
+    fi
+  fi
+  if [ "$_probed" = "0" ]; then
+    if ! sns_probe_loop "$LOOP_URL"; then
+      if [ "$LOOP_EXPLICIT" = "0" ] && [ -n "${CTR_REF:-}" ] && command -v docker >/dev/null 2>&1; then
+        _saved_url="$LP_URL"; _saved_meta="$LP_META"; _saved_ok="$LP_OK"; _saved_srv="$LP_SRV"; _saved_snip="$LP_SNIP"
+        _fb_hit=0
+        if [ -n "$MAP_PORT" ]; then
+          _cand="http://127.0.0.1:${MAP_PORT}/api/status"
+          if [ "$_cand" != "$LOOP_URL" ] && sns_probe_loop "$_cand"; then
             _fb_hit=1
           fi
         fi
-      fi
-      if [ "$_fb_hit" = "0" ]; then
-        LP_URL="$_saved_url"; LP_META="$_saved_meta"; LP_OK="$_saved_ok"; LP_SRV="$_saved_srv"; LP_SNIP="$_saved_snip"
+        if [ "$_fb_hit" = "0" ]; then
+          _cip=$(sns_low 2 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}}{{println}}{{end}}{{end}}' "$CTR_REF" | head -n 1)
+          if [ -n "$_cip" ]; then
+            _cand="http://${_cip}:3000/api/status"
+            if sns_probe_loop "$_cand"; then
+              _fb_hit=1
+            fi
+          fi
+        fi
+        if [ "$_fb_hit" = "0" ]; then
+          LP_URL="$_saved_url"; LP_META="$_saved_meta"; LP_OK="$_saved_ok"; LP_SRV="$_saved_srv"; LP_SNIP="$_saved_snip"
+        fi
       fi
     fi
   fi

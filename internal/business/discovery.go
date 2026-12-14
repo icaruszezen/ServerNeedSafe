@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -249,18 +250,21 @@ if command -v docker >/dev/null 2>&1; then
       [ "$IS_NA" = "1" ] || continue
       CIP=$(sns_to 2 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}}{{println}}{{end}}{{end}}' "$cid" | head -n 1)
       [ -n "$CIP" ] && printf "CTR_IP=%s|%s\n" "$cname" "$CIP"
+      CNET=$(sns_to 2 docker inspect --format '{{.HostConfig.NetworkMode}}' "$cid" | head -n 1)
+      [ -n "$CNET" ] && printf "CTR_NETMODE=%s|%s\n" "$cname" "$CNET"
       EPORT=$(sns_to 2 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$cid" | awk -F= '$1 == "PORT" && $2 ~ /^[0-9]+$/ {print $2; exit}')
       [ -n "$EPORT" ] && printf "CTR_ENV_PORT=%s|%s\n" "$cname" "$EPORT"
       HPORT=$(printf "%s" "$cports" | sed -n 's/.*:\([0-9][0-9]*\)->3000\/tcp.*/\1/p' | head -n 1)
       if [ -z "$HPORT" ]; then
         HPORT=$(printf "%s" "$cports" | sed -n 's/.*:\([0-9][0-9]*\)->[0-9][0-9]*\/tcp.*/\1/p' | head -n 1)
       fi
-      if [ -z "$HPORT" ] && [ -n "$EPORT" ]; then
-        HPORT="$EPORT"
-      fi
       if command -v curl >/dev/null 2>&1; then
         PROBE_CANDS=""
-        [ -n "$HPORT" ] && PROBE_CANDS="http://127.0.0.1:${HPORT}/api/status"
+        if [ -n "$HPORT" ]; then
+          PROBE_CANDS="http://127.0.0.1:${HPORT}/api/status"
+        elif [ "$CNET" = "host" ]; then
+          PROBE_CANDS="http://127.0.0.1:${EPORT:-3000}/api/status"
+        fi
         if [ -n "$CIP" ]; then
           _cp="${EPORT:-3000}"
           if [ -n "$PROBE_CANDS" ]; then
@@ -268,6 +272,8 @@ if command -v docker >/dev/null 2>&1; then
           else
             PROBE_CANDS="http://${CIP}:${_cp}/api/status"
           fi
+        elif [ -z "$PROBE_CANDS" ] && [ -n "$EPORT" ]; then
+          PROBE_CANDS="http://127.0.0.1:${EPORT}/api/status"
         fi
         for _pu in $PROBE_CANDS; do
           API_ROW=$(sns_to 3 curl -skS --noproxy '*' --max-time 2 "$_pu" | awk -v cn="$cname" -v lu="$_pu" '
@@ -303,13 +309,19 @@ if command -v docker >/dev/null 2>&1; then
   fi
 fi
 
-# Nginx / Baota / 1Panel vhosts (prefer expanded nginx -T so includes & upstreams resolve cleanly, then supplement with file scan)
-NGT_DONE=0
-if command -v nginx >/dev/null 2>&1; then
-  NGT=$(sns_to 4 nginx -T)
+# Nginx / Baota / 1Panel vhosts (prefer expanded nginx -T so includes & upstreams resolve cleanly, then supplement with server-block-isolated file scan)
+NGX_BIN=""
+for _nb in "$(command -v nginx 2>/dev/null || true)" /www/server/nginx/sbin/nginx /usr/local/openresty/nginx/sbin/nginx /www/server/openresty/nginx/sbin/nginx; do
+  if [ -n "$_nb" ] && [ -x "$_nb" ]; then NGX_BIN="$_nb"; break; fi
+done
+if [ -n "$NGX_BIN" ]; then
+  NGT=$(sns_to 5 "$NGX_BIN" -T)
   if [ -n "$NGT" ]; then
-    NGT_DONE=1
     printf "%s\n" "$NGT" | awk '
+      function strip_q(s) {
+        gsub(/\{[0-9]+(,[0-9]*)?\}/, "", s)
+        return s
+      }
       function count_ch(s, ch,    i, c) {
         c = 0
         for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) c++
@@ -322,12 +334,13 @@ if command -v nginx >/dev/null 2>&1; then
       /^[ \t]*#/ { next }
       {
         line = $0
-        sub(/[ \t]#.*$/, "", line)
+        sub(/[ \t]+#.*$/, "", line)
+        clean = strip_q(line)
         if (!in_up && match(line, /^[ \t]*upstream[ \t]+[A-Za-z0-9._-]+[ \t]*\{/)) {
           up_name = line
           sub(/^[ \t]*upstream[ \t]+/, "", up_name)
           sub(/[ \t]*\{.*$/, "", up_name)
-          in_up = 1; up_depth = count_ch(line, "{") - count_ch(line, "}"); up_srvs = ""
+          in_up = 1; up_depth = count_ch(clean, "{") - count_ch(clean, "}"); up_srvs = ""
           if (up_depth <= 0) in_up = 0
           next
         }
@@ -336,7 +349,7 @@ if command -v nginx >/dev/null 2>&1; then
             sv = line; sub(/^[ \t]*server[ \t]+/, "", sv); sub(/[; \t].*$/, "", sv)
             if (sv != "") up_srvs = (up_srvs == "" ? sv : up_srvs "," sv)
           }
-          up_depth += count_ch(line, "{") - count_ch(line, "}")
+          up_depth += count_ch(clean, "{") - count_ch(clean, "}")
           if (up_depth <= 0) {
             if (up_name != "" && up_srvs != "") printf "UPSTREAM=%s|%s\n", up_name, up_srvs
             in_up = 0; up_name = ""; up_srvs = ""
@@ -348,13 +361,13 @@ if command -v nginx >/dev/null 2>&1; then
           sn = ""; ssl = 0; pp = ""; rt = ""; al = ""
         }
         if (in_srv) {
-          if (line ~ /server_name[ \t]+/) {
+          if (line ~ /^[ \t]*server_name[ \t]+/) {
             s = line; sub(/.*server_name[ \t]+/, "", s); sub(/;.*/, "", s)
             gsub(/[ \t]+/, " ", s)
             if (s != "" && s != "_" && s != "localhost") sn = sn " " s
           }
-          if (line ~ /listen[ \t]+.*(443|ssl)/) ssl = 1
-          if (line ~ /proxy_pass[ \t]+/) {
+          if (line ~ /^[ \t]*listen[ \t]+.*(443|ssl)/) ssl = 1
+          if (line ~ /^[ \t]*proxy_pass[ \t]+/) {
             p = line; sub(/.*proxy_pass[ \t]+/, "", p); sub(/;.*/, "", p)
             gsub(/^[ \t]+|[ \t]+$/, "", p)
             if (p != "" && index("," pp ",", "," p ",") == 0) pp = (pp == "" ? p : pp "," p)
@@ -364,11 +377,11 @@ if command -v nginx >/dev/null 2>&1; then
             gsub(/^[ \t]+|[ \t]+$/, "", r)
             if (rt == "") rt = r
           }
-          if (line ~ /access_log[ \t]+\//) {
+          if (line ~ /^[ \t]*access_log[ \t]+\//) {
             a = line; sub(/.*access_log[ \t]+/, "", a); sub(/[ \t;].*/, "", a)
             if (al == "" && a != "off") al = a
           }
-          srv_depth += count_ch(line, "{") - count_ch(line, "}")
+          srv_depth += count_ch(clean, "{") - count_ch(clean, "}")
           if (srv_depth <= 0) {
             gsub(/^[ \t]+|[ \t]+$/, "", sn)
             if (sn != "") printf "VHOST=%s|%s|%d|%s|%s|%s\n", srv_file, sn, ssl+0, pp, rt, al
@@ -376,19 +389,21 @@ if command -v nginx >/dev/null 2>&1; then
           }
         }
       }
-    ' | head -n 80
+    ' | head -n 200
   fi
 fi
 
-# Fallback file-based Nginx / Baota / 1Panel OpenResty scan (covers containerized 1Panel OpenResty & split proxy/*.conf includes)
-for dir in /etc/nginx/conf.d /etc/nginx/sites-enabled /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d /usr/local/openresty/nginx/conf/vhost; do
+# Fallback file-based Nginx / Baota / 1Panel OpenResty scan (strictly isolated per server{} block; covers containerized OpenResty & split proxy/*.conf includes)
+for dir in /etc/nginx/conf.d /etc/nginx/sites-enabled /etc/nginx/vhost /www/server/panel/vhost/nginx /www/server/panel/vhost/openresty /opt/1panel/apps/openresty/openresty/conf/conf.d /usr/local/openresty/nginx/conf/vhost /etc/openresty/conf.d; do
   [ -d "$dir" ] || continue
   for f in "$dir"/*; do
     [ -f "$f" ] && [ -r "$f" ] || continue
+    case "$f" in *.bak|*.disabled|*.off|*.old|*~) continue ;; esac
     BASE_NAME=$(basename "$f" .conf)
     EXTRA_PROXY=""
     for pdir in \
       "/www/server/panel/vhost/nginx/proxy/${BASE_NAME}" \
+      "/www/server/panel/vhost/openresty/proxy/${BASE_NAME}" \
       "/opt/1panel/apps/openresty/openresty/www/sites/${BASE_NAME}/proxy"; do
       if [ -d "$pdir" ]; then
         for pf in "$pdir"/*.conf; do
@@ -402,39 +417,122 @@ for dir in /etc/nginx/conf.d /etc/nginx/sites-enabled /www/server/panel/vhost/ng
         [ -f "$pf" ] && [ -r "$pf" ] && EXTRA_PROXY="$EXTRA_PROXY $pf"
       done
     done
-    awk -v f="$f" '
+    EXTRA_PP=""
+    if [ -n "$EXTRA_PROXY" ]; then
+      EXTRA_PP=$(awk '
+        /^[ \t]*#/ { next }
+        {
+          line = $0; sub(/[ \t]+#.*$/, "", line)
+          if (line ~ /^[ \t]*proxy_pass[ \t]+/) {
+            p = line; sub(/.*proxy_pass[ \t]+/, "", p); sub(/;.*/, "", p)
+            gsub(/^[ \t]+|[ \t]+$/, "", p)
+            if (p != "" && index("," pp ",", "," p ",") == 0) pp = (pp == "" ? p : pp "," p)
+          }
+        }
+        END { print pp }
+      ' $EXTRA_PROXY 2>/dev/null)
+    fi
+    awk -v f="$f" -v epp="$EXTRA_PP" '
+      function strip_q(s) {
+        gsub(/\{[0-9]+(,[0-9]*)?\}/, "", s)
+        return s
+      }
+      function count_ch(s, ch,    i, c) {
+        c = 0
+        for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) c++
+        return c
+      }
+      function merge_pp(cur, extra,    n, i, arr) {
+        if (extra == "") return cur
+        n = split(extra, arr, ",")
+        for (i = 1; i <= n; i++) {
+          if (arr[i] != "" && index("," cur ",", "," arr[i] ",") == 0) {
+            cur = (cur == "" ? arr[i] : cur "," arr[i])
+          }
+        }
+        return cur
+      }
       /^[ \t]*#/ { next }
-      /server_name[ \t]+/ {
-        s=$0; sub(/.*server_name[ \t]+/, "", s); sub(/;.*/, "", s);
-        gsub(/[ \t]+/, " ", s);
-        if (s != "" && s != "_" && s != "localhost") sn = sn " " s;
-      }
-      /listen[ \t]+.*(443|ssl)/ { ssl=1 }
-      /proxy_pass[ \t]+/ {
-        p=$0; sub(/.*proxy_pass[ \t]+/, "", p); sub(/;.*/, "", p);
-        gsub(/^[ \t]+|[ \t]+$/, "", p);
-        if (p != "" && index("," pp ",", "," p ",") == 0) pp = (pp == "" ? p : pp "," p);
-      }
-      /^[ \t]*root[ \t]+/ {
-        r=$0; sub(/.*root[ \t]+/, "", r); sub(/;.*/, "", r);
-        gsub(/^[ \t]+|[ \t]+$/, "", r);
-        if (rt == "") rt = r;
-      }
-      /access_log[ \t]+\// {
-        a=$0; sub(/.*access_log[ \t]+/, "", a); sub(/[ \t;].*/, "", a);
-        if (al == "" && a != "off") al = a;
+      {
+        line = $0
+        sub(/[ \t]+#.*$/, "", line)
+        clean = strip_q(line)
+        if (!in_up && !in_srv && match(line, /^[ \t]*upstream[ \t]+[A-Za-z0-9._-]+[ \t]*\{/)) {
+          up_name = line
+          sub(/^[ \t]*upstream[ \t]+/, "", up_name)
+          sub(/[ \t]*\{.*$/, "", up_name)
+          in_up = 1; up_depth = count_ch(clean, "{") - count_ch(clean, "}"); up_srvs = ""
+          if (up_depth <= 0) in_up = 0
+          next
+        }
+        if (in_up) {
+          if (line ~ /^[ \t]*server[ \t]+/) {
+            sv = line; sub(/^[ \t]*server[ \t]+/, "", sv); sub(/[; \t].*$/, "", sv)
+            if (sv != "") up_srvs = (up_srvs == "" ? sv : up_srvs "," sv)
+          }
+          up_depth += count_ch(clean, "{") - count_ch(clean, "}")
+          if (up_depth <= 0) {
+            if (up_name != "" && up_srvs != "") printf "UPSTREAM=%s|%s\n", up_name, up_srvs
+            in_up = 0; up_name = ""; up_srvs = ""
+          }
+          next
+        }
+        if (!in_srv && line ~ /^[ \t]*server[ \t]*\{/) {
+          in_srv = 1; srv_depth = 0; srv_cnt++
+          sn = ""; ssl = 0; pp = ""; rt = ""; al = ""; saw_inc = 0
+        }
+        if (in_srv) {
+          if (line ~ /^[ \t]*server_name[ \t]+/) {
+            s = line; sub(/.*server_name[ \t]+/, "", s); sub(/;.*/, "", s)
+            gsub(/[ \t]+/, " ", s)
+            if (s != "" && s != "_" && s != "localhost") sn = sn " " s
+          }
+          if (line ~ /^[ \t]*listen[ \t]+.*(443|ssl)/) ssl = 1
+          if (line ~ /^[ \t]*include[ \t]+.*proxy/) saw_inc = 1
+          if (line ~ /^[ \t]*proxy_pass[ \t]+/) {
+            p = line; sub(/.*proxy_pass[ \t]+/, "", p); sub(/;.*/, "", p)
+            gsub(/^[ \t]+|[ \t]+$/, "", p)
+            if (p != "" && index("," pp ",", "," p ",") == 0) pp = (pp == "" ? p : pp "," p)
+          }
+          if (line ~ /^[ \t]*root[ \t]+/) {
+            r = line; sub(/.*root[ \t]+/, "", r); sub(/;.*/, "", r)
+            gsub(/^[ \t]+|[ \t]+$/, "", r)
+            if (rt == "") rt = r
+          }
+          if (line ~ /^[ \t]*access_log[ \t]+\//) {
+            a = line; sub(/.*access_log[ \t]+/, "", a); sub(/[ \t;].*/, "", a)
+            if (al == "" && a != "off") al = a
+          }
+          srv_depth += count_ch(clean, "{") - count_ch(clean, "}")
+          if (srv_depth <= 0) {
+            gsub(/^[ \t]+|[ \t]+$/, "", sn)
+            if (saw_inc && epp != "") pp = merge_pp(pp, epp)
+            if (srv_cnt == 1) {
+              b1_sn = sn; b1_ssl = ssl+0; b1_pp = pp; b1_rt = rt; b1_al = al
+            } else {
+              if (!b1_emitted && b1_sn != "") {
+                printf "VHOST=%s|%s|%d|%s|%s|%s\n", f, b1_sn, b1_ssl, b1_pp, b1_rt, b1_al
+                b1_emitted = 1
+              }
+              if (sn != "") printf "VHOST=%s|%s|%d|%s|%s|%s\n", f, sn, ssl+0, pp, rt, al
+            }
+            in_srv = 0
+          }
+        }
       }
       END {
-        gsub(/^[ \t]+|[ \t]+$/, "", sn);
-        if (sn != "") printf "VHOST=%s|%s|%d|%s|%s|%s\n", f, sn, ssl+0, pp, rt, al;
+        if (srv_cnt == 1 && b1_sn != "") {
+          if (b1_pp == "" && epp != "") b1_pp = merge_pp(b1_pp, epp)
+          printf "VHOST=%s|%s|%d|%s|%s|%s\n", f, b1_sn, b1_ssl, b1_pp, b1_rt, b1_al
+        }
       }
-    ' "$f" $EXTRA_PROXY 2>/dev/null
+    ' "$f" 2>/dev/null
   done
-done | head -n 60
+done | head -n 160
 
 # Caddyfile domains + reverse_proxy upstreams
-for cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do
-  [ -r "$cf" ] || continue
+for cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy /etc/caddy/sites-enabled/*; do
+  [ -f "$cf" ] && [ -r "$cf" ] || continue
   awk -v fname="$cf" '
     function count_ch(s, ch,    i, c) {
       c = 0
@@ -443,13 +541,13 @@ for cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do
     }
     /^[ \t]*#/ { next }
     {
-      line = $0; sub(/[ \t]#.*$/, "", line)
-      if (!in_blk && line ~ /^[a-zA-Z0-9._:-]+\.[a-zA-Z]{2,}([ \t]*\{|$)/) {
-        dom = $1; sub(/\{.*/, "", dom); sub(/^https?:\/\//, "", dom)
+      line = $0; sub(/[ \t]+#.*$/, "", line)
+      if (!in_blk && line ~ /^[ \t]*(https?:\/\/)?[a-zA-Z0-9._:-]+\.[a-zA-Z]{2,}([ \t,]+[^\{]*)?([ \t]*\{|$)/) {
+        hdr = line; sub(/\{.*/, "", hdr); gsub(/,/, " ", hdr); gsub(/https?:\/\//, "", hdr); gsub(/^[ \t]+|[ \t]+$/, "", hdr)
         in_blk = 1; depth = count_ch(line, "{") - count_ch(line, "}"); ups = ""
         if (depth <= 0 && line !~ /\{/) {
-          printf "CADDY_SITE=%s|%s|\n", fname, dom
-          in_blk = 0; dom = ""
+          printf "CADDY_SITE=%s|%s|\n", fname, hdr
+          in_blk = 0; hdr = ""
         }
         next
       }
@@ -461,12 +559,12 @@ for cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do
         }
         depth += count_ch(line, "{") - count_ch(line, "}")
         if (depth <= 0) {
-          if (dom != "") printf "CADDY_SITE=%s|%s|%s\n", fname, dom, ups
-          in_blk = 0; dom = ""; ups = ""
+          if (hdr != "") printf "CADDY_SITE=%s|%s|%s\n", fname, hdr, ups
+          in_blk = 0; hdr = ""; ups = ""
         }
       }
     }
-  ' "$cf" 2>/dev/null | head -n 30
+  ' "$cf" 2>/dev/null | head -n 40
 done
 
 # WordPress markers in common webroots
@@ -494,13 +592,93 @@ true
 `
 }
 
+// AssetRedetectRequest specifies an existing asset or draft container/host to re-detect site URL,
+// reverse-proxy config, and loopback endpoint on demand.
+type AssetRedetectRequest struct {
+	AssetID       string `json:"asset_id,omitempty"`
+	ServerID      string `json:"server_id"`
+	Kind          string `json:"kind,omitempty"`
+	ContainerName string `json:"container_name,omitempty"`
+	ContainerPort int    `json:"container_port,omitempty"`
+	LoopbackURL   string `json:"loopback_url,omitempty"`
+}
+
+// AssetRedetectSiteCandidate represents one discovered site URL option with explicit provenance so
+// operators can inspect why a domain matched and pick the intended one with one click.
+type AssetRedetectSiteCandidate struct {
+	SiteURL         string   `json:"site_url"`
+	Domains         []string `json:"domains,omitempty"`
+	Source          string   `json:"source"` // "vhost_matched", "api_status", "vhost_other"
+	SourceLabel     string   `json:"source_label"`
+	ProxyType       string   `json:"proxy_type,omitempty"`
+	ConfigPath      string   `json:"config_path,omitempty"`
+	AccessLogPath   string   `json:"access_log_path,omitempty"`
+	UpstreamTargets []string `json:"upstream_targets,omitempty"`
+	Recommended     bool     `json:"recommended,omitempty"`
+}
+
+// AssetRedetectResult returns live on-demand domain, reverse-proxy, and loopback detection results.
+type AssetRedetectResult struct {
+	ServerID         string                       `json:"server_id"`
+	ServerName       string                       `json:"server_name"`
+	ContainerName    string                       `json:"container_name,omitempty"`
+	ContainerPort    int                          `json:"container_port,omitempty"`
+	LoopbackURL      string                       `json:"loopback_url,omitempty"`
+	RecommendedSite  string                       `json:"recommended_site_url,omitempty"`
+	Domains          []string                     `json:"domains,omitempty"`
+	ReverseProxyType string                       `json:"reverse_proxy_type,omitempty"`
+	ProxyConfigPath  string                       `json:"proxy_config_path,omitempty"`
+	AccessLogPath    string                       `json:"access_log_path,omitempty"`
+	APIStatusVersion string                       `json:"api_status_version,omitempty"`
+	SystemName       string                       `json:"system_name,omitempty"`
+	ServerAddress    string                       `json:"server_address,omitempty"`
+	MatchReasons     []string                     `json:"match_reasons,omitempty"`
+	SiteCandidates   []AssetRedetectSiteCandidate `json:"site_candidates"`
+}
+
+type parsedDiscoveryVHost struct {
+	confPath        string
+	doms            []string
+	primaryDom      string
+	ssl             bool
+	siteURL         string
+	proxyPass       string
+	resolvedTargets []string
+	webRoot         string
+	logPath         string
+	proxyType       string
+	isCaddy         bool
+}
+
+type parsedNewAPIMeta struct {
+	outIdx                 int
+	hostPort               int
+	allowLoopbackPortMatch bool
+	ctrName                string
+	ctrIP                  string
+	netMode                string
+	serverAddr             string
+	bestScore              int
+	matchedSiteCands       []AssetRedetectSiteCandidate
+}
+
+type fullStackDiscoveryAnalysis struct {
+	candidates  []vault.BusinessDiscoveredCandidate
+	newapiMetas []parsedNewAPIMeta
+	allVHosts   []parsedDiscoveryVHost
+}
+
 // ParseFullStackDiscoveryOutput converts BuildFullStackDiscoveryScript output into typed BusinessDiscoveredCandidates.
 func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time.Time) []vault.BusinessDiscoveredCandidate {
+	return analyzeFullStackDiscovery(srv, stdout, now).candidates
+}
+
+func analyzeFullStackDiscovery(srv vault.ServerView, stdout string, now time.Time) fullStackDiscoveryAnalysis {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	if !strings.Contains(stdout, "===BIZ_DISC_END===") {
-		return nil
+		return fullStackDiscoveryAnalysis{}
 	}
 
 	type rawCtr struct {
@@ -530,6 +708,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 
 	var ctrs []rawCtr
 	ctrIPs := make(map[string]string)
+	ctrNetModes := make(map[string]string)
 	ctrEnvPorts := make(map[string]int)
 	ctrAPIs := make(map[string]rawAPIMeta)
 	upstreams := make(map[string][]string)
@@ -565,6 +744,12 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			parts := strings.SplitN(strings.TrimPrefix(line, "CTR_IP="), "|", 2)
 			if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
 				ctrIPs[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+			}
+
+		case strings.HasPrefix(line, "CTR_NETMODE="):
+			parts := strings.SplitN(strings.TrimPrefix(line, "CTR_NETMODE="), "|", 2)
+			if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+				ctrNetModes[strings.TrimSpace(parts[0])] = strings.ToLower(strings.TrimSpace(parts[1]))
 			}
 
 		case strings.HasPrefix(line, "CTR_ENV_PORT="):
@@ -611,7 +796,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			}
 			confPath := strings.TrimSpace(parts[0])
 			proxyType := "nginx"
-			if strings.Contains(confPath, "/www/server/panel/vhost/nginx") {
+			if strings.Contains(confPath, "/www/server/panel/vhost/") {
 				proxyType = "bt"
 			} else if strings.Contains(confPath, "1panel") {
 				proxyType = "1panel"
@@ -677,14 +862,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		return len(out) - 1
 	}
 
-	type newapiCandMeta struct {
-		outIdx     int
-		hostPort   int
-		ctrName    string
-		ctrIP      string
-		serverAddr string
-	}
-	var newapiMetas []newapiCandMeta
+	var newapiMetas []parsedNewAPIMeta
 
 	// Pass 1: Process Docker containers (NewAPI, CMS, Private Admin)
 	for _, rc := range ctrs {
@@ -700,6 +878,8 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		switch {
 		case len(newapiReasons) > 0:
 			mappedHostPort := newapi.ExtractMappedHostPort(rc.ports)
+			netMode := ctrNetModes[rc.cname]
+			ctrIP := ctrIPs[rc.cname]
 			detectedPort := mappedHostPort
 			if detectedPort <= 0 && hasAPI {
 				if pu, err := url.Parse(apiMeta.loopURL); err == nil && pu.Port() != "" {
@@ -715,13 +895,19 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 				detectedPort = 3000
 			}
 
+			// A bridge-only container with no published host port mapping must NOT match an arbitrary host 127.0.0.1:<port> vhost.
+			allowLoopbackPortMatch := mappedHostPort > 0 || netMode == "host" || ctrIP == ""
+			if mappedHostPort == 0 && ctrIP != "" && netMode != "host" {
+				allowLoopbackPortMatch = false
+			}
+
 			loopURL := ""
 			if hasAPI && apiMeta.loopURL != "" {
 				loopURL = vault.NormalizeNewAPILoopbackURL(apiMeta.loopURL, detectedPort)
-			} else if mappedHostPort > 0 || ctrIPs[rc.cname] == "" {
+			} else if mappedHostPort > 0 || netMode == "host" || ctrIP == "" {
 				loopURL = fmt.Sprintf("http://127.0.0.1:%d/api/status", detectedPort)
 			} else {
-				loopURL = fmt.Sprintf("http://%s:%d/api/status", ctrIPs[rc.cname], detectedPort)
+				loopURL = fmt.Sprintf("http://%s:%d/api/status", ctrIP, detectedPort)
 			}
 
 			sensPorts := vault.DefaultNewAPISensitivePorts()
@@ -752,12 +938,14 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 				DiscoveredAt:        now,
 			})
 			if idx >= 0 {
-				newapiMetas = append(newapiMetas, newapiCandMeta{
-					outIdx:     idx,
-					hostPort:   detectedPort,
-					ctrName:    rc.cname,
-					ctrIP:      ctrIPs[rc.cname],
-					serverAddr: apiMeta.serverAddr,
+				newapiMetas = append(newapiMetas, parsedNewAPIMeta{
+					outIdx:                 idx,
+					hostPort:               detectedPort,
+					allowLoopbackPortMatch: allowLoopbackPortMatch,
+					ctrName:                rc.cname,
+					ctrIP:                  ctrIP,
+					netMode:                netMode,
+					serverAddr:             apiMeta.serverAddr,
 				})
 			}
 
@@ -800,7 +988,9 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		}
 	}
 
-	// Pass 2: Process Nginx / Baota / 1Panel / Caddy routes and match any same-host NewAPI upstream regardless of domain naming
+	// Normalize and deduplicate vhosts emitted by both `nginx -T` and fallback file scan (keeping richer upstream info).
+	var parsedVHosts []parsedDiscoveryVHost
+	vhostIdxByKey := make(map[string]int)
 	for _, vh := range vhosts {
 		var doms []string
 		for _, tok := range strings.Fields(vh.namesRaw) {
@@ -810,6 +1000,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			if idx := strings.IndexByte(clean, ':'); idx > 0 {
 				clean = clean[:idx]
 			}
+			clean = strings.TrimRight(clean, ",;")
 			if clean != "" && clean != "_" && clean != "localhost" && strings.Contains(clean, ".") &&
 				!strings.HasPrefix(clean, "~") && !strings.HasPrefix(clean, ".") && !strings.Contains(clean, "*") {
 				if !slices.Contains(doms, clean) {
@@ -827,36 +1018,99 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		}
 		siteURL := fmt.Sprintf("%s://%s", scheme, primaryDom)
 		resolvedTargets := expandProxyTargets(vh.proxyPass, upstreams)
+		dedupKey := strings.ToLower(fmt.Sprintf("%s|%s|%t|%s", vh.confPath, strings.Join(doms, ","), vh.ssl, strings.Join(resolvedTargets, ",")))
+		if prevIdx, exists := vhostIdxByKey[dedupKey]; exists {
+			if parsedVHosts[prevIdx].logPath == "" && vh.logPath != "" {
+				parsedVHosts[prevIdx].logPath = vh.logPath
+			}
+			if parsedVHosts[prevIdx].webRoot == "" && vh.webRoot != "" {
+				parsedVHosts[prevIdx].webRoot = vh.webRoot
+			}
+			continue
+		}
+		vhostIdxByKey[dedupKey] = len(parsedVHosts)
+		parsedVHosts = append(parsedVHosts, parsedDiscoveryVHost{
+			confPath:        vh.confPath,
+			doms:            doms,
+			primaryDom:      primaryDom,
+			ssl:             vh.ssl,
+			siteURL:         siteURL,
+			proxyPass:       vh.proxyPass,
+			resolvedTargets: resolvedTargets,
+			webRoot:         vh.webRoot,
+			logPath:         vh.logPath,
+			proxyType:       vh.proxyType,
+			isCaddy:         vh.isCaddy,
+		})
+	}
 
-		// Match against discovered NewAPI containers on this host by port, container name, or container IP
+	// Pass 2: Process Nginx / Baota / 1Panel / Caddy routes and match same-host NewAPI upstreams strictly
+	for _, vh := range parsedVHosts {
 		matchedNewAPI := false
-		for _, meta := range newapiMetas {
-			if !routeMatchesNewAPIContainer(resolvedTargets, meta.hostPort, meta.ctrName, meta.ctrIP, srv.Host) {
+		for mi := range newapiMetas {
+			meta := &newapiMetas[mi]
+			matchKind := routeMatchesNewAPIContainerKind(
+				vh.resolvedTargets,
+				meta.hostPort,
+				meta.allowLoopbackPortMatch,
+				meta.ctrName,
+				meta.ctrIP,
+				srv.Host,
+			)
+			if matchKind == "" {
 				continue
 			}
 			dst := &out[meta.outIdx]
-			// Prefer HTTPS over HTTP when a domain has both :80 and :443 server blocks
-			if dst.InferredSiteURL == "" || (vh.ssl && strings.HasPrefix(strings.ToLower(dst.InferredSiteURL), "http://")) {
-				dst.InferredSiteURL = siteURL
+			bestDom := pickBestDomainForContainer(vh.doms, srv.Name, meta.ctrName, meta.serverAddr)
+			scheme := "http"
+			if vh.ssl {
+				scheme = "https"
 			}
-			if dst.InferredProxy == "" || dst.InferredProxy == "auto" {
-				dst.InferredProxy = vh.proxyType
+			candURL := fmt.Sprintf("%s://%s", scheme, bestDom)
+			score := scoreMatchedVHost(vh, bestDom, matchKind, srv.Name, meta.ctrName, meta.serverAddr)
+
+			if dst.InferredSiteURL == "" || score > meta.bestScore {
+				meta.bestScore = score
+				dst.InferredSiteURL = candURL
+				if vh.proxyType != "" {
+					dst.InferredProxy = vh.proxyType
+				}
+				if vh.confPath != "" {
+					dst.InferredConfigPath = vh.confPath
+				}
+				if vh.logPath != "" {
+					dst.InferredLogPath = vh.logPath
+				}
+			} else {
+				if (dst.InferredProxy == "" || dst.InferredProxy == "auto") && vh.proxyType != "" {
+					dst.InferredProxy = vh.proxyType
+				}
+				if dst.InferredLogPath == "" && vh.logPath != "" {
+					dst.InferredLogPath = vh.logPath
+				}
+				if dst.InferredConfigPath == "" && vh.confPath != "" {
+					dst.InferredConfigPath = vh.confPath
+				}
 			}
-			if dst.InferredLogPath == "" && vh.logPath != "" {
-				dst.InferredLogPath = vh.logPath
-			}
-			if dst.InferredConfigPath == "" && vh.confPath != "" {
-				dst.InferredConfigPath = vh.confPath
-			}
-			for _, d := range doms {
+			for _, d := range vh.doms {
 				if !slices.Contains(dst.Domains, d) {
 					dst.Domains = append(dst.Domains, d)
 				}
 			}
-			reason := fmt.Sprintf("关联反代域名 %s (%s)", primaryDom, vh.confPath)
+			reason := fmt.Sprintf("关联反代域名 %s (%s)", bestDom, vh.confPath)
 			if !slices.Contains(dst.MatchReasons, reason) {
 				dst.MatchReasons = append(dst.MatchReasons, reason)
 			}
+			meta.matchedSiteCands = append(meta.matchedSiteCands, AssetRedetectSiteCandidate{
+				SiteURL:         candURL,
+				Domains:         slices.Clone(vh.doms),
+				Source:          "vhost_matched",
+				SourceLabel:     fmt.Sprintf("本机反代精确命中 (%s)", vh.confPath),
+				ProxyType:       vh.proxyType,
+				ConfigPath:      vh.confPath,
+				AccessLogPath:   vh.logPath,
+				UpstreamTargets: slices.Clone(vh.resolvedTargets),
+			})
 			matchedNewAPI = true
 			break
 		}
@@ -866,12 +1120,12 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 
 		kind := vault.BusinessKindWebAPI
 		grp := vault.SensitivityCore
-		reasons := []string{fmt.Sprintf("从反代配置 %s 自动识别站点域名 %s", vh.confPath, primaryDom)}
+		reasons := []string{fmt.Sprintf("从反代配置 %s 自动识别站点域名 %s", vh.confPath, vh.primaryDom)}
 		if vh.isCaddy {
-			reasons = []string{"从 Caddyfile 自动发现业务域名 " + primaryDom}
+			reasons = []string{"从 Caddyfile 自动发现业务域名 " + vh.primaryDom}
 		}
 
-		lowDom := strings.ToLower(primaryDom)
+		lowDom := strings.ToLower(vh.primaryDom)
 		if wpRoots[vh.webRoot] || strings.Contains(lowDom, "blog.") || strings.Contains(lowDom, "cms.") || strings.Contains(lowDom, "wp.") {
 			kind = vault.BusinessKindCMSEdge
 			grp = vault.SensitivityEdge
@@ -880,22 +1134,22 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 			kind = vault.BusinessKindPrivateAdmin
 			grp = vault.SensitivityPrivateAdmin
 			reasons = append(reasons, "域名特征匹配私有管理面/运维后台")
-		} else if !vh.isCaddy && strings.Contains(vh.proxyPass, ":3000") && (strings.Contains(lowDom, "api.") || strings.Contains(lowDom, "ai.") || strings.Contains(lowDom, "newapi")) {
+		} else if !vh.isCaddy && extractFirstTargetPort(vh.resolvedTargets) == 3000 && (strings.Contains(lowDom, "api.") || strings.Contains(lowDom, "ai.") || strings.Contains(lowDom, "newapi")) {
 			reasons = append(reasons, "反代转发至 :3000 且匹配 AI/API 中转特征")
 		}
 
-		detectedPort := extractFirstTargetPort(resolvedTargets)
+		detectedPort := extractFirstTargetPort(vh.resolvedTargets)
 		add(vault.BusinessDiscoveredCandidate{
-			Key:                vault.BusinessDiscoveryKey(srv.ID, kind, primaryDom),
+			Key:                vault.BusinessDiscoveryKey(srv.ID, kind, vh.primaryDom),
 			Kind:               kind,
 			SuggestedGroup:     grp,
-			Name:               primaryDom,
+			Name:               vh.primaryDom,
 			ServerID:           srv.ID,
 			ServerName:         srv.Name,
 			ServerHost:         srv.Host,
 			DetectedPort:       detectedPort,
-			Domains:            doms,
-			InferredSiteURL:    siteURL,
+			Domains:            vh.doms,
+			InferredSiteURL:    vh.siteURL,
 			InferredProxy:      vh.proxyType,
 			InferredLogPath:    vh.logPath,
 			InferredConfigPath: vh.confPath,
@@ -906,7 +1160,7 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		})
 	}
 
-	// Pass 3: Fallback SiteURL from verified /api/status server_address when reverse proxy config didn't match
+	// Pass 3: Fallback SiteURL from verified /api/status server_address ONLY when no local reverse proxy config matched
 	for _, meta := range newapiMetas {
 		dst := &out[meta.outIdx]
 		if dst.InferredSiteURL == "" && newapi.IsPublicExternalSiteURL(meta.serverAddr) {
@@ -953,7 +1207,241 @@ func ParseFullStackDiscoveryOutput(srv vault.ServerView, stdout string, now time
 		})
 	}
 
-	return out
+	return fullStackDiscoveryAnalysis{
+		candidates:  out,
+		newapiMetas: newapiMetas,
+		allVHosts:   parsedVHosts,
+	}
+}
+
+// BuildAssetRedetectResult synthesizes live re-detection options (matched local vhosts, /api/status server_address,
+// and other same-host vhosts) for one target container or host asset.
+func BuildAssetRedetectResult(
+	srv vault.ServerView,
+	stdout string,
+	req AssetRedetectRequest,
+	now time.Time,
+) AssetRedetectResult {
+	analysis := analyzeFullStackDiscovery(srv, stdout, now)
+	res := AssetRedetectResult{
+		ServerID:       srv.ID,
+		ServerName:     srv.Name,
+		ContainerName:  strings.TrimSpace(req.ContainerName),
+		ContainerPort:  req.ContainerPort,
+		SiteCandidates: []AssetRedetectSiteCandidate{},
+	}
+
+	var matchedMeta *parsedNewAPIMeta
+	var matchedCand *vault.BusinessDiscoveredCandidate
+	wantCtr := strings.TrimSpace(req.ContainerName)
+	for i := range analysis.newapiMetas {
+		m := &analysis.newapiMetas[i]
+		if wantCtr != "" && strings.EqualFold(m.ctrName, wantCtr) {
+			matchedMeta = m
+			matchedCand = &analysis.candidates[m.outIdx]
+			break
+		}
+	}
+	if matchedMeta == nil && wantCtr == "" && len(analysis.newapiMetas) == 1 {
+		matchedMeta = &analysis.newapiMetas[0]
+		matchedCand = &analysis.candidates[matchedMeta.outIdx]
+	}
+
+	seenSite := make(map[string]bool)
+	addSiteCand := func(c AssetRedetectSiteCandidate) {
+		k := strings.ToLower(strings.TrimRight(strings.TrimSpace(c.SiteURL), "/"))
+		if k == "" || seenSite[k] {
+			return
+		}
+		seenSite[k] = true
+		res.SiteCandidates = append(res.SiteCandidates, c)
+	}
+
+	if matchedMeta != nil && matchedCand != nil {
+		res.ContainerName = matchedCand.ContainerName
+		res.ContainerPort = matchedCand.DetectedPort
+		res.LoopbackURL = matchedCand.InferredLoopbackURL
+		res.RecommendedSite = matchedCand.InferredSiteURL
+		res.Domains = slices.Clone(matchedCand.Domains)
+		res.ReverseProxyType = matchedCand.InferredProxy
+		res.ProxyConfigPath = matchedCand.InferredConfigPath
+		res.AccessLogPath = matchedCand.InferredLogPath
+		res.APIStatusVersion = matchedCand.APIStatusVersion
+		res.SystemName = matchedCand.SystemName
+		res.ServerAddress = matchedMeta.serverAddr
+		res.MatchReasons = slices.Clone(matchedCand.MatchReasons)
+
+		// Put matched local vhosts first, sorted so the recommended one is at the top.
+		matchedList := slices.Clone(matchedMeta.matchedSiteCands)
+		sort.SliceStable(matchedList, func(i, j int) bool {
+			iRec := strings.EqualFold(matchedList[i].SiteURL, res.RecommendedSite)
+			jRec := strings.EqualFold(matchedList[j].SiteURL, res.RecommendedSite)
+			if iRec != jRec {
+				return iRec
+			}
+			return matchedList[i].SiteURL < matchedList[j].SiteURL
+		})
+		for _, mc := range matchedList {
+			mc.Recommended = strings.EqualFold(mc.SiteURL, res.RecommendedSite)
+			addSiteCand(mc)
+			scheme := "https"
+			if strings.HasPrefix(strings.ToLower(mc.SiteURL), "http://") {
+				scheme = "http"
+			}
+			for _, dom := range mc.Domains {
+				altURL := fmt.Sprintf("%s://%s", scheme, dom)
+				if strings.EqualFold(altURL, mc.SiteURL) {
+					continue
+				}
+				addSiteCand(AssetRedetectSiteCandidate{
+					SiteURL:         altURL,
+					Domains:         slices.Clone(mc.Domains),
+					Source:          "vhost_matched",
+					SourceLabel:     fmt.Sprintf("本机反代同 server_name 别名 (%s)", mc.ConfigPath),
+					ProxyType:       mc.ProxyType,
+					ConfigPath:      mc.ConfigPath,
+					AccessLogPath:   mc.AccessLogPath,
+					UpstreamTargets: slices.Clone(mc.UpstreamTargets),
+					Recommended:     false,
+				})
+			}
+		}
+		if newapi.IsPublicExternalSiteURL(matchedMeta.serverAddr) {
+			var doms []string
+			if u, err := url.Parse(matchedMeta.serverAddr); err == nil {
+				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+					doms = []string{h}
+				}
+			}
+			addSiteCand(AssetRedetectSiteCandidate{
+				SiteURL:     matchedMeta.serverAddr,
+				Domains:     doms,
+				Source:      "api_status",
+				SourceLabel: "容器 /api/status server_address",
+				Recommended: strings.EqualFold(matchedMeta.serverAddr, res.RecommendedSite),
+			})
+		}
+	}
+
+	// Surface other reverse-proxy vhosts on this same host for manual verification/selection (never auto-recommended for NewAPI unless non-NewAPI).
+	for _, vh := range analysis.allVHosts {
+		rec := false
+		if matchedMeta == nil && res.RecommendedSite == "" {
+			res.RecommendedSite = vh.siteURL
+			res.Domains = slices.Clone(vh.doms)
+			res.ReverseProxyType = vh.proxyType
+			res.ProxyConfigPath = vh.confPath
+			res.AccessLogPath = vh.logPath
+			rec = true
+		}
+		label := fmt.Sprintf("同机其他反代配置 (%s)", vh.confPath)
+		src := "vhost_other"
+		if matchedMeta == nil {
+			label = fmt.Sprintf("本机反代配置 (%s)", vh.confPath)
+			src = "vhost_matched"
+		}
+		addSiteCand(AssetRedetectSiteCandidate{
+			SiteURL:         vh.siteURL,
+			Domains:         slices.Clone(vh.doms),
+			Source:          src,
+			SourceLabel:     label,
+			ProxyType:       vh.proxyType,
+			ConfigPath:      vh.confPath,
+			AccessLogPath:   vh.logPath,
+			UpstreamTargets: slices.Clone(vh.resolvedTargets),
+			Recommended:     rec,
+		})
+	}
+
+	return res
+}
+
+func extractIdentityTokens(raw string) []string {
+	low := strings.ToLower(raw)
+	var toks []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 2 {
+			t := cur.String()
+			switch t {
+			case "new", "api", "newapi", "org", "com", "net", "www", "http", "https", "server", "node", "host":
+			default:
+				if !slices.Contains(toks, t) {
+					toks = append(toks, t)
+				}
+			}
+		}
+		cur.Reset()
+	}
+	for _, r := range low {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return toks
+}
+
+func domainAffinityScore(domain, srvName, ctrName, serverAddr string) int {
+	score := 0
+	lowDom := strings.ToLower(strings.TrimSpace(domain))
+	if lowDom == "" {
+		return 0
+	}
+	leftLabel := lowDom
+	if dot := strings.IndexByte(leftLabel, '.'); dot > 0 {
+		leftLabel = leftLabel[:dot]
+	}
+	for _, tok := range extractIdentityTokens(srvName + " " + ctrName) {
+		if leftLabel == tok {
+			score += 35
+		} else if strings.Contains(leftLabel, tok) || (len(tok) >= 3 && strings.Contains(lowDom, tok)) {
+			score += 20
+		}
+	}
+	if serverAddr != "" {
+		if u, err := url.Parse(serverAddr); err == nil {
+			if strings.EqualFold(strings.TrimSpace(u.Hostname()), lowDom) {
+				score += 12
+			}
+		}
+	}
+	if !strings.HasPrefix(lowDom, "www.") {
+		score += 2
+	}
+	return score
+}
+
+func pickBestDomainForContainer(doms []string, srvName, ctrName, serverAddr string) string {
+	if len(doms) == 0 {
+		return ""
+	}
+	best := doms[0]
+	bestScore := domainAffinityScore(best, srvName, ctrName, serverAddr)
+	for _, d := range doms[1:] {
+		sc := domainAffinityScore(d, srvName, ctrName, serverAddr)
+		if sc > bestScore {
+			best = d
+			bestScore = sc
+		}
+	}
+	return best
+}
+
+func scoreMatchedVHost(vh parsedDiscoveryVHost, dom, matchKind, srvName, ctrName, serverAddr string) int {
+	score := 0
+	if matchKind == "container_exact" {
+		score += 100
+	} else if matchKind == "port" {
+		score += 50
+	}
+	if vh.ssl {
+		score += 40
+	}
+	score += domainAffinityScore(dom, srvName, ctrName, serverAddr)
+	return score
 }
 
 func expandProxyTargets(raw string, upstreams map[string][]string) []string {
@@ -1035,24 +1523,32 @@ func extractFirstTargetPort(targets []string) int {
 	return 0
 }
 
-func routeMatchesNewAPIContainer(targets []string, hostPort int, ctrName string, ctrIP string, srvHost string) bool {
+func routeMatchesNewAPIContainerKind(targets []string, hostPort int, allowLoopbackPortMatch bool, ctrName string, ctrIP string, srvHost string) string {
 	lowCtr := strings.ToLower(strings.TrimSpace(ctrName))
 	lowCtrIP := strings.ToLower(strings.TrimSpace(ctrIP))
 	lowSrvHost := strings.ToLower(strings.TrimSpace(srvHost))
+	matchedPort := false
 	for _, t := range targets {
 		h, p := extractTargetHostPort(t)
 		if lowCtr != "" && h == lowCtr {
-			return true
+			return "container_exact"
 		}
 		if lowCtrIP != "" && h == lowCtrIP {
-			return true
+			return "container_exact"
 		}
-		if hostPort > 0 && p == hostPort {
+		if allowLoopbackPortMatch && hostPort > 0 && p == hostPort {
 			if h == "" || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "0.0.0.0" ||
 				h == "host.docker.internal" || (lowSrvHost != "" && h == lowSrvHost) {
-				return true
+				matchedPort = true
 			}
 		}
 	}
-	return false
+	if matchedPort {
+		return "port"
+	}
+	return ""
+}
+
+func routeMatchesNewAPIContainer(targets []string, hostPort int, ctrName string, ctrIP string, srvHost string) bool {
+	return routeMatchesNewAPIContainerKind(targets, hostPort, true, ctrName, ctrIP, srvHost) != ""
 }

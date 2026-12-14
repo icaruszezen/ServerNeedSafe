@@ -2659,9 +2659,49 @@ export interface HostAuditPolicy {
   allow_firewall_inactive?: boolean;
   ignore_private_ssh_new_ip?: boolean;
   expected_local_ports?: number[];
+  expected_public_ports?: number[];
   container_exemptions?: ContainerExemptionRule[];
   exempted_rules?: string[];
   notes?: string;
+}
+
+export interface BusinessAssetRedetectRequest {
+  asset_id?: string;
+  server_id: string;
+  kind?: BusinessKind | string;
+  container_name?: string;
+  container_port?: number;
+  loopback_url?: string;
+}
+
+export interface BusinessRedetectSiteCandidate {
+  site_url: string;
+  domains?: string[];
+  source: 'vhost_matched' | 'api_status' | 'vhost_other' | string;
+  source_label: string;
+  proxy_type?: string;
+  config_path?: string;
+  access_log_path?: string;
+  upstream_targets?: string[];
+  recommended?: boolean;
+}
+
+export interface BusinessAssetRedetectResult {
+  server_id: string;
+  server_name: string;
+  container_name?: string;
+  container_port?: number;
+  loopback_url?: string;
+  recommended_site_url?: string;
+  domains?: string[];
+  reverse_proxy_type?: string;
+  proxy_config_path?: string;
+  access_log_path?: string;
+  api_status_version?: string;
+  system_name?: string;
+  server_address?: string;
+  match_reasons?: string[];
+  site_candidates: BusinessRedetectSiteCandidate[];
 }
 
 export interface BusinessSettingsView {
@@ -2765,6 +2805,7 @@ export interface NetworkBoundaryEntry {
   public_reachable: 'open' | 'closed' | 'unchecked' | string;
   public_probe_vantage?: string;
   expected_allowed: boolean;
+  expected_allowed_source?: 'default' | 'asset' | 'host_policy' | string;
   bypass_firewall: boolean;
   config_port_mismatch?: boolean;
   risk_level: 'safe' | 'warning' | 'critical' | string;

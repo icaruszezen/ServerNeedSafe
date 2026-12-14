@@ -150,6 +150,29 @@ func (s *Server) handleUpsertBusinessAsset(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+func (s *Server) handleRedetectBusinessAsset(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Business == nil {
+		writeError(w, http.StatusServiceUnavailable, "BUSINESS_UNAVAILABLE", "业务安全监控服务尚未就绪")
+		return
+	}
+	var req business.AssetRedetectRequest
+	if err := decodeJSON(r, &req, 32*1024); err != nil {
+		writeError(w, http.StatusBadRequest, "BAD_JSON", "自动识别请求参数格式错误")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	result, err := s.cfg.Business.RedetectAssetConfig(ctx, req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"result": result,
+	})
+}
+
 func (s *Server) handleDeleteBusinessAsset(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Business == nil {
 		writeError(w, http.StatusServiceUnavailable, "BUSINESS_UNAVAILABLE", "业务安全监控服务尚未就绪")

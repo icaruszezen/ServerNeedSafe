@@ -706,3 +706,114 @@ SSHD=permitemptypasswords=no
 		}
 	}
 }
+
+func TestBusinessAPI_RedetectAsset_And_HostExpectedPublicPorts(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	pw := "secret"
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	createdSrv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "[OVH]1650", Host: "147.135.38.214", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+
+	authMgr, err := auth.NewManager(time.Hour, false)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	sshMgr := sshmanager.NewManager(store)
+	monEng := monitor.NewEngine(store, sshMgr)
+	bizSvc := business.NewService(business.ServiceConfig{
+		Store:           store,
+		Monitor:         monEng,
+		DisableAutoLoop: true,
+		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			if strings.Contains(script, "===BIZ_DISC_START===") {
+				return `===BIZ_DISC_START===
+CTR=ddd444|new-api_1650|calciumion/new-api:latest|running|Up 5d|127.0.0.1:3000->3000/tcp
+CTR_API=new-api_1650|http://127.0.0.1:3000/api/status|v0.9.5|AIGCPro|https://eo.aigcpro.org
+VHOST=/www/server/panel/vhost/nginx/ovh.aigcpro.org.conf|ovh.aigcpro.org|1|http://127.0.0.1:3000||/www/wwwlogs/ovh.aigcpro.org.log
+===BIZ_DISC_END===`, "", true, nil
+			}
+			return "", "", true, nil
+		},
+	})
+
+	srv := NewServer(Config{
+		Store:                  store,
+		SSH:                    sshMgr,
+		Monitor:                monEng,
+		Business:               bizSvc,
+		Auth:                   authMgr,
+		DisableAutoUpdateCheck: true,
+		DisableAutoVulnSync:    true,
+		DisableAutoQQBot:       true,
+		DisableAutoNewAPI:      true,
+		DisableAutoBusiness:    true,
+	})
+	defer srv.Close()
+
+	sess, err := authMgr.CreateSession(store.AuthVersion(), "127.0.0.1", "test-agent")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&rdr).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &rdr)
+		req.Header.Set("Authorization", "Bearer "+sess.Token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. POST /api/business/assets/redetect returns ranked site candidates with explicit provenance
+	redetRec := doReq(http.MethodPost, "/api/business/assets/redetect", map[string]any{
+		"server_id":      createdSrv.ID,
+		"kind":           "newapi",
+		"container_name": "new-api_1650",
+	})
+	if redetRec.Code != http.StatusOK {
+		t.Fatalf("redetect expected 200, got %d: %s", redetRec.Code, redetRec.Body.String())
+	}
+	var redetResp struct {
+		OK     bool                         `json:"ok"`
+		Result business.AssetRedetectResult `json:"result"`
+	}
+	if err := json.Unmarshal(redetRec.Body.Bytes(), &redetResp); err != nil {
+		t.Fatalf("unmarshal redetect: %v", err)
+	}
+	if !redetResp.OK || redetResp.Result.RecommendedSite != "https://ovh.aigcpro.org" || len(redetResp.Result.SiteCandidates) < 2 {
+		t.Fatalf("unexpected redetect response: %+v", redetResp)
+	}
+
+	// 2. PUT /api/business/hosts/{id}/policy accepts expected_public_ports (custom + dashboard) and rejects hard-redline DB port 3306
+	badRec := doReq(http.MethodPut, "/api/business/hosts/"+createdSrv.ID+"/policy", map[string]any{
+		"expected_public_ports": []int{3306},
+	})
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting hard-redline public port 3306, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	goodRec := doReq(http.MethodPut, "/api/business/hosts/"+createdSrv.ID+"/policy", map[string]any{
+		"expected_public_ports": []int{22359, 39100, 20221, 8888},
+	})
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving expected_public_ports, got %d: %s", goodRec.Code, goodRec.Body.String())
+	}
+	if !strings.Contains(goodRec.Body.String(), `"expected_public_ports":[8888,20221,22359,39100]`) {
+		t.Fatalf("expected sorted expected_public_ports in response, got: %s", goodRec.Body.String())
+	}
+}

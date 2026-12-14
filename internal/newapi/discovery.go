@@ -283,44 +283,119 @@ if command -v ss >/dev/null 2>&1; then
 fi
 
 echo "===NEWAPI_DISC_PROXY==="
-# Read-only bounded reverse proxy config scan (Nginx / OpenResty / 1Panel / BaoTa / Caddy)
-for dir in /etc/nginx/sites-enabled /etc/nginx/conf.d /www/server/panel/vhost/nginx /opt/1panel/apps/openresty/openresty/conf/conf.d /usr/local/openresty/nginx/conf/vhost; do
+# Read-only bounded reverse proxy config scan (Nginx / OpenResty / 1Panel / BaoTa / Caddy), strictly isolated per server{} block
+for dir in /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/vhost /www/server/panel/vhost/nginx /www/server/panel/vhost/openresty /opt/1panel/apps/openresty/openresty/conf/conf.d /usr/local/openresty/nginx/conf/vhost /etc/openresty/conf.d; do
   [ -d "$dir" ] || continue
   for f in "$dir"/*; do
-    [ -f "$f" ] || continue
-    grep -q 'proxy_pass' "$f" 2>/dev/null || continue
-    awk -v fname="$f" '
+    [ -f "$f" ] && [ -r "$f" ] || continue
+    case "$f" in *.bak|*.disabled|*.off|*.old|*~) continue ;; esac
+    BASE_NAME=$(basename "$f" .conf)
+    EXTRA_PROXY=""
+    for pdir in \
+      "/www/server/panel/vhost/nginx/proxy/${BASE_NAME}" \
+      "/www/server/panel/vhost/openresty/proxy/${BASE_NAME}" \
+      "/opt/1panel/apps/openresty/openresty/www/sites/${BASE_NAME}/proxy"; do
+      if [ -d "$pdir" ]; then
+        for pf in "$pdir"/*.conf; do
+          [ -f "$pf" ] && [ -r "$pf" ] && EXTRA_PROXY="$EXTRA_PROXY $pf"
+        done
+      fi
+    done
+    for inc in $(awk '/^[[:space:]]*include[[:space:]]+.*proxy/ {p=$2; sub(/;.*/, "", p); print p}' "$f" 2>/dev/null | head -n 6); do
+      for pf in $inc; do
+        [ -f "$pf" ] && [ -r "$pf" ] && EXTRA_PROXY="$EXTRA_PROXY $pf"
+      done
+    done
+    EXTRA_PP=""
+    if [ -n "$EXTRA_PROXY" ]; then
+      EXTRA_PP=$(awk '
+        /^[[:space:]]*#/ { next }
+        /proxy_pass[[:space:]]+http/ {
+          p=$0; sub(/.*proxy_pass[[:space:]]+/, "", p); sub(/[[:space:];].*/, "", p);
+          if (p != "" && index("," pp ",", "," p ",") == 0) pp = (pp == "" ? p : pp "," p);
+        }
+        END { print pp }
+      ' $EXTRA_PROXY 2>/dev/null)
+    fi
+    awk -v fname="$f" -v epp="$EXTRA_PP" '
+      function strip_q(s) {
+        gsub(/\{[0-9]+(,[0-9]*)?\}/, "", s)
+        return s
+      }
+      function count_ch(s, ch,    i, c) {
+        c = 0
+        for (i = 1; i <= length(s); i++) if (substr(s, i, 1) == ch) c++
+        return c
+      }
       /^[[:space:]]*#/ { next }
-      /server_name[[:space:]]+/ {
-        line=$0; sub(/.*server_name[[:space:]]+/, "", line); sub(/;.*/, "", line);
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line);
-        if (line != "" && line != "_") sname=line;
-      }
-      /listen[[:space:]]+.*(443|ssl)/ { has_ssl=1 }
-      /access_log[[:space:]]+/ {
-        line=$0; sub(/.*access_log[[:space:]]+/, "", line); sub(/[[:space:];].*/, "", line);
-        if (line != "" && line != "off") alog=line;
-      }
-      /proxy_pass[[:space:]]+http/ {
-        line=$0; sub(/.*proxy_pass[[:space:]]+/, "", line); sub(/[[:space:];].*/, "", line);
-        if (line ~ /:(3000|[0-9]{4,5})|new[-_]?api/i) {
-          printf "NGINX_SITE=%s|%s|%d|%s|%s\n", fname, sname, has_ssl, line, alog;
+      {
+        line = $0
+        sub(/[[:space:]]+#.*$/, "", line)
+        if (!in_srv && line ~ /^[[:space:]]*server[[:space:]]*\{/) {
+          in_srv = 1; depth = 0; sname = ""; has_ssl = 0; alog = ""; pps = ""; saw_inc = 0; srv_cnt++
+        }
+        if (in_srv) {
+          if (line ~ /server_name[[:space:]]+/) {
+            s = line; sub(/.*server_name[[:space:]]+/, "", s); sub(/;.*/, "", s)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+            if (s != "" && s != "_" && s != "localhost") sname = (sname == "" ? s : sname " " s)
+          }
+          if (line ~ /listen[[:space:]]+.*(443|ssl)/) has_ssl = 1
+          if (line ~ /access_log[[:space:]]+\//) {
+            a = line; sub(/.*access_log[[:space:]]+/, "", a); sub(/[[:space:];].*/, "", a)
+            if (a != "" && a != "off" && alog == "") alog = a
+          }
+          if (line ~ /include[[:space:]]+.*proxy/) saw_inc = 1
+          if (line ~ /proxy_pass[[:space:]]+http/) {
+            p = line; sub(/.*proxy_pass[[:space:]]+/, "", p); sub(/[[:space:];].*/, "", p)
+            if (p != "" && index("," pps ",", "," p ",") == 0) pps = (pps == "" ? p : pps "," p)
+          }
+          clean = strip_q(line)
+          depth += count_ch(clean, "{") - count_ch(clean, "}")
+          if (depth <= 0) {
+            if (saw_inc && epp != "") {
+              n = split(epp, earr, ",")
+              for (i = 1; i <= n; i++) {
+                if (earr[i] != "" && index("," pps ",", "," earr[i] ",") == 0) pps = (pps == "" ? earr[i] : pps "," earr[i])
+              }
+            }
+            if (sname != "" && pps != "") {
+              n = split(pps, parr, ",")
+              for (i = 1; i <= n; i++) {
+                if (parr[i] ~ /:(3000|[0-9]{4,5})([^0-9]|$)|new[-_]?api/i) {
+                  printf "NGINX_SITE=%s|%s|%d|%s|%s\n", fname, sname, has_ssl, parr[i], alog
+                }
+              }
+            }
+            if (srv_cnt == 1) { s1_name = sname; s1_ssl = has_ssl; s1_alog = alog; s1_pps = pps }
+            in_srv = 0
+          }
         }
       }
-    ' "$f" 2>/dev/null | head -n 10
-  done | head -n 40
+      END {
+        if (srv_cnt == 1 && s1_name != "" && s1_pps == "" && epp != "") {
+          n = split(epp, earr, ",")
+          for (i = 1; i <= n; i++) {
+            if (earr[i] ~ /:(3000|[0-9]{4,5})([^0-9]|$)|new[-_]?api/i) {
+              printf "NGINX_SITE=%s|%s|%d|%s|%s\n", fname, s1_name, s1_ssl, earr[i], s1_alog
+            }
+          }
+        }
+      }
+    ' "$f" 2>/dev/null | head -n 12
+  done | head -n 80
 done
 
 for cf in /etc/caddy/Caddyfile /etc/caddy/conf.d/*.caddy; do
   [ -f "$cf" ] || continue
   awk -v fname="$cf" '
     /^[[:space:]]*#/ { next }
-    /^[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}[[:space:]]*\{/ {
-      cur=$1; sub(/\{.*/, "", cur);
+    /^(https?:\/\/)?[a-zA-Z0-9._-]+\.[a-zA-Z]{2,}([[:space:],]+[^\{]*)?[[:space:]]*\{/ {
+      cur=$1; sub(/\{.*/, "", cur); sub(/,.*/, "", cur); sub(/^https?:\/\//, "", cur);
     }
     /reverse_proxy/ {
       line=$0; gsub(/^[[:space:]]+/, "", line);
-      if (cur != "" && line ~ /:(3000|[0-9]{4,5})|new[-_]?api/i) {
+      if (cur != "" && line ~ /:(3000|[0-9]{4,5})([^0-9]|$)|new[-_]?api/i) {
         printf "CADDY_SITE=%s|%s|%s\n", fname, cur, line;
       }
     }
@@ -501,15 +576,12 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 		}
 		loopbackURL := fmt.Sprintf("http://127.0.0.1:%d/api/status", detectedPort)
 
-		// Match reverse proxy config by port or container name
+		// Match reverse proxy config by exact port boundary or exact container hostname (never substring ":3000" matching ":30001")
 		siteURL := ""
 		proxyType := "auto"
 		logPath := ""
 		for _, rt := range routes {
-			upLower := strings.ToLower(rt.upstream)
-			portToken := fmt.Sprintf(":%d", detectedPort)
-			if strings.Contains(upLower, portToken) ||
-				(c.name != "" && strings.Contains(upLower, strings.ToLower(c.name))) {
+			if routeMatchesUpstreamPortOrName(rt.upstream, detectedPort, c.name) {
 				proxyType = rt.proxyType
 				if rt.domain != "" && siteURL == "" {
 					scheme := "http"
@@ -558,6 +630,34 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 		})
 	}
 	return out
+}
+
+func routeMatchesUpstreamPortOrName(upstream string, port int, containerName string) bool {
+	lowCtr := strings.ToLower(strings.TrimSpace(containerName))
+	for _, tok := range strings.Fields(upstream) {
+		tok = strings.TrimRight(strings.TrimSpace(tok), ";")
+		if tok == "" || strings.EqualFold(tok, "reverse_proxy") || strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "@") {
+			continue
+		}
+		cand := tok
+		if strings.HasPrefix(cand, ":") {
+			cand = "http://127.0.0.1" + cand
+		} else if !strings.Contains(cand, "://") {
+			cand = "http://" + cand
+		}
+		if u, err := url.Parse(cand); err == nil && u.Host != "" {
+			h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+			if lowCtr != "" && h == lowCtr {
+				return true
+			}
+			if port > 0 && u.Port() != "" {
+				if p, pErr := strconv.Atoi(u.Port()); pErr == nil && p == port {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ExtractMappedHostPort parses a Docker `{{.Ports}}` string (e.g. "127.0.0.1:13000->3000/tcp, 0.0.0.0:3001->3000/tcp")
