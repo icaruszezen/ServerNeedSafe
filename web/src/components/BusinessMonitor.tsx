@@ -57,6 +57,7 @@ import type {
   BusinessAssetCardItem,
   BusinessAssetDetailResponse,
   BusinessAssetMutationPayload,
+  BusinessAssetRedetectResult,
   BusinessAssetView,
   BusinessBackupTarget,
   BusinessBackupTargetMutationPayload,
@@ -64,6 +65,7 @@ import type {
   BusinessFaultDomain,
   BusinessKind,
   BusinessOverviewResponse,
+  BusinessRedetectSiteCandidate,
   BusinessRule,
   BusinessSamplePoint,
   BusinessSecurityEvent,
@@ -101,6 +103,10 @@ const EXEMPTIBLE_HOST_RULE_OPTIONS: { kind: string; label: string }[] = [
   { kind: 'biz_mesh_route_drift', label: '虚拟组网 / 策略路由异常漂移' },
 ];
 
+const HARD_REDLINE_PUBLIC_PORTS = new Set([
+  2375, 2376, 3306, 5432, 6379, 27017, 9200, 5672, 11211, 6060, 9100,
+]);
+
 function countHostPolicyExemptions(p?: HostAuditPolicy): number {
   if (!p) return 0;
   let cnt = 0;
@@ -108,6 +114,7 @@ function countHostPolicyExemptions(p?: HostAuditPolicy): number {
   if (p.allow_firewall_inactive) cnt++;
   if (p.ignore_private_ssh_new_ip) cnt++;
   cnt += p.expected_local_ports?.length || 0;
+  cnt += p.expected_public_ports?.length || 0;
   cnt += p.container_exemptions?.length || 0;
   cnt += p.exempted_rules?.length || 0;
   return cnt;
@@ -809,7 +816,13 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const [hostPolicyModalHost, setHostPolicyModalHost] = useState<HostDefenseSnapshot | null>(null);
   const [hostPolicyDraft, setHostPolicyDraft] = useState<HostAuditPolicy>({});
   const [hostPolicyPortsText, setHostPolicyPortsText] = useState('');
+  const [hostPolicyPublicPortsText, setHostPolicyPublicPortsText] = useState('');
   const [savingHostPolicy, setSavingHostPolicy] = useState(false);
+
+  // Asset edit modal on-demand domain / proxy re-detection
+  const [redetectingAsset, setRedetectingAsset] = useState(false);
+  const [redetectResult, setRedetectResult] = useState<BusinessAssetRedetectResult | null>(null);
+  const [redetectError, setRedetectError] = useState('');
 
   const serverMap = useMemo(() => {
     const m: Record<string, ServerView> = {};
@@ -1014,12 +1027,80 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
 
   const openCreateModal = (kind: BusinessKind = 'web_api', cand?: BusinessDiscoveredCandidate) => {
     setForm(cand ? formFromCandidate(cand, servers) : emptyAssetForm(servers, kind));
+    setRedetectResult(null);
+    setRedetectError('');
     setModalOpen(true);
   };
 
   const openEditModal = (a: BusinessAssetView) => {
     setForm(formFromAsset(a, servers));
+    setRedetectResult(null);
+    setRedetectError('');
     setModalOpen(true);
+  };
+
+  const handleRedetectAsset = async () => {
+    if (!form.server_id) {
+      onNotify('请先选择主绑定服务器后再执行自动识别');
+      return;
+    }
+    setRedetectingAsset(true);
+    setRedetectError('');
+    try {
+      const res = await api.redetectBusinessAsset({
+        asset_id: form.id || undefined,
+        server_id: form.server_id,
+        kind: form.kind,
+        container_name: form.container_name.trim() || undefined,
+        container_port: form.container_port > 0 ? form.container_port : undefined,
+        loopback_url: form.loopback_url.trim() || undefined,
+      });
+      setRedetectResult(res.result);
+      if (res.result.site_candidates.length === 0) {
+        onNotify('已完成本机扫描，但未发现匹配的反代域名或 /api/status server_address');
+      } else {
+        onNotify(`已从主机实时识别到 ${res.result.site_candidates.length} 个候选站点，可按来源核对后一键填入`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '重新自动识别失败';
+      setRedetectError(msg);
+      onNotify(msg);
+    } finally {
+      setRedetectingAsset(false);
+    }
+  };
+
+  const applyRedetectSiteCandidate = (
+    cand: BusinessRedetectSiteCandidate,
+    res: BusinessAssetRedetectResult
+  ) => {
+    setForm((prev) => {
+      const mergedDomains: string[] = [];
+      const addDom = (d: string) => {
+        const clean = d.trim().toLowerCase();
+        if (clean && !mergedDomains.includes(clean)) mergedDomains.push(clean);
+      };
+      try {
+        const parsed = new URL(cand.site_url);
+        if (parsed.hostname) addDom(parsed.hostname);
+      } catch {
+        // ignore URL parse error
+      }
+      for (const d of cand.domains || []) addDom(d);
+      const nextPort =
+        res.container_port && res.container_port > 0 ? res.container_port : prev.container_port;
+      return {
+        ...prev,
+        site_url: cand.site_url,
+        domains_text: mergedDomains.length > 0 ? mergedDomains.join(', ') : prev.domains_text,
+        container_port: nextPort,
+        loopback_url: res.loopback_url || prev.loopback_url,
+        reverse_proxy_type: cand.proxy_type || res.reverse_proxy_type || prev.reverse_proxy_type,
+        proxy_config_path: cand.config_path || prev.proxy_config_path,
+        access_log_path: cand.access_log_path || prev.access_log_path,
+      };
+    });
+    onNotify(`已填入候选站点 ${cand.site_url}，确认无误后请点击「保存」`);
   };
 
   const handleSaveAsset = async (e: React.FormEvent) => {
@@ -1493,13 +1574,26 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     onDiagnoseWithAI(hs.server_id, prompt);
   };
 
-  const openHostPolicyModal = (hs: HostDefenseSnapshot) => {
+  const openHostPolicyModal = (hs: HostDefenseSnapshot, prefillPublicPort?: number) => {
     const existing = overview?.settings?.host_policies?.[hs.server_id];
+    const nextPublicPorts = [...(existing?.expected_public_ports || [])];
+    if (
+      prefillPublicPort &&
+      Number.isInteger(prefillPublicPort) &&
+      prefillPublicPort > 0 &&
+      prefillPublicPort <= 65535 &&
+      !HARD_REDLINE_PUBLIC_PORTS.has(prefillPublicPort) &&
+      !nextPublicPorts.includes(prefillPublicPort)
+    ) {
+      nextPublicPorts.push(prefillPublicPort);
+      nextPublicPorts.sort((a, b) => a - b);
+    }
     const cloned: HostAuditPolicy = {
       allow_ssh_password_auth: Boolean(existing?.allow_ssh_password_auth),
       allow_firewall_inactive: Boolean(existing?.allow_firewall_inactive),
       ignore_private_ssh_new_ip: Boolean(existing?.ignore_private_ssh_new_ip),
       expected_local_ports: [...(existing?.expected_local_ports || [])],
+      expected_public_ports: nextPublicPorts,
       container_exemptions: (existing?.container_exemptions || []).map((ce) => ({
         container: ce.container,
         allowed_checks: [...(ce.allowed_checks || [])],
@@ -1510,6 +1604,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     };
     setHostPolicyDraft(cloned);
     setHostPolicyPortsText((cloned.expected_local_ports || []).join(', '));
+    setHostPolicyPublicPortsText((cloned.expected_public_ports || []).join(', '));
     setHostPolicyModalHost(hs);
   };
 
@@ -1550,6 +1645,18 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     }
   };
 
+  const quickToggleExpectedPublicPort = (port: number) => {
+    if (HARD_REDLINE_PUBLIC_PORTS.has(port)) return;
+    const existing = hostPolicyPublicPortsText
+      .split(/[\s,，;；]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0 && n <= 65535);
+    const next = existing.includes(port)
+      ? existing.filter((p) => p !== port)
+      : [...existing, port].sort((a, b) => a - b);
+    setHostPolicyPublicPortsText(next.join(', '));
+  };
+
   const handleSaveHostPolicy = async (e: React.FormEvent, resetAll = false) => {
     e.preventDefault();
     if (!hostPolicyModalHost || savingHostPolicy) return;
@@ -1569,6 +1676,23 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           }
           if (!parsedPorts.includes(n)) parsedPorts.push(n);
         }
+        const parsedPublicPorts: number[] = [];
+        for (const rawTok of hostPolicyPublicPortsText.split(/[\s,，;；]+/)) {
+          const t = rawTok.trim();
+          if (!t) continue;
+          const n = Number(t);
+          if (!Number.isInteger(n) || n <= 0 || n > 65535) {
+            onNotify(`无效的预期公网端口号：${t}（须为 1~65535 整数）`);
+            setSavingHostPolicy(false);
+            return;
+          }
+          if (HARD_REDLINE_PUBLIC_PORTS.has(n)) {
+            onNotify(`端口 ${n} 属于数据库 / Docker API / 调试红线端口，禁止加入公网开放白名单`);
+            setSavingHostPolicy(false);
+            return;
+          }
+          if (!parsedPublicPorts.includes(n)) parsedPublicPorts.push(n);
+        }
         const cleanedContainers: ContainerExemptionRule[] = (hostPolicyDraft.container_exemptions || [])
           .map((ce) => ({
             container: ce.container.trim(),
@@ -1581,6 +1705,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
           allow_firewall_inactive: Boolean(hostPolicyDraft.allow_firewall_inactive),
           ignore_private_ssh_new_ip: Boolean(hostPolicyDraft.ignore_private_ssh_new_ip),
           expected_local_ports: parsedPorts,
+          expected_public_ports: parsedPublicPorts,
           container_exemptions: cleanedContainers,
           exempted_rules: hostPolicyDraft.exempted_rules || [],
           notes: (hostPolicyDraft.notes || '').trim(),
@@ -3429,11 +3554,32 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                                     <td>
                                       {nb.risk_level === 'safe' ? (
                                         <span className="pill pill-green" title={nb.summary || undefined}>
-                                          {nb.firewall_allows === 'restricted' && !hs.is_private_host ? '正常 · 白名单' : '正常'}
+                                          {nb.firewall_allows === 'restricted' && !hs.is_private_host
+                                            ? '正常 · 白名单'
+                                            : nb.expected_allowed && nb.expected_allowed_source === 'host_policy'
+                                            ? '正常 · 主机预期白名单'
+                                            : nb.expected_allowed && nb.expected_allowed_source === 'asset'
+                                            ? '正常 · 业务预期白名单'
+                                            : '正常'}
                                         </span>
                                       ) : (
-                                        <span className={`pill pill-${nb.risk_level === 'critical' ? 'danger' : 'amber'}`}>
-                                          {nb.summary || nb.risk_level}
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                          <span className={`pill pill-${nb.risk_level === 'critical' ? 'danger' : 'amber'}`}>
+                                            {nb.summary || nb.risk_level}
+                                          </span>
+                                          {!nb.bypass_firewall &&
+                                            nb.firewall_allows !== 'deny' &&
+                                            !HARD_REDLINE_PUBLIC_PORTS.has(nb.port) && (
+                                              <button
+                                                type="button"
+                                                className="pill pill-teal"
+                                                style={{ cursor: 'pointer', border: 'none', fontSize: 11 }}
+                                                title={`将端口 :${nb.port} 加入「${hs.server_name}」主机预期公网端口白名单`}
+                                                onClick={() => openHostPolicyModal(hs, nb.port)}
+                                              >
+                                                + 预期放行
+                                              </button>
+                                            )}
                                         </span>
                                       )}
                                     </td>
@@ -5208,7 +5354,150 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 {/* Web / NewAPI / Private Admin / CMS fields */}
                 {form.kind !== 'tunnel_mesh' && form.kind !== 'data_internal' && form.kind !== 'retired' && (
                   <>
-                    <div className="na-form-section-title">对外站点、CDN 与网关审计配置</div>
+                    <div
+                      className="na-form-section-title"
+                      style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+                    >
+                      <span>对外站点、CDN 与网关审计配置</span>
+                      {form.server_id && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={redetectingAsset}
+                          onClick={() => void handleRedetectAsset()}
+                          title="实时只读扫描该主机的反代 vhost 配置与容器 /api/status，按来源展示候选域名供一键核对填入"
+                        >
+                          {redetectingAsset ? (
+                            <Loader2 size={12} className="spin" />
+                          ) : (
+                            <Sparkles size={12} />
+                          )}
+                          {redetectingAsset ? '正在识别本机域名…' : '重新自动识别域名'}
+                        </button>
+                      )}
+                    </div>
+                    {redetectError && (
+                      <div
+                        className="panel text-danger"
+                        style={{
+                          marginBottom: 10,
+                          padding: '8px 10px',
+                          fontSize: 12,
+                          borderColor: 'var(--danger-border)',
+                          background: 'var(--danger-soft)',
+                        }}
+                      >
+                        {redetectError}
+                      </div>
+                    )}
+                    {redetectResult && (
+                      <div
+                        className="panel"
+                        style={{
+                          marginBottom: 12,
+                          padding: '10px 12px',
+                          fontSize: 12,
+                          borderColor: 'var(--border)',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            marginBottom: 6,
+                          }}
+                        >
+                          <strong>
+                            本机实时识别结果（{redetectResult.server_name}
+                            {redetectResult.container_name ? ` · ${redetectResult.container_name}` : ''}）
+                          </strong>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => setRedetectResult(null)}
+                          >
+                            收起
+                          </button>
+                        </div>
+                        {redetectResult.loopback_url && (
+                          <div className="muted-inline mono" style={{ fontSize: 11.5, marginBottom: 6 }}>
+                            回环探活：{redetectResult.loopback_url}
+                            {redetectResult.api_status_version ? ` · ${redetectResult.api_status_version}` : ''}
+                            {redetectResult.server_address ? ` · server_address=${redetectResult.server_address}` : ''}
+                          </div>
+                        )}
+                        {redetectResult.site_candidates.length === 0 ? (
+                          <div className="muted-inline">
+                            未扫描到反代 vhost 或公网 server_address，请手动填写对外站点 URL。
+                          </div>
+                        ) : (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            {redetectResult.site_candidates.map((cand, idx) => (
+                              <div
+                                key={`${cand.source}-${cand.site_url}-${idx}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '6px 8px',
+                                  borderRadius: 6,
+                                  border: '1px solid var(--border)',
+                                  background: cand.recommended
+                                    ? 'rgba(20, 184, 166, 0.08)'
+                                    : 'transparent',
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                    <span className="mono" style={{ fontWeight: 600 }}>
+                                      {cand.site_url}
+                                    </span>
+                                    <span
+                                      className={`pill ${
+                                        cand.recommended
+                                          ? 'pill-teal'
+                                          : cand.source === 'vhost_matched'
+                                          ? 'pill-green'
+                                          : cand.source === 'api_status'
+                                          ? 'pill-amber'
+                                          : 'pill-muted'
+                                      }`}
+                                      style={{ fontSize: 10.5 }}
+                                    >
+                                      {cand.recommended
+                                        ? cand.source === 'api_status'
+                                          ? '推荐 · /api/status'
+                                          : '推荐 · 本机反代'
+                                        : cand.source === 'vhost_matched'
+                                        ? '本机反代'
+                                        : cand.source === 'api_status'
+                                        ? '/api/status'
+                                        : '同机其他反代'}
+                                    </span>
+                                  </div>
+                                  <div className="muted-inline" style={{ fontSize: 11, marginTop: 2 }}>
+                                    {cand.source_label}
+                                    {cand.upstream_targets?.length
+                                      ? ` · upstream: ${cand.upstream_targets.join(', ')}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className={`btn btn-xs ${cand.recommended ? 'btn-primary' : 'btn-secondary'}`}
+                                  onClick={() => applyRedetectSiteCandidate(cand, redetectResult)}
+                                >
+                                  选用此域名
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div className="na-form-grid">
                       <div className="field">
                         <label className="field-label">
@@ -6850,10 +7139,71 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   )}
                 </div>
 
-                {/* Section 3: Expected non-public local ports */}
+                {/* Section 3: Expected public ports allowlist */}
                 <div className="biz-subblock" style={{ marginTop: 12 }}>
                   <div className="biz-subblock-title">
-                    <Database size={13} /> 3. 同机预期非公网本地端口白名单（SSRF 共驻去噪）
+                    <Globe size={13} /> 3. 主机预期公网开放端口白名单（四方边界去噪）
+                  </div>
+                  {(hostPolicyModalHost.network_boundary || []).some(
+                    (nb) =>
+                      !nb.bypass_firewall &&
+                      !HARD_REDLINE_PUBLIC_PORTS.has(nb.port) &&
+                      nb.port !== 22 &&
+                      nb.port !== 80 &&
+                      nb.port !== 443 &&
+                      (nb.risk_level !== 'safe' || nb.expected_allowed_source === 'host_policy')
+                  ) && (
+                    <div className="biz-tag-row" style={{ marginBottom: 8 }}>
+                      <span className="muted-inline" style={{ fontSize: 11 }}>
+                        快捷勾选当前公网端口：
+                      </span>
+                      {Array.from(
+                        new Map(
+                          (hostPolicyModalHost.network_boundary || [])
+                            .filter(
+                              (nb) =>
+                                !nb.bypass_firewall &&
+                                !HARD_REDLINE_PUBLIC_PORTS.has(nb.port) &&
+                                nb.port !== 22 &&
+                                nb.port !== 80 &&
+                                nb.port !== 443 &&
+                                (nb.risk_level !== 'safe' || nb.expected_allowed_source === 'host_policy')
+                            )
+                            .map((nb) => [nb.port, nb])
+                        ).values()
+                      ).map((nb) => {
+                        const active = hostPolicyPublicPortsText
+                          .split(/[\s,，;；]+/)
+                          .map((s) => Number(s.trim()))
+                          .includes(nb.port);
+                        return (
+                          <button
+                            key={`pub-${nb.port}`}
+                            type="button"
+                            className={`pill mono ${active ? 'pill-teal' : 'pill-muted'}`}
+                            style={{ cursor: 'pointer', border: 'none', fontSize: 11 }}
+                            onClick={() => quickToggleExpectedPublicPort(nb.port)}
+                          >
+                            {active ? '✓ ' : '+ '}:{nb.port} ({nb.service_label || nb.process || 'service'})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <input
+                      className="input mono"
+                      value={hostPolicyPublicPortsText}
+                      onChange={(e) => setHostPolicyPublicPortsText(e.target.value)}
+                      placeholder="逗号分隔端口号，例如：22359, 39100, 20221, 8888（自定义服务/反向隧道/显式面板口置为预期放行；DB/Docker API/pprof 仍强制拦截）"
+                    />
+                  </div>
+                </div>
+
+                {/* Section 4: Expected non-public local ports */}
+                <div className="biz-subblock" style={{ marginTop: 12 }}>
+                  <div className="biz-subblock-title">
+                    <Database size={13} /> 4. 同机预期非公网本地端口白名单（SSRF 共驻去噪）
                   </div>
                   {(hostPolicyModalHost.ssrf_risk?.local_high_risk_listeners || []).some(
                     (l) => !l.public_exposed
@@ -6887,10 +7237,10 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   </div>
                 </div>
 
-                {/* Section 4: Host-level exemptible rules */}
+                {/* Section 5: Host-level exemptible rules */}
                 <div className="biz-subblock" style={{ marginTop: 12 }}>
                   <div className="biz-subblock-title">
-                    <ShieldAlert size={13} /> 4. 按主机豁免业务规则（硬红线受护栏保护，不可豁免）
+                    <ShieldAlert size={13} /> 5. 按主机豁免业务规则（硬红线受护栏保护，不可豁免）
                   </div>
                   <div
                     style={{

@@ -388,8 +388,11 @@ func SynthesizeAttackChains(
 		var bypassedDBs []string
 		var ports []int
 		for _, nb := range hsnap.NetworkBoundary {
-			hrInfo, isHigh := highRiskInternalPortInfo(nb.Port, nb.Process)
-			treatAsHigh := isHigh && !(nb.ExpectedAllowed && hrInfo.category == "tunnel")
+			procHint := nb.Process
+			if nb.Process == "docker-nat" && nb.DockerContainer != "" {
+				procHint = nb.DockerContainer
+			}
+			_, treatAsHigh := isHighRiskInternalBoundaryPort(nb.Port, procHint, nb.ExpectedAllowed)
 			if nb.BypassFirewall && (treatAsHigh || (nb.PublicReachable == "open" && !nb.ExpectedAllowed)) {
 				if !slices.Contains(ports, nb.Port) {
 					bypassedDBs = append(bypassedDBs, fmt.Sprintf(":%d %s (%s)", nb.Port, nb.ServiceLabel, nb.DockerContainer))

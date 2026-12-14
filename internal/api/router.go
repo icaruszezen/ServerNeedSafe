@@ -443,6 +443,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/business/discover/ignore", s.requireAuth(s.handleIgnoreBusinessDiscovery))
 	s.mux.HandleFunc("POST /api/business/discover/restore", s.requireAuth(s.handleRestoreBusinessDiscoveries))
 	s.mux.HandleFunc("POST /api/business/assets", s.requireAuth(s.handleUpsertBusinessAsset))
+	s.mux.HandleFunc("POST /api/business/assets/redetect", s.requireAuth(s.handleRedetectBusinessAsset))
 	s.mux.HandleFunc("DELETE /api/business/assets/{id}", s.requireAuth(s.handleDeleteBusinessAsset))
 	s.mux.HandleFunc("POST /api/business/inspect", s.requireAuth(s.handleInspectBusiness))
 	s.mux.HandleFunc("PUT /api/business/policy", s.requireAuth(s.handleUpdateBusinessPolicy))

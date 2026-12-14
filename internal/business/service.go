@@ -737,6 +737,72 @@ func (s *Service) backfillMonitoredNewAPIAssetsFromCandidates(cands []vault.Busi
 	}
 }
 
+// RedetectAssetConfig runs a live read-only full-stack discovery on the target host and returns
+// ranked site URL candidates (matched local reverse-proxy vhosts, /api/status server_address,
+// and other same-host vhosts) plus inferred loopback/proxy metadata without modifying saved config.
+func (s *Service) RedetectAssetConfig(ctx context.Context, req AssetRedetectRequest) (*AssetRedetectResult, error) {
+	if s == nil || s.store == nil || !s.store.IsReady() {
+		return nil, vault.ErrVaultNotInit
+	}
+	if s.scriptRunner == nil {
+		return nil, fmt.Errorf("SSH 脚本执行器未就绪")
+	}
+
+	serverID := strings.TrimSpace(req.ServerID)
+	if req.AssetID != "" {
+		if cfg, err := s.store.GetBusinessSettings(); err == nil {
+			for _, a := range cfg.Assets {
+				if a.ID == strings.TrimSpace(req.AssetID) {
+					if serverID == "" {
+						serverID = a.ServerID
+					}
+					if req.ContainerName == "" {
+						req.ContainerName = a.ContainerName
+					}
+					if req.ContainerPort <= 0 {
+						req.ContainerPort = a.ContainerPort
+					}
+					if req.Kind == "" {
+						req.Kind = string(a.Kind)
+					}
+					if req.LoopbackURL == "" {
+						req.LoopbackURL = a.LoopbackURL
+					}
+					break
+				}
+			}
+		}
+	}
+	if serverID == "" {
+		return nil, fmt.Errorf("%w: 请先选择目标服务器", vault.ErrInvalidInput)
+	}
+	servers, err := s.store.ListServers()
+	if err != nil {
+		return nil, err
+	}
+	var target *vault.ServerView
+	for i := range servers {
+		if servers[i].ID == serverID {
+			target = &servers[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("%w: 未找到目标服务器", vault.ErrNotFound)
+	}
+
+	stdout, stderr, _, runErr := s.scriptRunner(ctx, target.ID, BuildFullStackDiscoveryScript(), 15*time.Second)
+	if runErr != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail != "" {
+			return nil, fmt.Errorf("SSH 自动识别失败: %v (%s)", runErr, detail)
+		}
+		return nil, fmt.Errorf("SSH 自动识别失败: %w", runErr)
+	}
+	res := BuildAssetRedetectResult(*target, stdout, req, time.Now().UTC())
+	return &res, nil
+}
+
 // InspectNow runs an immediate on-demand inspection of a specific asset, a specific host, or the entire fleet.
 func (s *Service) InspectNow(ctx context.Context, opts InspectOptions) (*InspectResult, error) {
 	if s.store == nil || !s.store.IsReady() {
@@ -1626,32 +1692,24 @@ func (s *Service) inspectNewAPIAsset(
 		}
 	}
 
-	// 1b. Silent auto-backfill empty SiteURL / LoopbackURL / AccessLogPath / Proxy fields from verified host telemetry
+	// 1b. Silent auto-backfill empty SiteURL / LoopbackURL / AccessLogPath / Proxy fields from verified host telemetry.
+	// Local reverse-proxy vhost discovery strictly takes precedence over /api/status server_address so shared-DB or
+	// CDN front-end server_address values never hijack the host's own reverse-proxy domain.
 	if !opts.dryRun && hostRes != nil && sshErr == nil {
 		patch := vault.NewAPIAssetAutoFillPatch{}
 		if asset.LoopbackURL == "" && hostRes.Loopback.APIStatusOK && hostRes.Loopback.URL != "" {
 			patch.LoopbackURL = hostRes.Loopback.URL
 			patch.ContainerPort = hostRes.DetectedHostPort
 		}
-		if asset.SiteURL == "" && newapi.IsPublicExternalSiteURL(hostRes.InferredServerAddr) {
-			patch.SiteURL = hostRes.InferredServerAddr
-			if u, uErr := url.Parse(hostRes.InferredServerAddr); uErr == nil {
-				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
-					patch.Domains = []string{h}
-				}
-			}
-		}
 		if asset.AccessLogPath == "" && hostRes.ResolvedLogPath != "" {
 			patch.AccessLogPath = hostRes.ResolvedLogPath
 		}
-		// If SiteURL is still empty during a posture sweep, run a lightweight read-only vhost discovery on this host
-		// to resolve the reverse proxy domain & proxy config automatically.
-		if asset.SiteURL == "" && patch.SiteURL == "" && includePosture && asset.ServerID != "" && s.scriptRunner != nil {
+		if asset.SiteURL == "" && asset.ServerID != "" && s.scriptRunner != nil {
 			if discOut, _, _, dErr := s.scriptRunner(ctx, asset.ServerID, BuildFullStackDiscoveryScript(), 12*time.Second); dErr == nil {
 				for _, c := range ParseFullStackDiscoveryOutput(primarySrv, discOut, now) {
 					if c.Kind == vault.BusinessKindNewAPI &&
 						(asset.ContainerName == "" || strings.EqualFold(c.ContainerName, asset.ContainerName)) {
-						if patch.SiteURL == "" && c.InferredSiteURL != "" {
+						if c.InferredSiteURL != "" {
 							patch.SiteURL = c.InferredSiteURL
 							patch.Domains = c.Domains
 						}
@@ -1672,6 +1730,14 @@ func (s *Service) inspectNewAPIAsset(
 						}
 						break
 					}
+				}
+			}
+		}
+		if asset.SiteURL == "" && patch.SiteURL == "" && newapi.IsPublicExternalSiteURL(hostRes.InferredServerAddr) {
+			patch.SiteURL = hostRes.InferredServerAddr
+			if u, uErr := url.Parse(hostRes.InferredServerAddr); uErr == nil {
+				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+					patch.Domains = []string{h}
 				}
 			}
 		}
