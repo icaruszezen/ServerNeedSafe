@@ -61,6 +61,8 @@ test('BusinessMonitor CDN provider normalization, toggle, and payload round-trip
       applyBehindCDNToggle,
       resolveCDNProviderForPayload,
       formFromAsset,
+      formFromCandidate,
+      buildDefaultNewAPILoopbackURL,
     } = await vite.ssrLoadModule('/src/components/BusinessMonitor.tsx');
 
     const servers = [
@@ -123,6 +125,44 @@ test('BusinessMonitor CDN provider normalization, toggle, and payload round-trip
     assert.equal(normalizeCDNProviderForForm('  NONE  '), 'cloudflare');
     assert.equal(normalizeCDNProviderForForm('  Aliyun '), 'aliyun');
     assert.equal(normalizeCDNProviderForForm(undefined), 'cloudflare');
+
+    // 6. NewAPI discovery candidate pre-fills BOTH external site_url and same-host loopback_url,
+    //    and formFromAsset preserves custom cc_ignore_paths.
+    const candWithInferred = {
+      key: 'srv-1|newapi|new-api-main',
+      kind: 'newapi',
+      suggested_group: 'core',
+      name: 'Edge-1 · new-api-main',
+      server_id: 'srv-1',
+      server_name: 'Edge-1',
+      server_host: '203.0.113.10',
+      container_name: 'new-api-main',
+      detected_port: 13000,
+      domains: ['chat.example.com'],
+      inferred_site_url: 'https://chat.example.com',
+      inferred_loopback_url: 'http://127.0.0.1:13000/api/status',
+      inferred_proxy: 'bt',
+      inferred_log_path: '/www/wwwlogs/chat.example.com.log',
+      confidence: 'high',
+      match_reasons: ['Docker 容器名匹配 NewAPI'],
+      discovered_at: '2026-12-14T00:00:00Z',
+    };
+    const fCand = formFromCandidate(candWithInferred, servers);
+    assert.equal(fCand.site_url, 'https://chat.example.com');
+    assert.equal(fCand.loopback_url, 'http://127.0.0.1:13000/api/status');
+    assert.equal(fCand.container_port, 13000);
+    assert.equal(fCand.domains_text, 'chat.example.com');
+    assert.equal(fCand.reverse_proxy_type, 'bt');
+
+    // Fallback default loopback URL when candidate omits inferred_loopback_url
+    const fCandFallback = formFromCandidate({ ...candWithInferred, inferred_loopback_url: '' }, servers);
+    assert.equal(fCandFallback.loopback_url, buildDefaultNewAPILoopbackURL(13000));
+
+    const reloadedNewAPI = formFromAsset(
+      { ...nonCDNAsset, kind: 'newapi', cc_ignore_paths: ['/custom-llm', '/deepseek'] },
+      servers
+    );
+    assert.equal(reloadedNewAPI.cc_ignore_paths_text, '/custom-llm, /deepseek');
   } finally {
     await vite.close();
   }

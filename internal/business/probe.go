@@ -899,7 +899,7 @@ func ProbeBusinessSite(
 		}
 	}
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 48*1024))
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	bodyText := string(bodyBytes)
 	st.StackTraceLeaked = detectStackTraceLeak(bodyText)
 

@@ -141,12 +141,12 @@ func TestEvaluateInspection_AllAttackDimensionsAndWhitelist(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		accessLogs = append(accessLogs, `203.0.113.88 - - [10/Dec/2026:09:00:05 +0000] "GET /.env HTTP/1.1" 404 150 "-" "nuclei"`)
 	}
-	// 5. CC spike & 5xx from 203.0.113.99 (32x 429 + 15x 502)
+	// 5. CC spike & 5xx on control-plane paths from 203.0.113.99 (32x 429 + 15x 502)
 	for i := 0; i < 32; i++ {
-		accessLogs = append(accessLogs, `203.0.113.99 - - [10/Dec/2026:09:00:06 +0000] "POST /v1/models HTTP/1.1" 429 64 "-" "hey/0.1"`)
+		accessLogs = append(accessLogs, `203.0.113.99 - - [10/Dec/2026:09:00:06 +0000] "GET /api/pricing HTTP/1.1" 429 64 "-" "hey/0.1"`)
 	}
 	for i := 0; i < 15; i++ {
-		accessLogs = append(accessLogs, `203.0.113.99 - - [10/Dec/2026:09:00:07 +0000] "POST /v1/chat/completions HTTP/1.1" 502 120 "-" "hey/0.1"`)
+		accessLogs = append(accessLogs, `203.0.113.99 - - [10/Dec/2026:09:00:07 +0000] "GET /api/user/self HTTP/1.1" 502 120 "-" "hey/0.1"`)
 	}
 
 	var fwLogs []string
@@ -655,5 +655,205 @@ LP=tcp|127.0.0.1:3000|users:(("new-api",pid=100))
 		if strings.TrimSpace(string(outOld)) != "" {
 			t.Fatalf("expected zero output for stale fail2ban.log (mtime -30m), got:\n%s", string(outOld))
 		}
+	}
+}
+
+func TestEvaluateInspection_LLMInferenceAndConsoleNoFalsePositives(t *testing.T) {
+	now := time.Now().UTC()
+	settings := vault.DefaultNewAPISettings()
+	settings.CCIgnorePaths = []string{"/custom-llm"}
+	settings.TrustedCDNCIDRs = []string{"198.51.100.0/24"}
+
+	inst := vault.NewAPIInstance{
+		ID:               "newapi-fp",
+		Name:             "AI 生产站",
+		ServerID:         "srv-1",
+		Enabled:          true,
+		ContainerName:    "new-api",
+		ContainerPort:    3000,
+		SiteURL:          "https://llm.demo.local",
+		ReverseProxyType: "nginx",
+		CCIgnorePaths:    []string{"/deepseek"},
+	}
+	srv := vault.ServerConfig{ID: "srv-1", Name: "prod-ai-01", Host: "10.0.0.8"}
+
+	var accessLogs []string
+	// High-volume legitimate LLM inference traffic across /v1, /v1beta, /pg, /mj, and custom prefixes (200/400/403/404/429/502/503)
+	llmPaths := []string{
+		"/v1/chat/completions",
+		"/v1/responses",
+		"/v1/messages",
+		"/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+		"/v1alpha/models/gemini-exp:generateContent",
+		"/pg/chat/completions",
+		"/mj/submit/imagine",
+		"/suno/submit/music",
+		"/custom-llm/chat",
+		"/deepseek/chat/completions",
+	}
+	for i := 0; i < 200; i++ {
+		p := llmPaths[i%len(llmPaths)]
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:01 +0000] "POST %s HTTP/1.1" 200 1024 "-" "cursor/1.0"`, p))
+	}
+	for i := 0; i < 40; i++ {
+		p := llmPaths[i%len(llmPaths)]
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:02 +0000] "POST %s HTTP/1.1" 429 64 "-" "claude-code/1.0"`, p))
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:03 +0000] "POST %s HTTP/1.1" 502 64 "-" "claude-code/1.0"`, p))
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:04 +0000] "POST %s HTTP/1.1" 400 64 "-" "openai-py/1.0"`, p))
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:05 +0000] "POST %s HTTP/1.1" 403 64 "-" "openai-py/1.0"`, p))
+		accessLogs = append(accessLogs, fmt.Sprintf(`203.0.113.10 - - [14/Dec/2026:10:00:06 +0000] "GET %s HTTP/1.1" 404 64 "-" "openai-py/1.0"`, p))
+	}
+	// NewAPI's own /console frontend routes + static assets + successful 200 topups + non-LLM HTTP 400
+	for i := 0; i < 25; i++ {
+		accessLogs = append(accessLogs, `203.0.113.11 - - [14/Dec/2026:10:00:07 +0000] "GET /console/token HTTP/1.1" 200 4096 "-" "Mozilla/5.0"`)
+		accessLogs = append(accessLogs, `203.0.113.11 - - [14/Dec/2026:10:00:07 +0000] "GET /assets/index-abc123.js HTTP/1.1" 200 50000 "-" "Mozilla/5.0"`)
+		accessLogs = append(accessLogs, `203.0.113.11 - - [14/Dec/2026:10:00:08 +0000] "POST /api/user/topup HTTP/1.1" 200 64 "-" "Mozilla/5.0"`)
+		accessLogs = append(accessLogs, `203.0.113.11 - - [14/Dec/2026:10:00:08 +0000] "POST /api/token/ HTTP/1.1" 400 64 "-" "Mozilla/5.0"`)
+	}
+	// Proxy/Docker/CDN aggregated IP on /api/status must NOT trigger single-IP CC
+	for i := 0; i < 200; i++ {
+		accessLogs = append(accessLogs, `172.18.0.1 - - [14/Dec/2026:10:00:09 +0000] "GET /api/status HTTP/1.1" 200 2048 "-" "Mozilla/5.0"`)
+		accessLogs = append(accessLogs, `198.51.100.25 - - [14/Dec/2026:10:00:09 +0000] "GET /api/status HTTP/1.1" 200 2048 "-" "Mozilla/5.0"`)
+	}
+	// Docker logs with upstream provider "unauthorized" error must NOT fabricate client API-key brute-force
+	var dockerLogs []string
+	for i := 0; i < 30; i++ {
+		dockerLogs = append(dockerLogs, `[ERR] relay upstream openai channel #3 returned 401 unauthorized from 172.18.0.5`)
+	}
+
+	hostRes := &HostInspectionResult{
+		Complete:       true,
+		Container:      vault.NewAPIContainerStatus{Found: true, Running: true, State: "running", Health: "healthy"},
+		Loopback:       vault.NewAPILoopbackStatus{Checked: true, Reachable: true, StatusCode: 200, APIStatusOK: true, LatencyMs: 5},
+		AccessLogLines: accessLogs,
+		DockerLogLines: dockerLogs,
+	}
+	siteOK := vault.NewAPISiteProbeStatus{Configured: true, Reachable: true, StatusCode: 200, APIStatusOK: true, HomepageOK: true, LatencyMs: 30}
+
+	snap, _, events := EvaluateInspection(inst, srv, settings, hostRes, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 15, 50, now)
+	if len(events) != 0 {
+		t.Fatalf("expected ZERO false-positive events for legitimate LLM/console/proxy traffic, got %d: %+v", len(events), events)
+	}
+	if snap.Window429 == 0 || snap.Window5xx == 0 || snap.WindowRequests == 0 {
+		t.Fatalf("expected observability counters (Requests/429/5xx) to remain populated, got req=%d 429=%d 5xx=%d", snap.WindowRequests, snap.Window429, snap.Window5xx)
+	}
+
+	// Verify genuine attacks STILL trigger accurately: /v1beta 401 brute-force + SQLi on /v1 + control-plane CC + failed topup
+	var attackLogs []string
+	for i := 0; i < 20; i++ {
+		attackLogs = append(attackLogs, `203.0.113.77 - - [14/Dec/2026:10:05:01 +0000] "POST /v1beta/models/gemini-2.5-pro:generateContent HTTP/1.1" 401 64 "-" "badbot"`)
+	}
+	for i := 0; i < 10; i++ {
+		attackLogs = append(attackLogs, `203.0.113.78 - - [14/Dec/2026:10:05:02 +0000] "POST /v1/chat/completions?q=union%20select%201 HTTP/1.1" 401 64 "-" "sqlmap"`)
+	}
+	for i := 0; i < 8; i++ {
+		attackLogs = append(attackLogs, `203.0.113.79 - - [14/Dec/2026:10:05:03 +0000] "POST /api/user/topup HTTP/1.1" 400 64 "-" "redeembot"`)
+	}
+	for i := 0; i < 130; i++ {
+		attackLogs = append(attackLogs, `203.0.113.80 - - [14/Dec/2026:10:05:04 +0000] "GET /api/pricing HTTP/1.1" 200 128 "-" "ccbot"`)
+	}
+	hostRes.AccessLogLines = attackLogs
+	hostRes.DockerLogLines = nil
+	_, _, atkEvents := EvaluateInspection(inst, srv, settings, hostRes, siteOK, vault.NewAPIBusinessTelemetry{}, false, "", 15, 50, now)
+	gotAtk := make(map[string]bool)
+	for _, ev := range atkEvents {
+		gotAtk[ev.RuleKind] = true
+	}
+	for _, want := range []string{"newapi_apikey_bruteforce", "newapi_vuln_scan", "newapi_redemption_bruteforce", "newapi_cc_traffic_spike"} {
+		if !gotAtk[want] {
+			t.Fatalf("expected real attack rule %q to still fire, got %+v", want, gotAtk)
+		}
+	}
+}
+
+func TestLoopbackProbe_LargeStatusJSON_BareURLAutoAppend_And_Diagnostics(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl unavailable")
+	}
+
+	// Build a realistic >10KB NewAPI /api/status JSON where "data" comes FIRST and "success":true is at the VERY END
+	largePadding := strings.Repeat("announcement-entry-for-newapi-dashboard-", 300) // ~12KB
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"data":{"announcements":"%s","quota_per_unit":500000,"server_address":"https://ai.mycorp.example.com","system_name":"MyCorp AI","version":"v0.9.5"},"message":"","success":true}`, largePadding)
+		case "/":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<!doctype html><html><head><title>NewAPI</title></head><body>SPA</body></html>"))
+		case "/html-endpoint":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<!doctype html><html><body>Not JSON</body></html>"))
+		case "/redir":
+			w.Header().Set("Location", "https://example.com/")
+			w.WriteHeader(http.StatusMovedPermanently)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockSrv.Close()
+
+	runLoopSnippet := func(inst vault.NewAPIInstance) *HostInspectionResult {
+		t.Helper()
+		script := BuildInspectionScript(inst, vault.NewAPILogCursor{}, 200, true)
+		startIdx := strings.Index(script, `echo "===NA_SEC:LOOPBACK==="`)
+		endIdx := strings.Index(script, `echo "===NA_SEC:PORTS==="`)
+		if startIdx < 0 || endIdx < 0 {
+			t.Fatalf("failed to extract loopback section from BuildInspectionScript")
+		}
+		snippet := "sns_low() { shift; \"$@\" 2>/dev/null; }\n" + script[startIdx:endIdx] + "\necho \"===SNS_NEWAPI_END===\"\n"
+		out, err := exec.Command("sh", "-c", snippet).CombinedOutput()
+		if err != nil {
+			t.Fatalf("loopback shell snippet failed: %v\n%s", err, string(out))
+		}
+		res, _ := ParseInspectionOutput(string(out), inst, vault.NewAPILogCursor{}, time.Now().UTC())
+		return res
+	}
+
+	// 1. Bare host:port LoopbackURL (no /api/status suffix) + >12KB JSON response -> MUST succeed and extract server_address!
+	resBare := runLoopSnippet(vault.NewAPIInstance{
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		LoopbackURL:   mockSrv.URL, // bare http://127.0.0.1:<port> without /api/status!
+	})
+	if !resBare.Loopback.Reachable || !resBare.Loopback.APIStatusOK || resBare.Loopback.StatusCode != 200 {
+		t.Fatalf("expected bare LoopbackURL + >12KB JSON to auto-append /api/status and succeed, got %+v", resBare.Loopback)
+	}
+	if !strings.HasSuffix(resBare.Loopback.URL, "/api/status") {
+		t.Fatalf("expected normalized LoopbackURL ending with /api/status, got %q", resBare.Loopback.URL)
+	}
+	if resBare.InferredServerAddr != "https://ai.mycorp.example.com" {
+		t.Fatalf("expected InferredServerAddr=https://ai.mycorp.example.com, got %q", resBare.InferredServerAddr)
+	}
+
+	// 2. Explicit non-JSON HTML endpoint -> clear diagnostic error containing URL, status code, and snippet
+	resHTML := runLoopSnippet(vault.NewAPIInstance{
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		LoopbackURL:   mockSrv.URL + "/html-endpoint",
+	})
+	if resHTML.Loopback.APIStatusOK || !strings.Contains(resHTML.Loopback.Error, "HTTP 200") || !strings.Contains(resHTML.Loopback.Error, "<!doctype html>") {
+		t.Fatalf("expected diagnostic HTML error with snippet, got %+v", resHTML.Loopback)
+	}
+
+	// 3. Explicit 301 redirect endpoint -> clear redirect diagnostic error
+	resRedir := runLoopSnippet(vault.NewAPIInstance{
+		ContainerName: "new-api",
+		ContainerPort: 3000,
+		LoopbackURL:   mockSrv.URL + "/redir",
+	})
+	if resRedir.Loopback.APIStatusOK || !strings.Contains(resRedir.Loopback.Error, "HTTP 301") {
+		t.Fatalf("expected diagnostic 301 redirect error, got %+v", resRedir.Loopback)
+	}
+
+	// 4. External ProbeExternalSite must also handle >12KB /api/status JSON without truncation
+	extSt := ProbeExternalSite(context.Background(), mockSrv.Client(), vault.NewAPIInstance{
+		SiteURL: mockSrv.URL,
+	}, time.Now().UTC())
+	if !extSt.APIStatusOK || extSt.APIVersion != "v0.9.5" || extSt.SystemName != "MyCorp AI" {
+		t.Fatalf("expected ProbeExternalSite to parse >12KB JSON, got %+v", extSt)
 	}
 }

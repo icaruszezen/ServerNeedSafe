@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -636,6 +637,7 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]va
 			}
 		}
 	}
+	var activeCandidates []vault.BusinessDiscoveredCandidate
 	var errMsgs []string
 
 	if s.scriptRunner != nil && len(targets) > 0 {
@@ -666,11 +668,17 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]va
 				if len(parsed) > 0 {
 					mu.Lock()
 					candidates = append(candidates, parsed...)
+					activeCandidates = append(activeCandidates, parsed...)
 					mu.Unlock()
 				}
 			}()
 		}
 		wg.Wait()
+	}
+
+	// Automatically backfill empty SiteURL / LoopbackURL / Proxy fields on already-monitored same-host NewAPI assets.
+	if len(activeCandidates) > 0 {
+		s.backfillMonitoredNewAPIAssetsFromCandidates(activeCandidates)
 	}
 
 	scanErr := ""
@@ -680,6 +688,53 @@ func (s *Service) RunDiscoveryNow(ctx context.Context, serverIDs []string) ([]va
 	s.store.SetBusinessDiscoveries(candidates, scanErr)
 	rt := s.store.GetBusinessRuntimeState()
 	return rt.Discoveries, nil
+}
+
+func (s *Service) backfillMonitoredNewAPIAssetsFromCandidates(cands []vault.BusinessDiscoveredCandidate) {
+	if s == nil || s.store == nil || !s.store.IsReady() || len(cands) == 0 {
+		return
+	}
+	cfg, err := s.store.GetBusinessSettings()
+	if err != nil {
+		return
+	}
+	byServer := make(map[string][]vault.BusinessDiscoveredCandidate)
+	for _, c := range cands {
+		if c.Kind == vault.BusinessKindNewAPI && c.ServerID != "" {
+			byServer[c.ServerID] = append(byServer[c.ServerID], c)
+		}
+	}
+	for _, a := range cfg.Assets {
+		if a.Kind != vault.BusinessKindNewAPI || a.ServerID == "" {
+			continue
+		}
+		list := byServer[a.ServerID]
+		if len(list) == 0 {
+			continue
+		}
+		var matched *vault.BusinessDiscoveredCandidate
+		for i := range list {
+			if a.ContainerName != "" && strings.EqualFold(list[i].ContainerName, a.ContainerName) {
+				matched = &list[i]
+				break
+			}
+		}
+		if matched == nil && len(list) == 1 && a.ContainerName == "" {
+			matched = &list[0]
+		}
+		if matched == nil {
+			continue
+		}
+		_, _ = s.store.BackfillNewAPIAssetAutoFields(a.ID, vault.NewAPIAssetAutoFillPatch{
+			SiteURL:          matched.InferredSiteURL,
+			Domains:          matched.Domains,
+			LoopbackURL:      matched.InferredLoopbackURL,
+			ContainerPort:    matched.DetectedPort,
+			ReverseProxyType: matched.InferredProxy,
+			ProxyConfigPath:  matched.InferredConfigPath,
+			AccessLogPath:    matched.InferredLogPath,
+		})
+	}
 }
 
 // InspectNow runs an immediate on-demand inspection of a specific asset, a specific host, or the entire fleet.
@@ -1544,6 +1599,8 @@ func (s *Service) inspectNewAPIAsset(
 		MaxLogLinesPerSweep:  cfg.MaxLogLinesPerSweep,
 		OverloadCPUThreshold: cfg.OverloadCPUThreshold,
 		TrustedIPs:           cfg.TrustedIPs,
+		TrustedCDNCIDRs:      cfg.TrustedCDNCIDRs,
+		CCIgnorePaths:        cfg.CCIgnorePaths,
 		Rules:                legacyRules,
 	}
 
@@ -1565,6 +1622,79 @@ func (s *Service) inspectNewAPIAsset(
 			hostRes, nextCursor = newapi.ParseInspectionOutput(stdout, legacyInst, prevCursor, now)
 			if hostRes != nil {
 				hostRes.SkippedHeavy = skipHeavy
+			}
+		}
+	}
+
+	// 1b. Silent auto-backfill empty SiteURL / LoopbackURL / AccessLogPath / Proxy fields from verified host telemetry
+	if !opts.dryRun && hostRes != nil && sshErr == nil {
+		patch := vault.NewAPIAssetAutoFillPatch{}
+		if asset.LoopbackURL == "" && hostRes.Loopback.APIStatusOK && hostRes.Loopback.URL != "" {
+			patch.LoopbackURL = hostRes.Loopback.URL
+			patch.ContainerPort = hostRes.DetectedHostPort
+		}
+		if asset.SiteURL == "" && newapi.IsPublicExternalSiteURL(hostRes.InferredServerAddr) {
+			patch.SiteURL = hostRes.InferredServerAddr
+			if u, uErr := url.Parse(hostRes.InferredServerAddr); uErr == nil {
+				if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+					patch.Domains = []string{h}
+				}
+			}
+		}
+		if asset.AccessLogPath == "" && hostRes.ResolvedLogPath != "" {
+			patch.AccessLogPath = hostRes.ResolvedLogPath
+		}
+		// If SiteURL is still empty during a posture sweep, run a lightweight read-only vhost discovery on this host
+		// to resolve the reverse proxy domain & proxy config automatically.
+		if asset.SiteURL == "" && patch.SiteURL == "" && includePosture && asset.ServerID != "" && s.scriptRunner != nil {
+			if discOut, _, _, dErr := s.scriptRunner(ctx, asset.ServerID, BuildFullStackDiscoveryScript(), 12*time.Second); dErr == nil {
+				for _, c := range ParseFullStackDiscoveryOutput(primarySrv, discOut, now) {
+					if c.Kind == vault.BusinessKindNewAPI &&
+						(asset.ContainerName == "" || strings.EqualFold(c.ContainerName, asset.ContainerName)) {
+						if patch.SiteURL == "" && c.InferredSiteURL != "" {
+							patch.SiteURL = c.InferredSiteURL
+							patch.Domains = c.Domains
+						}
+						if patch.LoopbackURL == "" && c.InferredLoopbackURL != "" {
+							patch.LoopbackURL = c.InferredLoopbackURL
+							if patch.ContainerPort <= 0 {
+								patch.ContainerPort = c.DetectedPort
+							}
+						}
+						if patch.ReverseProxyType == "" && c.InferredProxy != "" {
+							patch.ReverseProxyType = c.InferredProxy
+						}
+						if patch.ProxyConfigPath == "" && c.InferredConfigPath != "" {
+							patch.ProxyConfigPath = c.InferredConfigPath
+						}
+						if patch.AccessLogPath == "" && c.InferredLogPath != "" {
+							patch.AccessLogPath = c.InferredLogPath
+						}
+						break
+					}
+				}
+			}
+		}
+		if wrote, updated := s.store.BackfillNewAPIAssetAutoFields(asset.ID, patch); wrote {
+			asset = updated
+			legacyInst = asset.ToLegacyNewAPIInstance(cfg.GlobalHTTPProxyURL)
+			for _, d := range asset.Domains {
+				if clean := strings.ToLower(strings.TrimSpace(d)); clean != "" {
+					if allowedHosts == nil {
+						allowedHosts = make(map[string]bool)
+					}
+					allowedHosts[clean] = true
+				}
+			}
+			if asset.SiteURL != "" {
+				if u, uErr := url.Parse(asset.SiteURL); uErr == nil {
+					if h := strings.ToLower(strings.TrimSpace(u.Hostname())); h != "" {
+						if allowedHosts == nil {
+							allowedHosts = make(map[string]bool)
+						}
+						allowedHosts[h] = true
+					}
+				}
 			}
 		}
 	}

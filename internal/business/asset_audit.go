@@ -1074,7 +1074,7 @@ func analyzeGatewayConfig(
 		scopedJoined := strings.ToLower(strings.Join(scopedLines, "\n"))
 
 		if isTraefik {
-			analyzeTraefikGateway(res, scopedLines, scopedJoined)
+			analyzeTraefikGateway(res, asset, scopedLines, scopedJoined)
 		} else if isCaddy {
 			analyzeCaddyGateway(res, asset, scopedLines, scopedJoined)
 		} else {
@@ -1147,10 +1147,11 @@ func analyzeGatewayConfig(
 			// 4. Rate limit detection
 			res.RateLimitDetected = strings.Contains(scopedJoined, "limit_req") || strings.Contains(scopedJoined, "rate_limit")
 
-			// 5. Sensitive path blocks (Nginx)
+			// 5. Sensitive path blocks (Nginx) — only required for static/webroot sites (CMS or non-container sites);
+			// pure reverse-proxied Go/Docker apps like NewAPI have no on-disk webroot .git/.env (active mutation still probes live leaks).
 			blocksDotfiles := strings.Contains(scopedJoined, ".git") || strings.Contains(scopedJoined, `\.(`) ||
 				strings.Contains(scopedJoined, `/\.`) || strings.Contains(scopedJoined, `\.env`)
-			if !blocksDotfiles {
+			if !blocksDotfiles && requiresStaticDotfileBlock(asset) {
 				res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
 			}
 			if asset.Kind == vault.BusinessKindCMSEdge && !strings.Contains(scopedJoined, "uploads") {
@@ -1474,6 +1475,8 @@ func analyzeGenericAccessLogs(
 	var brutePaths []string
 	bruteHits := 0
 	scanHits := 0
+	nonLLM429 := 0
+	nonLLM5xx := 0
 
 	for _, line := range lines {
 		m := nginxCombinedLineRe.FindStringSubmatch(line)
@@ -1491,6 +1494,7 @@ func analyzeGenericAccessLogs(
 		if isTrusted(ip) {
 			continue
 		}
+		isLLMPath := newapi.IsLLMInferencePath(reqPath, cfg.CCIgnorePaths, asset.CCIgnorePaths)
 
 		snap.WindowRequests++
 		if code >= 400 && code < 500 {
@@ -1498,9 +1502,15 @@ func analyzeGenericAccessLogs(
 		}
 		if code >= 500 {
 			snap.Window5xx++
+			if !isLLMPath {
+				nonLLM5xx++
+			}
 		}
 		if code == 429 {
 			snap.Window429++
+			if !isLLMPath {
+				nonLLM429++
+			}
 		}
 
 		agg, ok := byIP[ip]
@@ -1516,7 +1526,7 @@ func analyzeGenericAccessLogs(
 			byIP[ip] = agg
 		}
 		agg.stat.TotalHits++
-		if code == 429 {
+		if code == 429 && !isLLMPath {
 			agg.stat.RateLimited429++
 		}
 
@@ -1527,7 +1537,7 @@ func analyzeGenericAccessLogs(
 			strings.Contains(lowPath, "/xmlrpc.php") || strings.Contains(lowPath, "/wp-login") ||
 			strings.Contains(lowPath, "/phpmyadmin") || strings.Contains(lowPath, "/actuator") ||
 			strings.Contains(lowPath, "union%20select") || strings.Contains(lowPath, "../")
-		isLoginFail := (code == 401 || code == 403) && (strings.Contains(lowPath, "login") || strings.Contains(lowPath, "auth") || strings.Contains(lowPath, "admin"))
+		isLoginFail := (code == 401 || code == 403) && !isLLMPath && (strings.Contains(lowPath, "login") || strings.Contains(lowPath, "auth") || strings.Contains(lowPath, "admin"))
 
 		if isLoginFail || isMutation || isVulnScan {
 			snap.WindowAttackHits++
@@ -1555,7 +1565,7 @@ func analyzeGenericAccessLogs(
 				bruteSamples = append(bruteSamples, newapi.RedactLogEvidence(line))
 			}
 		}
-		if code >= 500 || code == 429 {
+		if (code >= 500 || code == 429) && !isLLMPath {
 			if len(ccSamples) < 5 {
 				ccSamples = append(ccSamples, newapi.RedactLogEvidence(line))
 			}
@@ -1611,7 +1621,7 @@ func analyzeGenericAccessLogs(
 			attackerIPs, brutePaths, nil, bruteSamples, totalAttack)
 	}
 
-	ccCount := snap.Window429 + snap.Window5xx
+	ccCount := nonLLM429 + nonLLM5xx
 	ccWarn := 20.0
 	ccCrit := 80.0
 	if r, ok := rulesByKind["biz_log_cc_or_5xx"]; ok {
@@ -1629,8 +1639,8 @@ func analyzeGenericAccessLogs(
 		}
 		addEvent("biz_log_cc_or_5xx", "ioc_attack", sev,
 			"业务触发高频 429 限流或网关 5xx 异常激增",
-			fmt.Sprintf("窗口期内统计到 429=%d 次、5xx=%d 次（总请求 %d）", snap.Window429, snap.Window5xx, snap.WindowRequests),
-			fmt.Sprintf("429:%d / 5xx:%d", snap.Window429, snap.Window5xx), fmt.Sprintf(">=%.0f 次", ccWarn), "reverse_proxy_log", "inside_out",
+			fmt.Sprintf("窗口期内非推理路径统计到 429=%d 次、5xx=%d 次（总请求 %d）", nonLLM429, nonLLM5xx, snap.WindowRequests),
+			fmt.Sprintf("429:%d / 5xx:%d", nonLLM429, nonLLM5xx), fmt.Sprintf(">=%.0f 次", ccWarn), "reverse_proxy_log", "inside_out",
 			"排查 CC 洪峰来源与上游服务超时瓶颈，校验 TRUSTED_PROXIES 避免共桶误伤", "",
 			attackerIPs, nil, nil, ccSamples, ccCount)
 	}
@@ -2177,7 +2187,17 @@ func sliceCaddyfileForDomains(lines []string, domains []string) ([]string, []str
 	return expanded, matchedNames, true
 }
 
-func analyzeTraefikGateway(res *vault.GatewayAuditResult, lines []string, joined string) {
+func requiresStaticDotfileBlock(asset vault.BusinessAsset) bool {
+	if asset.Kind == vault.BusinessKindCMSEdge || strings.TrimSpace(asset.WebRoot) != "" {
+		return true
+	}
+	if asset.Kind == vault.BusinessKindNewAPI {
+		return false
+	}
+	return strings.TrimSpace(asset.ContainerName) == ""
+}
+
+func analyzeTraefikGateway(res *vault.GatewayAuditResult, asset vault.BusinessAsset, lines []string, joined string) {
 	// 1. Weak TLS minVersion in Traefik YAML/TOML
 	if strings.Contains(joined, "versiontls10") || strings.Contains(joined, "versiontls11") {
 		res.WeakTLSConfig = append(res.WeakTLSConfig, "Traefik TLS minVersion 允许过时的 TLS 1.0/1.1")
@@ -2225,7 +2245,7 @@ func analyzeTraefikGateway(res *vault.GatewayAuditResult, lines []string, joined
 	// 4. RateLimit middleware detection
 	res.RateLimitDetected = strings.Contains(joined, "ratelimit") || strings.Contains(joined, "rate_limit")
 	// 5. Sensitive path blocks
-	if !strings.Contains(joined, ".git") && !strings.Contains(joined, ".env") {
+	if !strings.Contains(joined, ".git") && !strings.Contains(joined, ".env") && requiresStaticDotfileBlock(asset) {
 		res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
 	}
 }
@@ -2252,7 +2272,7 @@ func analyzeCaddyGateway(res *vault.GatewayAuditResult, asset vault.BusinessAsse
 	// 3. Rate limit detection
 	res.RateLimitDetected = strings.Contains(joined, "rate_limit")
 	// 4. Sensitive paths
-	if !strings.Contains(joined, ".git") && !strings.Contains(joined, ".env") {
+	if !strings.Contains(joined, ".git") && !strings.Contains(joined, ".env") && requiresStaticDotfileBlock(asset) {
 		res.SensitivePathsUnblocked = append(res.SensitivePathsUnblocked, ".git/.env")
 	}
 	if asset.Kind == vault.BusinessKindCMSEdge && !strings.Contains(joined, "uploads") {

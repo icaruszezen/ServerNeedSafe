@@ -2,6 +2,7 @@ package newapi
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -107,20 +108,21 @@ func DiscoverFromMonitorSnapshots(
 				}
 			}
 			out = append(out, vault.NewAPIDiscoveredCandidate{
-				Key:             vault.NewAPIDiscoveryKey(srv.ID, ctr.Name),
-				ServerID:        srv.ID,
-				ServerName:      srv.Name,
-				ServerHost:      srv.Host,
-				ContainerID:     ctr.ID,
-				ContainerName:   ctr.Name,
-				ContainerImage:  ctr.Image,
-				ContainerState:  ctr.State,
-				ContainerStatus: ctr.Status,
-				DetectedPort:    port,
-				SensitivePorts:  ensurePortIncluded(sensPorts, port),
-				Confidence:      "high",
-				MatchReasons:    reasons,
-				DiscoveredAt:    now,
+				Key:                 vault.NewAPIDiscoveryKey(srv.ID, ctr.Name),
+				ServerID:            srv.ID,
+				ServerName:          srv.Name,
+				ServerHost:          srv.Host,
+				ContainerID:         ctr.ID,
+				ContainerName:       ctr.Name,
+				ContainerImage:      ctr.Image,
+				ContainerState:      ctr.State,
+				ContainerStatus:     ctr.Status,
+				DetectedPort:        port,
+				InferredLoopbackURL: fmt.Sprintf("http://127.0.0.1:%d/api/status", port),
+				SensitivePorts:      ensurePortIncluded(sensPorts, port),
+				Confidence:          "high",
+				MatchReasons:        reasons,
+				DiscoveredAt:        now,
 			})
 		}
 	}
@@ -242,9 +244,31 @@ if command -v docker >/dev/null 2>&1; then
         HPORT=$(printf "%s" "$cports" | sed -n 's/.*:\([0-9][0-9]*\)->[0-9][0-9]*\/tcp.*/\1/p' | head -n 1)
       fi
       if [ -n "$HPORT" ] && command -v curl >/dev/null 2>&1; then
-        BODY=$(SNS_TO 2 curl -sS --max-time 2 "http://127.0.0.1:${HPORT}/api/status" | head -c 1024 | tr '\r\n' '  ')
-        if printf "%s" "$BODY" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
-          printf "API_STATUS=%s|%s|%s\n" "$cname" "$HPORT" "$BODY"
+        API_META=$(SNS_TO 3 curl -skS --noproxy '*' --max-time 2 "http://127.0.0.1:${HPORT}/api/status" | awk '
+          {
+            if (bytes < 524288) {
+              bytes += length($0) + 1
+              if ($0 ~ /"success"[ \t]*:[ \t]*true/) ok = 1
+              if ($0 ~ /"(system_name|quota_per_unit|turnstile_check|github_oauth|email_verification|new-api|server_address|version)"/) hits++
+              if (ver == "" && match($0, /"version"[ \t]*:[ \t]*"[^"]*"/)) {
+                v = substr($0, RSTART, RLENGTH); sub(/^"version"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v); ver = v
+              }
+              if (sys == "" && match($0, /"system_name"[ \t]*:[ \t]*"[^"]*"/)) {
+                v = substr($0, RSTART, RLENGTH); sub(/^"system_name"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v); sys = v
+              }
+              if (srv == "" && match($0, /"server_address"[ \t]*:[ \t]*"[^"]*"/)) {
+                v = substr($0, RSTART, RLENGTH); sub(/^"server_address"[ \t]*:[ \t]*"/, "", v); sub(/"$/, "", v); srv = v
+              }
+            }
+          }
+          END {
+            if (ok == 1 && hits >= 2) {
+              printf "{\"success\":true,\"data\":{\"version\":\"%s\",\"system_name\":\"%s\",\"server_address\":\"%s\"}}", ver, sys, srv
+            }
+          }
+        ')
+        if [ -n "$API_META" ]; then
+          printf "API_STATUS=%s|%s|%s\n" "$cname" "$HPORT" "$API_META"
         fi
       fi
     done
@@ -455,11 +479,13 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 		// Local /api/status signature verification
 		apiVer := ""
 		sysName := ""
+		srvAddr := ""
 		if c.apiBody != "" && looksLikeNewAPIStatusBody(c.apiBody) {
 			reasons = append(reasons, fmt.Sprintf("本地 :%d/api/status 响应符合 NewAPI 业务特征", c.apiPort))
 			confidence = "high"
 			apiVer = extractJSONStringField(c.apiBody, "version")
 			sysName = extractJSONStringField(c.apiBody, "system_name")
+			srvAddr = extractJSONStringField(c.apiBody, "server_address")
 		}
 
 		if len(reasons) == 0 {
@@ -468,11 +494,12 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 
 		detectedPort := c.apiPort
 		if detectedPort <= 0 {
-			detectedPort = extractMappedHostPort(c.ports)
+			detectedPort = ExtractMappedHostPort(c.ports)
 		}
 		if detectedPort <= 0 {
 			detectedPort = 3000
 		}
+		loopbackURL := fmt.Sprintf("http://127.0.0.1:%d/api/status", detectedPort)
 
 		// Match reverse proxy config by port or container name
 		siteURL := ""
@@ -498,6 +525,9 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 				}
 			}
 		}
+		if siteURL == "" && IsPublicExternalSiteURL(srvAddr) {
+			siteURL = strings.TrimRight(strings.TrimSpace(srvAddr), "/")
+		}
 
 		sensPorts := ensurePortIncluded(listenPorts, detectedPort)
 		if len(sensPorts) <= 1 {
@@ -505,31 +535,34 @@ func ParseDiscoveryOutput(srv vault.ServerConfig, raw string, now time.Time) []v
 		}
 
 		out = append(out, vault.NewAPIDiscoveredCandidate{
-			Key:              vault.NewAPIDiscoveryKey(srv.ID, c.name),
-			ServerID:         srv.ID,
-			ServerName:       srv.Name,
-			ServerHost:       srv.Host,
-			ContainerID:      c.id,
-			ContainerName:    c.name,
-			ContainerImage:   c.image,
-			ContainerState:   c.state,
-			ContainerStatus:  c.status,
-			DetectedPort:     detectedPort,
-			InferredSiteURL:  siteURL,
-			InferredProxy:    proxyType,
-			InferredLogPath:  logPath,
-			SensitivePorts:   sensPorts,
-			Confidence:       confidence,
-			MatchReasons:     reasons,
-			APIStatusVersion: apiVer,
-			SystemName:       sysName,
-			DiscoveredAt:     now,
+			Key:                 vault.NewAPIDiscoveryKey(srv.ID, c.name),
+			ServerID:            srv.ID,
+			ServerName:          srv.Name,
+			ServerHost:          srv.Host,
+			ContainerID:         c.id,
+			ContainerName:       c.name,
+			ContainerImage:      c.image,
+			ContainerState:      c.state,
+			ContainerStatus:     c.status,
+			DetectedPort:        detectedPort,
+			InferredSiteURL:     siteURL,
+			InferredLoopbackURL: loopbackURL,
+			InferredProxy:       proxyType,
+			InferredLogPath:     logPath,
+			SensitivePorts:      sensPorts,
+			Confidence:          confidence,
+			MatchReasons:        reasons,
+			APIStatusVersion:    apiVer,
+			SystemName:          sysName,
+			DiscoveredAt:        now,
 		})
 	}
 	return out
 }
 
-func extractMappedHostPort(portsRaw string) int {
+// ExtractMappedHostPort parses a Docker `{{.Ports}}` string (e.g. "127.0.0.1:13000->3000/tcp, 0.0.0.0:3001->3000/tcp")
+// and returns the mapped host TCP port, preferring bindings targeting container port 3000.
+func ExtractMappedHostPort(portsRaw string) int {
 	// Prefer binding mapping to internal container port 3000
 	for _, m := range hostPortBindingRe.FindAllStringSubmatch(portsRaw, -1) {
 		if len(m) == 3 && m[2] == "3000" {
@@ -549,6 +582,34 @@ func extractMappedHostPort(portsRaw string) int {
 		}
 	}
 	return 0
+}
+
+// IsPublicExternalSiteURL reports whether raw is a valid http(s) URL pointing to a non-localhost,
+// non-private external domain or public IP (suitable for auto-filling NewAPI SiteURL from server_address).
+func IsPublicExternalSiteURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if addr, pErr := netip.ParseAddr(host); pErr == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
+			return false
+		}
+		if cgnat, cErr := netip.ParsePrefix("100.64.0.0/10"); cErr == nil && cgnat.Contains(addr) {
+			return false
+		}
+		return true
+	}
+	return strings.Contains(host, ".")
 }
 
 func looksLikeNewAPIStatusBody(body string) bool {
