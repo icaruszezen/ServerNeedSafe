@@ -535,6 +535,7 @@ interface AssetFormState {
   expected_public_ports_text: string;
   sensitive_ports_text: string;
   trusted_ips_text: string;
+  cc_ignore_paths_text: string;
   admin_api_endpoint: string;
   admin_token: string;
   clear_admin_token: boolean;
@@ -545,6 +546,11 @@ interface AssetFormState {
   auto_discovered: boolean;
   discovery_key: string;
   inspect_now: boolean;
+}
+
+export function buildDefaultNewAPILoopbackURL(port?: number): string {
+  const p = port && port > 0 && port <= 65535 ? port : 3000;
+  return `http://127.0.0.1:${p}/api/status`;
 }
 
 function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): AssetFormState {
@@ -559,7 +565,7 @@ function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): 
     domains_text: '',
     site_url: '',
     health_path: kind === 'newapi' ? '/api/status' : '/',
-    loopback_url: '',
+    loopback_url: kind === 'newapi' ? buildDefaultNewAPILoopbackURL(3000) : '',
     origin_ip: '',
     behind_cdn: false,
     cdn_provider: 'cloudflare',
@@ -591,6 +597,7 @@ function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): 
     expected_public_ports_text: '',
     sensitive_ports_text: kind === 'newapi' ? '3000, 3306, 5432, 6379, 2375, 8888, 9000' : '',
     trusted_ips_text: '',
+    cc_ignore_paths_text: '',
     admin_api_endpoint: '',
     admin_token: '',
     clear_admin_token: false,
@@ -604,17 +611,20 @@ function emptyAssetForm(servers: ServerView[], kind: BusinessKind = 'web_api'): 
   };
 }
 
-function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]): AssetFormState {
+export function formFromCandidate(c: BusinessDiscoveredCandidate, servers: ServerView[]): AssetFormState {
   const f = emptyAssetForm(servers, c.kind);
+  const detectedPort = c.detected_port || (c.kind === 'newapi' ? 3000 : 0);
   f.name = c.name || c.domains?.[0] || c.container_name || '新业务资产';
   f.sensitivity_group = c.suggested_group || KIND_META[c.kind].defaultGroup;
   f.server_id = c.server_id;
   f.domains_text = (c.domains || []).join(', ');
   f.site_url = c.inferred_site_url || '';
+  f.loopback_url =
+    c.inferred_loopback_url || (c.kind === 'newapi' ? buildDefaultNewAPILoopbackURL(detectedPort) : '');
   f.container_id = c.container_id || '';
   f.container_name = c.container_name || '';
   f.container_image = c.container_image || '';
-  f.container_port = c.detected_port || (c.kind === 'newapi' ? 3000 : 0);
+  f.container_port = detectedPort;
   f.service_name = c.service_name || '';
   f.reverse_proxy_type = c.inferred_proxy || 'auto';
   f.proxy_config_path = c.inferred_config_path || '';
@@ -690,6 +700,7 @@ export function formFromAsset(a: BusinessAssetView, servers: ServerView[]): Asse
   f.expected_public_ports_text = (a.expected_public_ports || []).join(', ');
   f.sensitive_ports_text = (a.sensitive_ports || []).join(', ');
   f.trusted_ips_text = (a.trusted_ips || []).join(', ');
+  f.cc_ignore_paths_text = (a.cc_ignore_paths || []).join(', ');
   f.admin_api_endpoint = a.admin_api_endpoint || '';
   f.has_admin_token = a.has_admin_token;
   f.admin_user_id = a.admin_user_id || 1;
@@ -739,6 +750,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
   const [policyDraft, setPolicyDraft] = useState<BusinessSettingsView | null>(null);
   const [policyTrustedText, setPolicyTrustedText] = useState('');
   const [policyCDNText, setPolicyCDNText] = useState('');
+  const [policyCCIgnoreText, setPolicyCCIgnoreText] = useState('');
   const [policyCTAllowedText, setPolicyCTAllowedText] = useState('');
   const [policyWebhookInput, setPolicyWebhookInput] = useState('');
   const [policyClearWebhook, setPolicyClearWebhook] = useState(false);
@@ -861,6 +873,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
     setPolicyDraft(settings);
     setPolicyTrustedText((settings.trusted_ips || []).join('\n'));
     setPolicyCDNText((settings.trusted_cdn_cidrs || []).join('\n'));
+    setPolicyCCIgnoreText((settings.cc_ignore_paths || []).join('\n'));
     setPolicyCTAllowedText((settings.ct_allowed_subdomains || []).join('\n'));
     setPolicyWebhookInput('');
     setPolicyClearWebhook(false);
@@ -1068,6 +1081,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         expected_public_ports: parseCSVPorts(form.expected_public_ports_text),
         sensitive_ports: parseCSVPorts(form.sensitive_ports_text),
         trusted_ips: parseCSVStrings(form.trusted_ips_text),
+        cc_ignore_paths: parseCSVStrings(form.cc_ignore_paths_text),
         admin_api_endpoint: form.admin_api_endpoint.trim() || undefined,
         admin_token: form.admin_token.trim() || undefined,
         clear_admin_token: form.clear_admin_token,
@@ -1173,6 +1187,7 @@ export const BusinessMonitor: React.FC<BusinessMonitorProps> = ({
         probe_max_qps: policyDraft.probe_max_qps,
         trusted_ips: parseCSVStrings(policyTrustedText),
         trusted_cdn_cidrs: parseCSVStrings(policyCDNText),
+        cc_ignore_paths: parseCSVStrings(policyCCIgnoreText),
         ct_monitor_enabled: Boolean(policyDraft.ct_monitor_enabled),
         ct_interval_hours: policyDraft.ct_interval_hours || 24,
         ct_allowed_subdomains: parseCSVStrings(policyCTAllowedText),
@@ -1639,6 +1654,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     }
     if (policyTrustedText !== (saved.trusted_ips || []).join('\n')) return true;
     if (policyCDNText !== (saved.trusted_cdn_cidrs || []).join('\n')) return true;
+    if (policyCCIgnoreText !== (saved.cc_ignore_paths || []).join('\n')) return true;
     if (policyCTAllowedText !== (saved.ct_allowed_subdomains || []).join('\n')) return true;
     const scalarKeys: (keyof BusinessSettingsView)[] = [
       'enabled',
@@ -1686,6 +1702,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
     overview?.settings,
     policyTrustedText,
     policyCDNText,
+    policyCCIgnoreText,
     policyCTAllowedText,
     policyWebhookInput,
     policyClearWebhook,
@@ -2037,7 +2054,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       </div>
                       <div className="biz-discovery-reasons">
                         {(cand.match_reasons || []).join(' · ')}
-                        {cand.inferred_site_url && ` · ${cand.inferred_site_url}`}
+                        {cand.inferred_site_url && ` · 外部站点 ${cand.inferred_site_url}`}
+                        {cand.inferred_loopback_url && ` · 回环 ${cand.inferred_loopback_url}`}
                       </div>
                     </div>
                     <div className="biz-discovery-actions">
@@ -4503,7 +4521,7 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                 />
               </div>
 
-              <div className="field" style={{ marginBottom: 0 }}>
+              <div className="field">
                 <label className="field-label">
                   <span>自定义额外 CDN 回源网段 CIDR</span>
                   <span className="field-hint">系统内置已含 Cloudflare 回源网段</span>
@@ -4514,6 +4532,20 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   value={policyCDNText}
                   onChange={(e) => setPolicyCDNText(e.target.value)}
                   placeholder={'例如阿里云 ESA / 腾讯云 EdgeOne 回源网段\n173.245.48.0/20'}
+                />
+              </div>
+
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label className="field-label">
+                  <span>忽略 CC 检测的大模型推理 API 路径前缀</span>
+                  <span className="field-hint">已内置 /v1、/v1beta、/v1alpha、/pg、/mj、/suno、/kling 等；每行或逗号分隔额外前缀</span>
+                </label>
+                <textarea
+                  className="textarea mono"
+                  rows={3}
+                  value={policyCCIgnoreText}
+                  onChange={(e) => setPolicyCCIgnoreText(e.target.value)}
+                  placeholder={'/custom-llm\n/deepseek'}
                 />
               </div>
             </div>
@@ -5032,14 +5064,39 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       type="button"
                       className={`biz-template-btn ${form.kind === k ? 'active' : ''}`}
                       onClick={() =>
-                        setForm((prev) => ({
-                          ...prev,
-                          kind: k,
-                          sensitivity_group: KIND_META[k].defaultGroup,
-                          health_path: k === 'newapi' ? '/api/status' : prev.health_path || '/',
-                          container_port: k === 'newapi' ? prev.container_port || 3000 : prev.container_port,
-                          tunnel_tech: k === 'tunnel_mesh' ? prev.tunnel_tech || 'frp' : prev.tunnel_tech,
-                        }))
+                        setForm((prev) => {
+                          const nextPort = k === 'newapi' ? prev.container_port || 3000 : prev.container_port;
+                          const matchedCand =
+                            k === 'newapi' && !prev.id
+                              ? (overview?.discoveries || []).find(
+                                  (d) => d.kind === 'newapi' && d.server_id === prev.server_id
+                                )
+                              : undefined;
+                          const effPort = matchedCand?.detected_port || nextPort;
+                          return {
+                            ...prev,
+                            kind: k,
+                            sensitivity_group: KIND_META[k].defaultGroup,
+                            health_path: k === 'newapi' ? '/api/status' : prev.health_path || '/',
+                            container_port: effPort,
+                            container_name: prev.container_name || matchedCand?.container_name || '',
+                            site_url: prev.site_url || matchedCand?.inferred_site_url || '',
+                            domains_text:
+                              prev.domains_text || (matchedCand?.domains || []).join(', '),
+                            loopback_url:
+                              prev.loopback_url ||
+                              matchedCand?.inferred_loopback_url ||
+                              (k === 'newapi' ? buildDefaultNewAPILoopbackURL(effPort) : ''),
+                            reverse_proxy_type:
+                              prev.reverse_proxy_type === 'auto' && matchedCand?.inferred_proxy
+                                ? matchedCand.inferred_proxy
+                                : prev.reverse_proxy_type,
+                            access_log_path: prev.access_log_path || matchedCand?.inferred_log_path || '',
+                            proxy_config_path:
+                              prev.proxy_config_path || matchedCand?.inferred_config_path || '',
+                            tunnel_tech: k === 'tunnel_mesh' ? prev.tunnel_tech || 'frp' : prev.tunnel_tech,
+                          };
+                        })
                       }
                     >
                       <strong>{KIND_META[k].shortLabel}</strong>
@@ -5086,7 +5143,45 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                     <select
                       className="select"
                       value={form.server_id}
-                      onChange={(e) => setForm({ ...form, server_id: e.target.value })}
+                      onChange={(e) => {
+                        const nextSrvId = e.target.value;
+                        setForm((prev) => {
+                          const matchedCand =
+                            prev.kind === 'newapi' && !prev.id
+                              ? (overview?.discoveries || []).find(
+                                  (d) => d.kind === 'newapi' && d.server_id === nextSrvId
+                                )
+                              : undefined;
+                          if (!matchedCand) {
+                            return { ...prev, server_id: nextSrvId };
+                          }
+                          const effPort = matchedCand.detected_port || prev.container_port || 3000;
+                          const isDefaultLoop =
+                            !prev.loopback_url ||
+                            /^http:\/\/127\.0\.0\.1:\d+(\/api\/status)?\/?$/i.test(prev.loopback_url.trim());
+                          return {
+                            ...prev,
+                            server_id: nextSrvId,
+                            name: prev.name || matchedCand.name || '',
+                            container_name: prev.container_name || matchedCand.container_name || '',
+                            container_port: effPort,
+                            site_url: prev.site_url || matchedCand.inferred_site_url || '',
+                            domains_text:
+                              prev.domains_text || (matchedCand.domains || []).join(', '),
+                            loopback_url:
+                              isDefaultLoop && matchedCand.inferred_loopback_url
+                                ? matchedCand.inferred_loopback_url
+                                : prev.loopback_url || buildDefaultNewAPILoopbackURL(effPort),
+                            reverse_proxy_type:
+                              prev.reverse_proxy_type === 'auto' && matchedCand.inferred_proxy
+                                ? matchedCand.inferred_proxy
+                                : prev.reverse_proxy_type,
+                            access_log_path: prev.access_log_path || matchedCand.inferred_log_path || '',
+                            proxy_config_path:
+                              prev.proxy_config_path || matchedCand.inferred_config_path || '',
+                          };
+                        });
+                      }}
                     >
                       <option value="">不绑定特定主机（纯外部/退役资产）</option>
                       {servers.map((s) => (
@@ -5140,7 +5235,11 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       <div className="field">
                         <label className="field-label">
                           <span>同机本地回环 URL</span>
-                          <span className="field-hint">双视角故障域定位</span>
+                          <span className="field-hint">
+                            {form.kind === 'newapi'
+                              ? '自动补齐 /api/status · 留空将自动回填'
+                              : '双视角故障域定位'}
+                          </span>
                         </label>
                         <input
                           className="input mono"
@@ -5203,6 +5302,22 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           placeholder="/api/auth/login, /admin"
                         />
                       </div>
+                      {form.kind === 'web_api' && (
+                        <div className="field" style={{ gridColumn: '1 / -1' }}>
+                          <label className="field-label">
+                            <span>忽略 CC 的推理 API 路径前缀（可选）</span>
+                            <span className="field-hint">
+                              逗号分隔 · 已内置 /v1、/v1beta、/v1alpha 等大模型推理路径
+                            </span>
+                          </label>
+                          <input
+                            className="input mono"
+                            value={form.cc_ignore_paths_text}
+                            onChange={(e) => setForm({ ...form, cc_ignore_paths_text: e.target.value })}
+                            placeholder="/custom-llm, /deepseek"
+                          />
+                        </div>
+                      )}
                     </div>
                     <div className="na-check-list" style={{ marginTop: 12 }}>
                       <label className="biz-modal-check-row">
@@ -5292,13 +5407,31 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                       </div>
                       <div className="field">
                         <label className="field-label">
-                          <span>容器内部端口</span>
+                          <span>宿主机映射 / 容器端口</span>
                         </label>
                         <input
                           type="number"
                           className="input mono"
                           value={form.container_port}
-                          onChange={(e) => setForm({ ...form, container_port: Number(e.target.value) })}
+                          onChange={(e) => {
+                            const nextPort = Number(e.target.value);
+                            setForm((prev) => {
+                              const syncLoop =
+                                nextPort > 0 &&
+                                nextPort <= 65535 &&
+                                (!prev.loopback_url.trim() ||
+                                  /^http:\/\/127\.0\.0\.1:\d+(\/api\/status)?\/?$/i.test(
+                                    prev.loopback_url.trim()
+                                  ));
+                              return {
+                                ...prev,
+                                container_port: nextPort,
+                                loopback_url: syncLoop
+                                  ? buildDefaultNewAPILoopbackURL(nextPort)
+                                  : prev.loopback_url,
+                              };
+                            });
+                          }}
                         />
                       </div>
                       <div className="field">
@@ -5339,6 +5472,20 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                           className="input mono"
                           value={form.admin_user_id}
                           onChange={(e) => setForm({ ...form, admin_user_id: Number(e.target.value) })}
+                        />
+                      </div>
+                      <div className="field" style={{ gridColumn: '1 / -1' }}>
+                        <label className="field-label">
+                          <span>自定义忽略 CC 的推理 API 路径前缀（可选）</span>
+                          <span className="field-hint">
+                            逗号分隔 · 已内置 /v1、/v1beta、/v1alpha、/pg、/mj、/suno、/kling 等
+                          </span>
+                        </label>
+                        <input
+                          className="input mono"
+                          value={form.cc_ignore_paths_text}
+                          onChange={(e) => setForm({ ...form, cc_ignore_paths_text: e.target.value })}
+                          placeholder="/custom-llm, /deepseek"
                         />
                       </div>
                     </div>

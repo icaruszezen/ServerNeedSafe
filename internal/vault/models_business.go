@@ -193,6 +193,7 @@ type BusinessAsset struct {
 	ExpectedPublicPorts []int    `json:"expected_public_ports,omitempty"`
 	SensitivePorts      []int    `json:"sensitive_ports,omitempty"`
 	TrustedIPs          []string `json:"trusted_ips,omitempty"`
+	CCIgnorePaths       []string `json:"cc_ignore_paths,omitempty"` // per-asset extra path prefixes ignored by CC detection
 
 	// NewAPI Specialist Fields (preserved 100% for kind == "newapi")
 	AdminAPIEndpoint string `json:"admin_api_endpoint,omitempty"`
@@ -254,6 +255,7 @@ type BusinessAssetView struct {
 	ExpectedPublicPorts    []int                    `json:"expected_public_ports"`
 	SensitivePorts         []int                    `json:"sensitive_ports"`
 	TrustedIPs             []string                 `json:"trusted_ips"`
+	CCIgnorePaths          []string                 `json:"cc_ignore_paths"`
 	AdminAPIEndpoint       string                   `json:"admin_api_endpoint,omitempty"`
 	HasAdminToken          bool                     `json:"has_admin_token"`
 	AdminUserID            int                      `json:"admin_user_id"`
@@ -284,6 +286,7 @@ type BusinessSettings struct {
 	ProbeMaxQPS                 int      `json:"probe_max_qps"`                      // 1..20, default 4
 	TrustedIPs                  []string `json:"trusted_ips"`
 	TrustedCDNCIDRs             []string `json:"trusted_cdn_cidrs,omitempty"`
+	CCIgnorePaths               []string `json:"cc_ignore_paths,omitempty"` // global extra LLM/business API prefixes excluded from CC detection
 	// CT Log Monitoring (Optional, disabled by default)
 	CTMonitorEnabled    bool     `json:"ct_monitor_enabled,omitempty"`
 	CTIntervalHours     int      `json:"ct_interval_hours,omitempty"` // 6..168, default 24
@@ -642,6 +645,7 @@ type BusinessSettingsView struct {
 	ProbeMaxQPS                 int                        `json:"probe_max_qps"`
 	TrustedIPs                  []string                   `json:"trusted_ips"`
 	TrustedCDNCIDRs             []string                   `json:"trusted_cdn_cidrs"`
+	CCIgnorePaths               []string                   `json:"cc_ignore_paths"`
 	CTMonitorEnabled            bool                       `json:"ct_monitor_enabled"`
 	CTIntervalHours             int                        `json:"ct_interval_hours"`
 	CTAllowedSubdomains         []string                   `json:"ct_allowed_subdomains"`
@@ -674,10 +678,11 @@ type BusinessDiscoveredCandidate struct {
 	ContainerState     string                   `json:"container_state,omitempty"`
 	ContainerStatus    string                   `json:"container_status,omitempty"`
 	ServiceName        string                   `json:"service_name,omitempty"`
-	DetectedPort       int                      `json:"detected_port,omitempty"`
-	Domains            []string                 `json:"domains,omitempty"`
-	InferredSiteURL    string                   `json:"inferred_site_url,omitempty"`
-	InferredProxy      string                   `json:"inferred_proxy,omitempty"`
+	DetectedPort        int                      `json:"detected_port,omitempty"`
+	Domains             []string                 `json:"domains,omitempty"`
+	InferredSiteURL     string                   `json:"inferred_site_url,omitempty"`
+	InferredLoopbackURL string                   `json:"inferred_loopback_url,omitempty"`
+	InferredProxy       string                   `json:"inferred_proxy,omitempty"`
 	InferredLogPath    string                   `json:"inferred_log_path,omitempty"`
 	InferredConfigPath string                   `json:"inferred_config_path,omitempty"`
 	InferredWebRoot    string                   `json:"inferred_web_root,omitempty"`
@@ -1741,6 +1746,7 @@ func DefaultBusinessSettings() BusinessSettings {
 		ProbeMaxQPS:                 4,
 		TrustedIPs:                  []string{},
 		TrustedCDNCIDRs:             []string{},
+		CCIgnorePaths:               []string{},
 		CTMonitorEnabled:            false,
 		CTIntervalHours:             24,
 		CTAllowedSubdomains:         []string{},
@@ -1873,6 +1879,7 @@ func NormalizeBusinessSettings(in BusinessSettings) BusinessSettings {
 	out.CustomWebhookURL = strings.TrimSpace(out.CustomWebhookURL)
 	out.TrustedIPs = sanitizeTrustedIPList(out.TrustedIPs)
 	out.TrustedCDNCIDRs = sanitizeTrustedIPList(out.TrustedCDNCIDRs)
+	out.CCIgnorePaths = SanitizeURLPathPrefixList(out.CCIgnorePaths)
 	if out.CTIntervalHours <= 0 {
 		out.CTIntervalHours = 24
 	} else if out.CTIntervalHours < 6 {
@@ -1986,6 +1993,9 @@ func NormalizeBusinessAsset(in BusinessAsset) BusinessAsset {
 		out.HealthPath = "/api/status"
 	}
 	out.LoopbackURL = strings.TrimSpace(out.LoopbackURL)
+	if out.Kind == BusinessKindNewAPI && out.LoopbackURL != "" {
+		out.LoopbackURL = NormalizeNewAPILoopbackURL(out.LoopbackURL, out.ContainerPort)
+	}
 	out.OriginIP = strings.TrimSpace(out.OriginIP)
 	out.CDNProvider = strings.ToLower(strings.TrimSpace(out.CDNProvider))
 	if (out.CDNProvider == "" || out.CDNProvider == "none") && out.BehindCDN {
@@ -2071,6 +2081,7 @@ func NormalizeBusinessAsset(in BusinessAsset) BusinessAsset {
 		out.SensitivePorts = DefaultNewAPISensitivePorts()
 	}
 	out.TrustedIPs = sanitizeTrustedIPList(out.TrustedIPs)
+	out.CCIgnorePaths = SanitizeURLPathPrefixList(out.CCIgnorePaths)
 	if len(out.CustomHeaders) > 0 {
 		cleanH := make(map[string]string, len(out.CustomHeaders))
 		for k, v := range out.CustomHeaders {
@@ -2176,6 +2187,7 @@ func (a BusinessAsset) ToView() BusinessAssetView {
 		ExpectedPublicPorts:    nonNilInts(n.ExpectedPublicPorts),
 		SensitivePorts:         nonNilInts(n.SensitivePorts),
 		TrustedIPs:             nonNilStrings(n.TrustedIPs),
+		CCIgnorePaths:          nonNilStrings(n.CCIgnorePaths),
 		AdminAPIEndpoint:       n.AdminAPIEndpoint,
 		HasAdminToken:          n.AdminToken != "",
 		AdminUserID:            n.AdminUserID,
@@ -2214,6 +2226,7 @@ func (s BusinessSettings) ToView() BusinessSettingsView {
 		ProbeMaxQPS:                 n.ProbeMaxQPS,
 		TrustedIPs:                  nonNilStrings(n.TrustedIPs),
 		TrustedCDNCIDRs:             nonNilStrings(n.TrustedCDNCIDRs),
+		CCIgnorePaths:               nonNilStrings(n.CCIgnorePaths),
 		CTMonitorEnabled:            n.CTMonitorEnabled,
 		CTIntervalHours:             n.CTIntervalHours,
 		CTAllowedSubdomains:         nonNilStrings(n.CTAllowedSubdomains),
@@ -2263,6 +2276,7 @@ func (a BusinessAsset) ToLegacyNewAPIInstance(globalProxy string) NewAPIInstance
 		AccessLogPath:    a.AccessLogPath,
 		SensitivePorts:   slices.Clone(a.SensitivePorts),
 		TrustedIPs:       slices.Clone(a.TrustedIPs),
+		CCIgnorePaths:    slices.Clone(a.CCIgnorePaths),
 		AdminAPIEndpoint: a.AdminAPIEndpoint,
 		AdminToken:       a.AdminToken,
 		AdminUserID:      a.AdminUserID,
@@ -2298,6 +2312,7 @@ func BusinessAssetFromLegacyNewAPI(inst NewAPIInstance) BusinessAsset {
 		AccessLogPath:    inst.AccessLogPath,
 		SensitivePorts:   slices.Clone(inst.SensitivePorts),
 		TrustedIPs:       slices.Clone(inst.TrustedIPs),
+		CCIgnorePaths:    slices.Clone(inst.CCIgnorePaths),
 		AdminAPIEndpoint: inst.AdminAPIEndpoint,
 		AdminToken:       inst.AdminToken,
 		AdminUserID:      inst.AdminUserID,
@@ -2628,6 +2643,7 @@ func cloneBusinessAsset(a BusinessAsset) BusinessAsset {
 	cp.ExpectedPublicPorts = slices.Clone(a.ExpectedPublicPorts)
 	cp.SensitivePorts = slices.Clone(a.SensitivePorts)
 	cp.TrustedIPs = slices.Clone(a.TrustedIPs)
+	cp.CCIgnorePaths = slices.Clone(a.CCIgnorePaths)
 	cp.RetiredTargets = slices.Clone(a.RetiredTargets)
 	return cp
 }
@@ -2751,6 +2767,7 @@ func cloneBusinessSettings(in BusinessSettings) BusinessSettings {
 	cp := in
 	cp.TrustedIPs = slices.Clone(in.TrustedIPs)
 	cp.TrustedCDNCIDRs = slices.Clone(in.TrustedCDNCIDRs)
+	cp.CCIgnorePaths = slices.Clone(in.CCIgnorePaths)
 	cp.CTAllowedSubdomains = slices.Clone(in.CTAllowedSubdomains)
 	cp.BackupTargets = cloneBusinessBackupTargets(in.BackupTargets)
 	cp.Rules = slices.Clone(in.Rules)

@@ -33,6 +33,7 @@ type BusinessSettingsUpdateInput struct {
 	ProbeMaxQPS                 *int                        `json:"probe_max_qps,omitempty"`
 	TrustedIPs                  *[]string                   `json:"trusted_ips,omitempty"`
 	TrustedCDNCIDRs             *[]string                   `json:"trusted_cdn_cidrs,omitempty"`
+	CCIgnorePaths               *[]string                   `json:"cc_ignore_paths,omitempty"`
 	CTMonitorEnabled            *bool                       `json:"ct_monitor_enabled,omitempty"`
 	CTIntervalHours             *int                        `json:"ct_interval_hours,omitempty"`
 	CTAllowedSubdomains         *[]string                   `json:"ct_allowed_subdomains,omitempty"`
@@ -93,6 +94,7 @@ type BusinessAssetMutationInput struct {
 	ExpectedPublicPorts    []int                    `json:"expected_public_ports,omitempty"`
 	SensitivePorts         []int                    `json:"sensitive_ports,omitempty"`
 	TrustedIPs             []string                 `json:"trusted_ips,omitempty"`
+	CCIgnorePaths          []string                 `json:"cc_ignore_paths,omitempty"`
 	AdminAPIEndpoint       string                   `json:"admin_api_endpoint,omitempty"`
 	AdminToken             *string                  `json:"admin_token,omitempty"`
 	ClearAdminToken        bool                     `json:"clear_admin_token,omitempty"`
@@ -229,6 +231,9 @@ func (s *Store) UpdateBusinessSettings(in BusinessSettingsUpdateInput, clientIP 
 				validated = append(validated, canon)
 			}
 			cur.TrustedCDNCIDRs = validated
+		}
+		if in.CCIgnorePaths != nil {
+			cur.CCIgnorePaths = SanitizeURLPathPrefixList(*in.CCIgnorePaths)
 		}
 		if in.CTMonitorEnabled != nil {
 			cur.CTMonitorEnabled = *in.CTMonitorEnabled
@@ -584,6 +589,7 @@ func (s *Store) UpsertBusinessAsset(in BusinessAssetMutationInput, clientIP stri
 		item.ExpectedPublicPorts = in.ExpectedPublicPorts
 		item.SensitivePorts = in.SensitivePorts
 		item.TrustedIPs = validatedIPs
+		item.CCIgnorePaths = SanitizeURLPathPrefixList(in.CCIgnorePaths)
 		item.AdminAPIEndpoint = in.AdminAPIEndpoint
 		if in.ClearAdminToken {
 			item.AdminToken = ""
@@ -1026,7 +1032,7 @@ func (s *Store) SetBusinessDiscoveries(candidates []BusinessDiscoveredCandidate,
 	}
 
 	filtered := make([]BusinessDiscoveredCandidate, 0, len(candidates))
-	seen := make(map[string]bool, len(candidates))
+	seenIdx := make(map[string]int, len(candidates))
 	for _, c := range candidates {
 		if c.Key == "" {
 			ident := c.ContainerName
@@ -1046,11 +1052,54 @@ func (s *Store) SetBusinessDiscoveries(candidates []BusinessDiscoveredCandidate,
 		if c.Kind == BusinessKindNewAPI && c.ContainerName != "" {
 			legacyKey = strings.ToLower(NewAPIDiscoveryKey(c.ServerID, c.ContainerName))
 		}
-		if seen[lk] || ignoredKeys[lk] || (legacyKey != "" && ignoredKeys[legacyKey]) || isAlreadyMonitored(c) {
+		if ignoredKeys[lk] || (legacyKey != "" && ignoredKeys[legacyKey]) || isAlreadyMonitored(c) {
 			continue
 		}
-		seen[lk] = true
+		if existingIdx, exists := seenIdx[lk]; exists {
+			mergeBusinessDiscoveryCandidate(&filtered[existingIdx], c)
+			continue
+		}
+		seenIdx[lk] = len(filtered)
 		filtered = append(filtered, cloneBusinessDiscovery(c))
+	}
+
+	// Suppress duplicate web_api candidates whose domain/site URL is already owned by a discovered same-host NewAPI candidate.
+	newapiOwnedHosts := make(map[string]bool)
+	for _, c := range filtered {
+		if c.Kind != BusinessKindNewAPI {
+			continue
+		}
+		for _, d := range c.Domains {
+			if clean := strings.ToLower(strings.TrimSpace(d)); clean != "" {
+				newapiOwnedHosts[c.ServerID+"|"+clean] = true
+			}
+		}
+		if c.InferredSiteURL != "" {
+			newapiOwnedHosts[c.ServerID+"|url:"+strings.ToLower(strings.TrimRight(strings.TrimSpace(c.InferredSiteURL), "/"))] = true
+		}
+	}
+	if len(newapiOwnedHosts) > 0 {
+		filtered = slices.DeleteFunc(filtered, func(c BusinessDiscoveredCandidate) bool {
+			if c.Kind != BusinessKindWebAPI {
+				return false
+			}
+			if c.InferredSiteURL != "" && newapiOwnedHosts[c.ServerID+"|url:"+strings.ToLower(strings.TrimRight(strings.TrimSpace(c.InferredSiteURL), "/"))] {
+				return true
+			}
+			if len(c.Domains) > 0 {
+				allOwned := true
+				for _, d := range c.Domains {
+					if !newapiOwnedHosts[c.ServerID+"|"+strings.ToLower(strings.TrimSpace(d))] {
+						allOwned = false
+						break
+					}
+				}
+				if allOwned {
+					return true
+				}
+			}
+			return false
+		})
 	}
 
 	sort.Slice(filtered, func(i, j int) bool {
@@ -1075,6 +1124,218 @@ func (s *Store) SetBusinessDiscoveries(candidates []BusinessDiscoveredCandidate,
 	s.dirtyBusiness = true
 	s.rtMu.Unlock()
 	s.triggerFlush()
+}
+
+// mergeBusinessDiscoveryCandidate merges richer active-discovery metadata into an existing candidate
+// (e.g., upgrading a barebones passive monitor snapshot candidate with inferred SiteURL, LoopbackURL,
+// mapped host port, reverse-proxy config, and access log path).
+func mergeBusinessDiscoveryCandidate(dst *BusinessDiscoveredCandidate, src BusinessDiscoveredCandidate) {
+	if dst == nil {
+		return
+	}
+	if dst.ContainerID == "" && src.ContainerID != "" {
+		dst.ContainerID = src.ContainerID
+	}
+	if dst.ContainerImage == "" && src.ContainerImage != "" {
+		dst.ContainerImage = src.ContainerImage
+	}
+	if src.ContainerState != "" {
+		dst.ContainerState = src.ContainerState
+	}
+	if src.ContainerStatus != "" {
+		dst.ContainerStatus = src.ContainerStatus
+	}
+	if dst.ServiceName == "" && src.ServiceName != "" {
+		dst.ServiceName = src.ServiceName
+	}
+	// Prefer a richer/active detected port over passive fallback 3000 (or 0).
+	if src.DetectedPort > 0 && (dst.DetectedPort <= 0 || src.InferredLoopbackURL != "" || src.InferredSiteURL != "" || src.DetectedPort != 3000) {
+		dst.DetectedPort = src.DetectedPort
+	}
+	for _, d := range src.Domains {
+		clean := strings.ToLower(strings.TrimSpace(d))
+		if clean != "" && !slices.ContainsFunc(dst.Domains, func(ex string) bool { return strings.EqualFold(ex, clean) }) {
+			dst.Domains = append(dst.Domains, clean)
+		}
+	}
+	if src.InferredSiteURL != "" && (dst.InferredSiteURL == "" || strings.HasPrefix(strings.ToLower(src.InferredSiteURL), "https://")) {
+		dst.InferredSiteURL = src.InferredSiteURL
+	}
+	if src.InferredLoopbackURL != "" {
+		// Upgrade bare/default loopback URL with active probed/mapped loopback URL
+		if dst.InferredLoopbackURL == "" || src.InferredLoopbackURL != dst.InferredLoopbackURL {
+			dst.InferredLoopbackURL = src.InferredLoopbackURL
+		}
+	}
+	if src.InferredProxy != "" && (dst.InferredProxy == "" || dst.InferredProxy == "auto") {
+		dst.InferredProxy = src.InferredProxy
+	}
+	if src.InferredLogPath != "" && dst.InferredLogPath == "" {
+		dst.InferredLogPath = src.InferredLogPath
+	}
+	if src.InferredConfigPath != "" && dst.InferredConfigPath == "" {
+		dst.InferredConfigPath = src.InferredConfigPath
+	}
+	if src.InferredWebRoot != "" && dst.InferredWebRoot == "" {
+		dst.InferredWebRoot = src.InferredWebRoot
+	}
+	if src.TunnelTech != "" && dst.TunnelTech == "" {
+		dst.TunnelTech = src.TunnelTech
+	}
+	for _, p := range src.SensitivePorts {
+		if p > 0 && p <= 65535 && !slices.Contains(dst.SensitivePorts, p) {
+			dst.SensitivePorts = append(dst.SensitivePorts, p)
+		}
+	}
+	if src.Confidence == "high" {
+		dst.Confidence = "high"
+	}
+	for _, r := range src.MatchReasons {
+		r = strings.TrimSpace(r)
+		if r != "" && !slices.Contains(dst.MatchReasons, r) {
+			dst.MatchReasons = append(dst.MatchReasons, r)
+		}
+	}
+	if src.APIStatusVersion != "" && dst.APIStatusVersion == "" {
+		dst.APIStatusVersion = src.APIStatusVersion
+	}
+	if src.SystemName != "" && dst.SystemName == "" {
+		dst.SystemName = src.SystemName
+	}
+	if src.DiscoveredAt.After(dst.DiscoveredAt) {
+		dst.DiscoveredAt = src.DiscoveredAt
+	}
+}
+
+// NewAPIAssetAutoFillPatch holds auto-discovered network & reverse-proxy fields that can be
+// silently backfilled into empty settings fields of an existing NewAPI asset.
+type NewAPIAssetAutoFillPatch struct {
+	SiteURL          string
+	Domains          []string
+	LoopbackURL      string
+	ContainerPort    int
+	ReverseProxyType string
+	ProxyConfigPath  string
+	AccessLogPath    string
+}
+
+// BackfillNewAPIAssetAutoFields silently fills ONLY empty fields of an already-monitored NewAPI asset
+// using verified discovery/inspection results, never overwriting operator-configured values.
+func (s *Store) BackfillNewAPIAssetAutoFields(assetID string, patch NewAPIAssetAutoFillPatch) (bool, BusinessAsset) {
+	assetID = strings.TrimSpace(assetID)
+	if assetID == "" || s == nil || !s.IsReady() {
+		return false, BusinessAsset{}
+	}
+	patch.SiteURL = strings.TrimRight(strings.TrimSpace(patch.SiteURL), "/")
+	if patch.SiteURL != "" {
+		if err := ValidateNewAPISiteURL(patch.SiteURL); err != nil {
+			patch.SiteURL = ""
+		}
+	}
+	patch.LoopbackURL = strings.TrimSpace(patch.LoopbackURL)
+	if patch.LoopbackURL != "" {
+		if err := ValidateNewAPISiteURL(patch.LoopbackURL); err != nil {
+			patch.LoopbackURL = ""
+		} else {
+			patch.LoopbackURL = NormalizeNewAPILoopbackURL(patch.LoopbackURL, patch.ContainerPort)
+		}
+	}
+	patch.ReverseProxyType = strings.ToLower(strings.TrimSpace(patch.ReverseProxyType))
+	switch patch.ReverseProxyType {
+	case "nginx", "caddy", "traefik", "1panel", "bt":
+	default:
+		patch.ReverseProxyType = ""
+	}
+	patch.ProxyConfigPath = strings.TrimSpace(patch.ProxyConfigPath)
+	patch.AccessLogPath = strings.TrimSpace(patch.AccessLogPath)
+
+	applyPatch := func(a *BusinessAsset) bool {
+		if a == nil || a.Kind != BusinessKindNewAPI {
+			return false
+		}
+		changed := false
+		if a.SiteURL == "" && patch.SiteURL != "" {
+			a.SiteURL = patch.SiteURL
+			changed = true
+		}
+		if len(a.Domains) == 0 && len(patch.Domains) > 0 {
+			a.Domains = dedupeCleanLowerStrings(patch.Domains)
+			if len(a.Domains) > 0 {
+				changed = true
+			}
+		}
+		if a.LoopbackURL == "" && patch.LoopbackURL != "" {
+			a.LoopbackURL = patch.LoopbackURL
+			changed = true
+			if patch.ContainerPort > 0 && patch.ContainerPort <= 65535 && (a.ContainerPort <= 0 || a.ContainerPort == 3000) && patch.ContainerPort != a.ContainerPort {
+				a.ContainerPort = patch.ContainerPort
+				if !slices.Contains(a.SensitivePorts, patch.ContainerPort) {
+					a.SensitivePorts = append([]int{patch.ContainerPort}, a.SensitivePorts...)
+				}
+			}
+		}
+		if (a.ReverseProxyType == "" || a.ReverseProxyType == "auto") && patch.ReverseProxyType != "" {
+			a.ReverseProxyType = patch.ReverseProxyType
+			changed = true
+		}
+		if a.ProxyConfigPath == "" && patch.ProxyConfigPath != "" {
+			a.ProxyConfigPath = patch.ProxyConfigPath
+			changed = true
+		}
+		if a.AccessLogPath == "" && patch.AccessLogPath != "" {
+			a.AccessLogPath = patch.AccessLogPath
+			changed = true
+		}
+		return changed
+	}
+
+	// Fast read check to avoid re-encrypting secrets.enc when nothing needs backfilling.
+	cfg, err := s.GetBusinessSettings()
+	if err != nil {
+		return false, BusinessAsset{}
+	}
+	needsWrite := false
+	var current BusinessAsset
+	for _, a := range cfg.Assets {
+		if a.ID == assetID {
+			cp := cloneBusinessAsset(a)
+			current = cp
+			needsWrite = applyPatch(&cp)
+			break
+		}
+	}
+	if !needsWrite {
+		return false, current
+	}
+
+	var updated BusinessAsset
+	wrote := false
+	_ = s.mutateSecrets(func(sec *SecretsState) error {
+		cur := NormalizeBusinessSettings(sec.BusinessSettings)
+		for i := range cur.Assets {
+			if cur.Assets[i].ID == assetID {
+				cp := cloneBusinessAsset(cur.Assets[i])
+				if !applyPatch(&cp) {
+					updated = cur.Assets[i]
+					return nil
+				}
+				cp.UpdatedAt = time.Now().UTC()
+				cp = NormalizeBusinessAsset(cp)
+				cur.Assets[i] = cp
+				sec.BusinessSettings = NormalizeBusinessSettings(cur)
+				updated = cloneBusinessAsset(cp)
+				wrote = true
+				return nil
+			}
+		}
+		return nil
+	})
+	if wrote {
+		s.RecordAudit("business.asset.autofill", updated.Name,
+			fmt.Sprintf("自动静默回填 NewAPI 资产配置 (%s · 站点=%s · 回环=%s)", updated.ID, updated.SiteURL, updated.LoopbackURL),
+			"system", true)
+	}
+	return wrote, updated
 }
 
 // RecordBusinessAssetSweep persists one business asset snapshot, time-series point, log cursor,

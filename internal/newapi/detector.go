@@ -45,8 +45,21 @@ var (
 		"/.env", "/.git", "/wp-admin", "/wp-login", "/wp-content", "/xmlrpc.php",
 		"/phpmyadmin", "/pma", "/adminer", "/actuator", "/boaform", "/cgi-bin/",
 		"/etc/passwd", "../", "%2e%2e", "/.aws/", "/.ssh/", "/shell.php", "/eval-stdin",
-		"/vendor/phpunit", "/solr/", "/manager/html", "/console", "/debug/pprof",
+		"/vendor/phpunit", "/solr/", "/manager/html", "/debug/pprof",
 		"/graphql", "/.ds_store", "/backup.sql", "/config.php", "/info.php",
+	}
+	defaultLLMInferencePrefixes = []string{
+		"/v1", "/v1beta", "/v1alpha", "/v2",
+		"/pg",
+		"/mj", "/mj-fast", "/mj-turbo", "/mj-relax",
+		"/suno", "/kling", "/hf",
+		"/openai", "/anthropic", "/gemini", "/claude", "/cohere", "/rerank",
+		"/api/v1",
+	}
+	staticAssetExtensions = []string{
+		".js", ".mjs", ".css", ".map",
+		".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif",
+		".woff", ".woff2", ".ttf", ".eot", ".otf",
 	}
 	vulnPayloadMarkers = []string{
 		"union select", "union%20select", "or 1=1", "or%201=1", "<script", "%3cscript",
@@ -68,6 +81,59 @@ var (
 		"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 	})
 )
+
+// IsLLMInferencePath reports whether cleanPath targets a built-in LLM inference/relay API
+// prefix (such as /v1/*, /v1beta/*, /v1alpha/*, /pg/*, /mj/*) or an operator-configured
+// CC-ignored API path prefix.
+func IsLLMInferencePath(cleanPath string, extraLists ...[]string) bool {
+	p := strings.ToLower(strings.TrimSpace(stripQuery(cleanPath)))
+	if p == "" {
+		return false
+	}
+	for _, pfx := range defaultLLMInferencePrefixes {
+		if matchesPathSegmentPrefix(p, pfx) {
+			return true
+		}
+	}
+	for _, list := range extraLists {
+		for _, raw := range list {
+			pfx := strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/"))
+			if pfx == "" || pfx == "/" {
+				continue
+			}
+			if !strings.HasPrefix(pfx, "/") {
+				pfx = "/" + pfx
+			}
+			if matchesPathSegmentPrefix(p, pfx) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsStaticAssetPath reports whether cleanPath points to static frontend bundles, fonts, or images
+// that should not inflate single-IP CC counters or 404 vulnerability-scan heuristics.
+func IsStaticAssetPath(cleanPath string) bool {
+	p := strings.ToLower(strings.TrimSpace(stripQuery(cleanPath)))
+	if p == "" {
+		return false
+	}
+	if strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/static/") ||
+		strings.HasPrefix(p, "/favicon") || p == "/robots.txt" || p == "/manifest.json" || p == "/sw.js" {
+		return true
+	}
+	for _, ext := range staticAssetExtensions {
+		if strings.HasSuffix(p, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPathSegmentPrefix(lowerPath, lowerPrefix string) bool {
+	return lowerPath == lowerPrefix || strings.HasPrefix(lowerPath, lowerPrefix+"/")
+}
 
 func parseCIDRList(list []string) []netip.Prefix {
 	out := make([]netip.Prefix, 0, len(list))
@@ -276,9 +342,13 @@ func parseDockerLogLine(line string) (parsedHTTPRequest, bool) {
 			RawLine:    trimmed,
 		}, true
 	}
-	// Also capture explicit NewAPI auth/token error log entries even if Gin access log formatting differs
+	// Also capture explicit NewAPI client auth/token error log entries even if Gin access log formatting differs.
+	// Skip upstream provider/channel errors (which frequently contain "unauthorized") to avoid fabricating client attacks.
 	lower := strings.ToLower(trimmed)
-	if strings.Contains(lower, "invalid token") || strings.Contains(lower, "unauthorized") {
+	isUpstreamErr := strings.Contains(lower, "upstream") || strings.Contains(lower, "channel") ||
+		strings.Contains(lower, "relay") || strings.Contains(lower, "provider") ||
+		strings.Contains(lower, "openai") || strings.Contains(lower, "anthropic") || strings.Contains(lower, "gemini")
+	if !isUpstreamErr && (strings.Contains(lower, "invalid token") || strings.Contains(lower, "无效的令牌") || strings.Contains(lower, "invalid api key")) {
 		ip := ""
 		if m := ipv4ExtractRe.FindString(trimmed); m != "" {
 			ip = normalizeClientIP(m)
@@ -432,6 +502,7 @@ func EvaluateInspection(
 		ruleByKind[r.Kind] = r
 	}
 	wl := newIPWhitelist(settings.TrustedIPs, inst.TrustedIPs)
+	cdnWL := newIPWhitelist(settings.TrustedCDNCIDRs)
 
 	snap := &vault.NewAPIInstanceSnapshot{
 		InstanceID:         inst.ID,
@@ -780,20 +851,27 @@ func EvaluateInspection(
 		cleanPath := stripQuery(r.Path)
 		lowerPath := strings.ToLower(cleanPath)
 		lowerFull := strings.ToLower(r.Path)
+		isLLMPath := IsLLMInferencePath(cleanPath, settings.CCIgnorePaths, inst.CCIgnorePaths)
+		isStaticPath := IsStaticAssetPath(cleanPath)
+		isVulnSig := containsAny(lowerPath, vulnScanPathMarkers) || containsAny(lowerFull, vulnPayloadMarkers)
 
-		if r.ClientIP != "" {
+		// Exclude LLM inference APIs (/v1/*, /v1beta/*, custom prefixes), static frontend assets,
+		// and reverse-proxy/Docker/CDN origin aggregation IPs from single-IP CC spike counting.
+		if r.ClientIP != "" && !isLLMPath && !isStaticPath && !IsPrivateOrCDNIP(r.ClientIP) && !cdnWL.Contains(r.ClientIP) {
 			perIPTotal[r.ClientIP]++
 			if _, exists := perIPSample[r.ClientIP]; !exists {
 				perIPSample[r.ClientIP] = RedactLogEvidence(r.RawLine)
 			}
 		}
 
-		if r.StatusCode == 429 {
+		// Routine LLM inference 429 rate-limits and upstream LLM channel 5xx passthrough are NOT CC/DoS attacks;
+		// still keep them reflected in snap.Window429 / snap.Window5xx for observability charts.
+		if r.StatusCode == 429 && !isLLMPath && !isStaticPath {
 			recordBucket(b429, r, cleanPath)
 			tr := getTracker(r.ClientIP)
 			tr.stat.RateLimited429++
 		}
-		if r.StatusCode >= 500 {
+		if r.StatusCode >= 500 && !isLLMPath {
 			recordBucket(b5xx, r, cleanPath)
 		}
 
@@ -813,9 +891,9 @@ func EvaluateInspection(
 			continue
 		}
 
-		// 1b. API Key / Token Brute-force
-		if (strings.HasPrefix(lowerPath, "/v1/") || strings.HasPrefix(lowerPath, "/pg/") || strings.HasPrefix(lowerPath, "/mj/")) &&
-			(r.StatusCode == 401 || r.StatusCode == 403) {
+		// 1b. API Key / Token Brute-force (401 invalid credentials only across /v1*, /v1beta*, etc.;
+		// HTTP 403 on LLM endpoints is often valid-key quota/model-permission/region restriction, not brute-force).
+		if isLLMPath && r.StatusCode == 401 && !isVulnSig {
 			recordBucket(bAPIKey, r, cleanPath)
 			snap.WindowAPIKeyFail++
 			snap.WindowAttackHits++
@@ -828,18 +906,16 @@ func EvaluateInspection(
 			continue
 		}
 
-		// 1c. Redemption Code Brute-force
-		if strings.HasPrefix(lowerPath, "/api/user/topup") && (r.StatusCode >= 400 || r.Method == "POST") {
+		// 1c. Redemption Code Brute-force (count ONLY failed attempts >= 400, never legitimate 200 redemptions)
+		if strings.HasPrefix(lowerPath, "/api/user/topup") && r.StatusCode >= 400 {
 			recordBucket(bRedeem, r, cleanPath)
+			snap.WindowAttackHits++
 			tr := getTracker(r.ClientIP)
 			tr.stat.TotalHits++
+			tr.stat.AttackHits++
+			tr.ruleSet["兑换码爆破"] = true
 			tr.pathSet[cleanPath] = true
 			recordTarget(cleanPath, "path", "credential_bruteforce", r.ClientIP)
-			if r.StatusCode >= 400 {
-				snap.WindowAttackHits++
-				tr.stat.AttackHits++
-				tr.ruleSet["兑换码爆破"] = true
-			}
 			continue
 		}
 
@@ -868,8 +944,9 @@ func EvaluateInspection(
 		}
 
 		// 3b. Web Vulnerability Scanning, Path Busting, SQLi / XSS / Traversal
-		isVulnSig := containsAny(lowerPath, vulnScanPathMarkers) || containsAny(lowerFull, vulnPayloadMarkers)
-		is404Scan := (r.StatusCode == 404 || r.StatusCode == 405 || r.StatusCode == 400) && !strings.HasPrefix(lowerPath, "/assets/") && !strings.HasPrefix(lowerPath, "/favicon")
+		// Exclude HTTP 400 (malformed app payloads) and LLM inference 404/405 (e.g. unknown model paths),
+		// while preserving exploit payload / sensitive-file signature detection on ALL paths.
+		is404Scan := (r.StatusCode == 404 || r.StatusCode == 405) && !isStaticPath && !isLLMPath
 		if isVulnSig || is404Scan {
 			recordBucket(bScan, r, cleanPath)
 			if isVulnSig {
@@ -928,7 +1005,7 @@ func EvaluateInspection(
 	}
 
 	evalBucket("newapi_login_bruteforce", bLogin, "检测到登录密码高频暴力破解", "本周期捕获 %d 次登录认证失败（涉及 %d 个来源 IP）", "登录密码爆破")
-	evalBucket("newapi_apikey_bruteforce", bAPIKey, "检测到 API Key / Token 高频暴力枚举", "本周期捕获 %d 次 /v1/* 无效密钥 401/403 请求（涉及 %d 个来源 IP）", "API Key 枚举")
+	evalBucket("newapi_apikey_bruteforce", bAPIKey, "检测到 API Key / Token 高频暴力枚举", "本周期捕获 %d 次大模型推理接口无效密钥 401 请求（涉及 %d 个来源 IP）", "API Key 枚举")
 	evalBucket("newapi_redemption_bruteforce", bRedeem, "检测到兑换码接口高频暴力尝试", "本周期捕获 %d 次 /api/user/topup 异常尝试（涉及 %d 个来源 IP）", "兑换码爆破")
 	evalBucket("newapi_endpoint_abuse", bAbuse, "检测到验证码 / 注册 / 重置密码接口高频滥用", "本周期捕获 %d 次高频注册/验证码请求（涉及 %d 个来源 IP）", "接口刷量滥用")
 	evalBucket("newapi_admin_probe", bAdmin, "检测到敏感管理接口未授权探测", "本周期捕获 %d 次后台敏感路径 401/403 越权探测（涉及 %d 个来源 IP）", "敏感后台探测")

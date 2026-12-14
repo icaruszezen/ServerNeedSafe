@@ -22,6 +22,7 @@ type NewAPISettingsUpdateInput struct {
 	RetentionPoints      *int          `json:"retention_points,omitempty"`
 	MaxEvents            *int          `json:"max_events,omitempty"`
 	TrustedIPs           *[]string     `json:"trusted_ips,omitempty"`
+	CCIgnorePaths        *[]string     `json:"cc_ignore_paths,omitempty"`
 	SyncToAlertCenter    *bool         `json:"sync_to_alert_center,omitempty"`
 	NotifyWebhook        *bool         `json:"notify_webhook,omitempty"`
 	ReuseMonitorWebhook  *bool         `json:"reuse_monitor_webhook,omitempty"`
@@ -55,6 +56,7 @@ type NewAPIInstanceMutationInput struct {
 	AccessLogPath      string            `json:"access_log_path,omitempty"`
 	SensitivePorts     []int             `json:"sensitive_ports,omitempty"`
 	TrustedIPs         []string          `json:"trusted_ips,omitempty"`
+	CCIgnorePaths      []string          `json:"cc_ignore_paths,omitempty"`
 	AdminAPIEndpoint   string            `json:"admin_api_endpoint,omitempty"`
 	AdminToken         *string           `json:"admin_token,omitempty"`
 	ClearAdminToken    bool              `json:"clear_admin_token,omitempty"`
@@ -125,6 +127,9 @@ func (s *Store) UpdateNewAPISettings(in NewAPISettingsUpdateInput, clientIP stri
 				validated = append(validated, canon)
 			}
 			cur.TrustedIPs = validated
+		}
+		if in.CCIgnorePaths != nil {
+			cur.CCIgnorePaths = SanitizeURLPathPrefixList(*in.CCIgnorePaths)
 		}
 		if in.SyncToAlertCenter != nil {
 			cur.SyncToAlertCenter = *in.SyncToAlertCenter
@@ -334,6 +339,7 @@ func (s *Store) UpsertNewAPIInstance(in NewAPIInstanceMutationInput, clientIP st
 			target.SensitivePorts = ports
 		}
 		target.TrustedIPs = validatedTrusted
+		target.CCIgnorePaths = SanitizeURLPathPrefixList(in.CCIgnorePaths)
 		target.AdminAPIEndpoint = in.AdminAPIEndpoint
 		if in.AdminUserID > 0 {
 			target.AdminUserID = in.AdminUserID

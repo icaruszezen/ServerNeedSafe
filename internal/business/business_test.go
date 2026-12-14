@@ -2054,3 +2054,182 @@ func TestHostActiveIssueCountRecomputedOnResolve(t *testing.T) {
 	}
 	assertHostCount(0, "after ResolveMonitorAlert mirror")
 }
+
+func TestNewAPI_AutoDiscoveryPrefill_MergeUpgrade_SilentBackfill_And_FPFixes(t *testing.T) {
+	store, err := vault.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	if err := store.Setup("StrongPass#2026!", "127.0.0.1"); err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	pw := "secret"
+	srv, err := store.CreateServer(vault.ServerMutationInput{
+		Name: "AI-Node-1", Host: "198.51.100.42", Port: 22, Username: "root", AuthType: vault.AuthPassword, Password: &pw,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("CreateServer: %v", err)
+	}
+	now := time.Now().UTC()
+
+	// 1. ParseFullStackDiscoveryOutput: custom host port (13000->3000) + arbitrary domain (chat.mycorp.example.com) via Nginx upstream & Caddy
+	discOut := `===BIZ_DISC_START===
+CTR=aa11bb22|new-api-main|calciumion/new-api:latest|running|Up 4d|127.0.0.1:13000->3000/tcp
+CTR=cc33dd44|new-api-caddy|calciumion/new-api:latest|running|Up 2d|127.0.0.1:13001->3000/tcp
+CTR=ee55ff66|new-api-addr|calciumion/new-api:latest|running|Up 1d|127.0.0.1:13002->3000/tcp
+CTR_API=new-api-addr|http://127.0.0.1:13002/api/status|v0.9.5|Relay3|https://relay3.example.com
+UPSTREAM=my_newapi_up|127.0.0.1:13000
+VHOST=/www/server/panel/vhost/nginx/chat.mycorp.example.com.conf|chat.mycorp.example.com|1|http://my_newapi_up||/www/wwwlogs/chat.mycorp.example.com.log
+CADDY_SITE=/etc/caddy/Caddyfile|studio.mycorp.example.com|127.0.0.1:13001
+===BIZ_DISC_END===`
+
+	cands := ParseFullStackDiscoveryOutput(*srv, discOut, now)
+	if len(cands) != 3 {
+		t.Fatalf("expected 3 enriched NewAPI candidates with zero duplicate web_api entries, got %d: %+v", len(cands), cands)
+	}
+	byCtr := make(map[string]vault.BusinessDiscoveredCandidate, len(cands))
+	for _, c := range cands {
+		if c.Kind != vault.BusinessKindNewAPI {
+			t.Fatalf("unexpected non-newapi duplicate candidate: %+v", c)
+		}
+		byCtr[c.ContainerName] = c
+	}
+
+	cMain := byCtr["new-api-main"]
+	if cMain.DetectedPort != 13000 || cMain.InferredLoopbackURL != "http://127.0.0.1:13000/api/status" ||
+		cMain.InferredSiteURL != "https://chat.mycorp.example.com" || cMain.InferredProxy != "bt" ||
+		cMain.InferredLogPath != "/www/wwwlogs/chat.mycorp.example.com.log" {
+		t.Fatalf("unexpected enriched new-api-main candidate: %+v", cMain)
+	}
+	cCaddy := byCtr["new-api-caddy"]
+	if cCaddy.DetectedPort != 13001 || cCaddy.InferredLoopbackURL != "http://127.0.0.1:13001/api/status" ||
+		cCaddy.InferredSiteURL != "https://studio.mycorp.example.com" || cCaddy.InferredProxy != "caddy" {
+		t.Fatalf("unexpected enriched new-api-caddy candidate: %+v", cCaddy)
+	}
+	cAddr := byCtr["new-api-addr"]
+	if cAddr.DetectedPort != 13002 || cAddr.InferredLoopbackURL != "http://127.0.0.1:13002/api/status" ||
+		cAddr.InferredSiteURL != "https://relay3.example.com" {
+		t.Fatalf("unexpected server_address fallback candidate: %+v", cAddr)
+	}
+
+	// 2. SetBusinessDiscoveries MUST merge richer active candidate into earlier barebones passive candidate (not discard active!)
+	barePassive := vault.BusinessDiscoveredCandidate{
+		Key:                 vault.BusinessDiscoveryKey(srv.ID, vault.BusinessKindNewAPI, "new-api-main"),
+		Kind:                vault.BusinessKindNewAPI,
+		SuggestedGroup:      vault.SensitivityCore,
+		Name:                "AI-Node-1 · new-api-main",
+		ServerID:            srv.ID,
+		ServerName:          srv.Name,
+		ServerHost:          srv.Host,
+		ContainerName:       "new-api-main",
+		DetectedPort:        3000,
+		InferredLoopbackURL: "http://127.0.0.1:3000/api/status",
+		Confidence:          "high",
+		DiscoveredAt:        now.Add(-1 * time.Minute),
+	}
+	store.SetBusinessDiscoveries([]vault.BusinessDiscoveredCandidate{barePassive, cMain}, "")
+	storedDisc := store.GetBusinessRuntimeState().Discoveries
+	if len(storedDisc) != 1 || storedDisc[0].InferredSiteURL != "https://chat.mycorp.example.com" ||
+		storedDisc[0].InferredLoopbackURL != "http://127.0.0.1:13000/api/status" || storedDisc[0].DetectedPort != 13000 {
+		t.Fatalf("expected active discovery to upgrade barebones passive candidate, got %+v", storedDisc)
+	}
+
+	// 3. Silent automatic backfill: monitored NewAPI with empty SiteURL/LoopbackURL gets backfilled on RunDiscoveryNow,
+	//    while manual config on another NewAPI asset is NEVER overwritten!
+	emptyAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:          "Main NewAPI",
+		Kind:          vault.BusinessKindNewAPI,
+		ServerID:      srv.ID,
+		ContainerName: "new-api-main",
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset emptyAsset: %v", err)
+	}
+	manualAsset, _, err := store.UpsertBusinessAsset(vault.BusinessAssetMutationInput{
+		Name:          "Manual Caddy NewAPI",
+		Kind:          vault.BusinessKindNewAPI,
+		ServerID:      srv.ID,
+		ContainerName: "new-api-caddy",
+		SiteURL:       "https://custom-manual.example.com",
+		LoopbackURL:   "http://127.0.0.1:19999", // bare URL -> must normalize to /api/status and NOT be overwritten!
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("UpsertBusinessAsset manualAsset: %v", err)
+	}
+	if manualAsset.LoopbackURL != "http://127.0.0.1:19999/api/status" {
+		t.Fatalf("expected bare LoopbackURL normalized to /api/status on save, got %q", manualAsset.LoopbackURL)
+	}
+
+	svc := NewService(ServiceConfig{
+		Store:           store,
+		DisableAutoLoop: true,
+		ScriptRunner: func(ctx context.Context, serverID, script string, timeout time.Duration) (string, string, bool, error) {
+			return discOut, "", true, nil
+		},
+	})
+	defer svc.Close()
+
+	if _, err := svc.RunDiscoveryNow(context.Background(), []string{srv.ID}); err != nil {
+		t.Fatalf("RunDiscoveryNow: %v", err)
+	}
+	cfgAfter, _ := store.GetBusinessSettings()
+	var gotEmpty, gotManual vault.BusinessAsset
+	for _, a := range cfgAfter.Assets {
+		if a.ID == emptyAsset.ID {
+			gotEmpty = a
+		} else if a.ID == manualAsset.ID {
+			gotManual = a
+		}
+	}
+	if gotEmpty.SiteURL != "https://chat.mycorp.example.com" ||
+		gotEmpty.LoopbackURL != "http://127.0.0.1:13000/api/status" ||
+		gotEmpty.ContainerPort != 13000 ||
+		gotEmpty.ReverseProxyType != "bt" ||
+		gotEmpty.AccessLogPath != "/www/wwwlogs/chat.mycorp.example.com.log" {
+		t.Fatalf("expected empty NewAPI asset silently backfilled by discovery, got %+v", gotEmpty)
+	}
+	if gotManual.SiteURL != "https://custom-manual.example.com" ||
+		gotManual.LoopbackURL != "http://127.0.0.1:19999/api/status" {
+		t.Fatalf("silent backfill must NEVER overwrite manual SiteURL/LoopbackURL, got %+v", gotManual)
+	}
+
+	// 4. Pure NewAPI Nginx gateway config without literal .git/.env deny rule must NOT statically flag SensitivePathsUnblocked
+	gw, _ := ParseAndEvaluateGatewaySection(gotEmpty, `===BIZ_SEC:GATEWAY===
+GW_PROXY=nginx
+GW_PARSED=1
+GW_LINE=server {
+GW_LINE=  listen 443 ssl;
+GW_LINE=  server_name chat.mycorp.example.com;
+GW_LINE=  proxy_set_header X-Forwarded-For $remote_addr;
+GW_LINE=}
+`, nil)
+	if gw == nil || len(gw.SensitivePathsUnblocked) != 0 {
+		t.Fatalf("expected pure reverse-proxied NewAPI container not to statically fail .git/.env check, got %+v", gw)
+	}
+
+	// 5. Generic web_api log analysis ignores LLM inference /v1 & /v1beta 429/502 traffic for biz_log_cc_or_5xx
+	webAsset := vault.BusinessAsset{
+		ID:            "web-llm",
+		Name:          "Generic AI Proxy",
+		Kind:          vault.BusinessKindWebAPI,
+		CCIgnorePaths: []string{"/custom-ai"},
+	}
+	var llmLogLines []string
+	for i := 0; i < 40; i++ {
+		llmLogLines = append(llmLogLines,
+			`203.0.113.50 - - [14/Dec/2026:10:00:01 +0000] "POST /v1/chat/completions HTTP/1.1" 429 64 "-" "cursor"`,
+			`203.0.113.50 - - [14/Dec/2026:10:00:02 +0000] "POST /v1beta/models/gemini:generateContent HTTP/1.1" 502 64 "-" "sdk"`,
+			`203.0.113.50 - - [14/Dec/2026:10:00:03 +0000] "POST /custom-ai/chat HTTP/1.1" 429 64 "-" "sdk"`,
+		)
+	}
+	webSnap := &vault.BusinessAssetSnapshot{AssetID: webAsset.ID}
+	var firedWebRules []string
+	analyzeGenericAccessLogs(webSnap, llmLogLines, map[string]vault.BusinessRule{}, webAsset, vault.DefaultBusinessSettings(),
+		func(ruleKind, cat string, sev vault.AlertSeverity, title, summary, metric, thresh, dataSrc, layer, choke, hint string, ips, paths []string, ports []int, samples []string, hits int) {
+			firedWebRules = append(firedWebRules, ruleKind)
+		}, now)
+	if len(firedWebRules) != 0 {
+		t.Fatalf("expected ZERO biz_log_cc_or_5xx false positives on web_api LLM paths, got %v", firedWebRules)
+	}
+}

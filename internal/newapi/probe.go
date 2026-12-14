@@ -162,7 +162,7 @@ func ProbeExternalSite(
 		}
 	}
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var parsed struct {
 			Success bool `json:"success"`

@@ -15,17 +15,19 @@ import (
 
 // HostInspectionResult holds all parsed zero-impact remote telemetry for one NewAPI instance sweep.
 type HostInspectionResult struct {
-	Complete          bool
-	Container         vault.NewAPIContainerStatus
-	Loopback          vault.NewAPILoopbackStatus
-	SensitivePorts    []vault.NewAPIPortExposure
-	ResolvedLogPath   string
-	AccessLogLines    []string
-	DockerLogLines    []string
-	FirewallLogLines  []string
-	Fail2BanLines     []string
-	CompanionAuthLogs []string
-	SkippedHeavy      bool
+	Complete           bool
+	Container          vault.NewAPIContainerStatus
+	Loopback           vault.NewAPILoopbackStatus
+	SensitivePorts     []vault.NewAPIPortExposure
+	ResolvedLogPath    string
+	InferredServerAddr string // server_address extracted from verified /api/status JSON
+	DetectedHostPort   int    // mapped host TCP port discovered from docker port
+	AccessLogLines     []string
+	DockerLogLines     []string
+	FirewallLogLines   []string
+	Fail2BanLines      []string
+	CompanionAuthLogs  []string
+	SkippedHeavy       bool
 }
 
 var (
@@ -57,15 +59,21 @@ func BuildInspectionScript(
 	if port <= 0 || port > 65535 {
 		port = 3000
 	}
-	loopURL := strings.TrimSpace(inst.LoopbackURL)
+	hasExplicitLoop := strings.TrimSpace(inst.LoopbackURL) != ""
+	loopURL := vault.NormalizeNewAPILoopbackURL(inst.LoopbackURL, port)
 	if loopURL == "" {
 		loopURL = fmt.Sprintf("http://127.0.0.1:%d/api/status", port)
 	}
 	// Validate loopback URL strictly before embedding in shell script
 	if u, err := url.Parse(loopURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		loopURL = fmt.Sprintf("http://127.0.0.1:%d/api/status", port)
+		hasExplicitLoop = false
 	}
 	loopURL = strings.ReplaceAll(loopURL, "'", "")
+	loopExplicitFlag := "0"
+	if hasExplicitLoop {
+		loopExplicitFlag = "1"
+	}
 
 	ports := slices.Clone(inst.SensitivePorts)
 	if !slices.Contains(ports, port) {
@@ -169,22 +177,96 @@ if command -v docker >/dev/null 2>&1; then
 	}
 
 	// 2. Localhost Loopback Probe for Fault-Domain Isolation
+	// Evaluates the full response body (up to 512KB) in a single awk pass so large NewAPI /api/status
+	// JSON payloads (where Go serializes "data" before "success":true) are never truncated.
 	fmt.Fprintf(&b, `echo "===NA_SEC:LOOPBACK==="
 LOOP_URL='%s'
+LOOP_EXPLICIT='%s'
+sns_probe_loop() {
+  _u="$1"
+  _res=$(sns_low 4 curl -skS --noproxy '*' --max-time 3 -w '\n__LOOP_META__=%%{http_code}|%%{time_total}\n' "$_u" | awk '
+    /^__LOOP_META__=/ { sub(/^__LOOP_META__=/, ""); meta = $0; next }
+    {
+      if (bytes < 524288) {
+        bytes += length($0) + 1
+        if ($0 ~ /"success"[ \t]*:[ \t]*true/) ok = 1
+        if (srv == "" && match($0, /"server_address"[ \t]*:[ \t]*"[^"]*"/)) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^"server_address"[ \t]*:[ \t]*"/, "", s)
+          sub(/"$/, "", s)
+          srv = s
+        }
+        if (length(snip) < 240) {
+          line = $0
+          gsub(/[\r\n\t]+/, " ", line)
+          snip = snip (snip == "" ? "" : " ") line
+          if (length(snip) > 240) snip = substr(snip, 1, 240)
+        }
+      }
+    }
+    END {
+      if (meta != "") {
+        printf "META=%%s\nOK=%%d\nSRV=%%s\nSNIP=%%s\n", meta, ok+0, srv, snip
+      }
+    }
+  ')
+  LP_URL="$_u"
+  LP_META=$(printf "%%s\n" "$_res" | sed -n 's/^META=//p' | head -n 1)
+  LP_OK=$(printf "%%s\n" "$_res" | sed -n 's/^OK=//p' | head -n 1)
+  LP_SRV=$(printf "%%s\n" "$_res" | sed -n 's/^SRV=//p' | head -n 1)
+  LP_SNIP=$(printf "%%s\n" "$_res" | sed -n 's/^SNIP=//p' | head -n 1)
+  LP_CODE=$(printf "%%s" "$LP_META" | awk -F'|' '{print $1+0}')
+  [ "$LP_CODE" -ge 200 ] && [ "$LP_CODE" -lt 300 ] && [ "$LP_OK" = "1" ]
+}
 if command -v curl >/dev/null 2>&1; then
-  L_OUT=$(sns_low 4 curl -sS --max-time 3 -w '\n__LOOP_META__=%%{http_code}|%%{time_total}\n' "$LOOP_URL")
-  if [ -n "$L_OUT" ]; then
-    L_META=$(printf "%%s\n" "$L_OUT" | grep '^__LOOP_META__=' | tail -n 1)
-    L_BODY=$(printf "%%s\n" "$L_OUT" | grep -v '^__LOOP_META__=' | head -c 512 | tr '\r\n' '  ')
-    printf "LOOP_META=%%s\n" "${L_META#__LOOP_META__=}"
-    printf "LOOP_BODY=%%s\n" "$L_BODY"
+  MAP_PORT=""
+  if [ -n "${PUB_P:-}" ]; then
+    MAP_PORT=$(printf "%%s" "$PUB_P" | tr ';' '\n' | awk '/^3000\/tcp/ {sub(/.*:/, ""); print; exit}')
+    if [ -z "$MAP_PORT" ]; then
+      MAP_PORT=$(printf "%%s" "$PUB_P" | tr ';' '\n' | awk '/\/tcp/ {sub(/.*:/, ""); print; exit}')
+    fi
+    case "$MAP_PORT" in
+      ''|*[!0-9]*) MAP_PORT="" ;;
+      *) printf "LOOP_HOST_PORT=%%s\n" "$MAP_PORT" ;;
+    esac
+  fi
+  if ! sns_probe_loop "$LOOP_URL"; then
+    if [ "$LOOP_EXPLICIT" = "0" ] && [ -n "${CTR_REF:-}" ] && command -v docker >/dev/null 2>&1; then
+      _saved_url="$LP_URL"; _saved_meta="$LP_META"; _saved_ok="$LP_OK"; _saved_srv="$LP_SRV"; _saved_snip="$LP_SNIP"
+      _fb_hit=0
+      if [ -n "$MAP_PORT" ]; then
+        _cand="http://127.0.0.1:${MAP_PORT}/api/status"
+        if [ "$_cand" != "$LOOP_URL" ] && sns_probe_loop "$_cand"; then
+          _fb_hit=1
+        fi
+      fi
+      if [ "$_fb_hit" = "0" ]; then
+        _cip=$(sns_low 2 docker inspect --format '{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}}{{println}}{{end}}{{end}}' "$CTR_REF" | head -n 1)
+        if [ -n "$_cip" ]; then
+          _cand="http://${_cip}:3000/api/status"
+          if sns_probe_loop "$_cand"; then
+            _fb_hit=1
+          fi
+        fi
+      fi
+      if [ "$_fb_hit" = "0" ]; then
+        LP_URL="$_saved_url"; LP_META="$_saved_meta"; LP_OK="$_saved_ok"; LP_SRV="$_saved_srv"; LP_SNIP="$_saved_snip"
+      fi
+    fi
+  fi
+  printf "LOOP_URL_USED=%%s\n" "$LP_URL"
+  if [ -n "$LP_META" ]; then
+    printf "LOOP_META=%%s\n" "$LP_META"
+    printf "LOOP_OK=%%s\n" "${LP_OK:-0}"
+    [ -n "$LP_SRV" ] && printf "LOOP_SRV_ADDR=%%s\n" "$LP_SRV"
+    [ "${LP_OK:-0}" != "1" ] && [ -n "$LP_SNIP" ] && printf "LOOP_SNIPPET=%%s\n" "$LP_SNIP"
   else
     echo "LOOP_ERR=unreachable"
   fi
 else
   echo "LOOP_ERR=no_curl"
 fi
-`, loopURL)
+`, loopURL, loopExplicitFlag)
 
 	// 3. Sensitive Business Ports Listening & Connection Snapshot (zero-lock ss)
 	fmt.Fprintf(&b, `echo "===NA_SEC:PORTS==="
@@ -315,7 +397,7 @@ func ParseInspectionOutput(
 			State:         "missing",
 		},
 		Loopback: vault.NewAPILoopbackStatus{
-			URL: inst.LoopbackURL,
+			URL: vault.NormalizeNewAPILoopbackURL(inst.LoopbackURL, inst.ContainerPort),
 		},
 	}
 	if res.Loopback.URL == "" {
@@ -346,6 +428,9 @@ func ParseInspectionOutput(
 
 	serverNowUTC := ""
 	loopBody := ""
+	loopSnippet := ""
+	hasLoopOK := false
+	loopOK := false
 
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -424,6 +509,16 @@ func ParseInspectionOutput(
 				res.Container.MemPercent = parsePercentFloat(parts[2])
 			}
 
+		case strings.HasPrefix(line, "LOOP_URL_USED="):
+			if u := strings.TrimSpace(strings.TrimPrefix(line, "LOOP_URL_USED=")); u != "" {
+				res.Loopback.URL = u
+			}
+
+		case strings.HasPrefix(line, "LOOP_HOST_PORT="):
+			if hp, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "LOOP_HOST_PORT="))); err == nil && hp > 0 && hp <= 65535 {
+				res.DetectedHostPort = hp
+			}
+
 		case strings.HasPrefix(line, "LOOP_META="):
 			res.Loopback.Checked = true
 			parts := strings.SplitN(strings.TrimPrefix(line, "LOOP_META="), "|", 2)
@@ -437,6 +532,16 @@ func ParseInspectionOutput(
 					res.Loopback.LatencyMs = max(1, int64(sec*1000))
 				}
 			}
+
+		case strings.HasPrefix(line, "LOOP_OK="):
+			hasLoopOK = true
+			loopOK = strings.TrimSpace(strings.TrimPrefix(line, "LOOP_OK=")) == "1"
+
+		case strings.HasPrefix(line, "LOOP_SRV_ADDR="):
+			res.InferredServerAddr = strings.TrimRight(strings.TrimSpace(strings.TrimPrefix(line, "LOOP_SRV_ADDR=")), "/")
+
+		case strings.HasPrefix(line, "LOOP_SNIPPET="):
+			loopSnippet = strings.TrimSpace(strings.TrimPrefix(line, "LOOP_SNIPPET="))
 
 		case strings.HasPrefix(line, "LOOP_BODY="):
 			loopBody = strings.TrimSpace(strings.TrimPrefix(line, "LOOP_BODY="))
@@ -524,12 +629,37 @@ func ParseInspectionOutput(
 		}
 	}
 
-	if res.Loopback.Reachable && res.Loopback.StatusCode >= 200 && res.Loopback.StatusCode < 400 {
-		if loopBody == "" || strings.Contains(loopBody, `"success":true`) || strings.Contains(loopBody, `"success": true`) {
-			res.Loopback.APIStatusOK = true
+	if res.Loopback.Checked {
+		if !res.Loopback.Reachable {
+			if res.Loopback.Error == "" {
+				res.Loopback.Error = fmt.Sprintf("回环 %s 连接失败（端口未监听或连接被拒绝）", res.Loopback.URL)
+			}
+		} else if res.Loopback.StatusCode >= 200 && res.Loopback.StatusCode < 300 {
+			if hasLoopOK {
+				res.Loopback.APIStatusOK = loopOK
+			} else if loopBody == "" || strings.Contains(loopBody, `"success":true`) || strings.Contains(loopBody, `"success": true`) {
+				res.Loopback.APIStatusOK = true
+			}
+			if !res.Loopback.APIStatusOK {
+				snip := RedactLogEvidence(loopSnippet)
+				if snip == "" && loopBody != "" {
+					snip = RedactLogEvidence(loopBody)
+				}
+				if len(snip) > 120 {
+					snip = snip[:120] + "..."
+				}
+				if snip != "" {
+					res.Loopback.Error = fmt.Sprintf("回环 %s 返回 HTTP %d 但非 NewAPI success JSON（摘要: %s）", res.Loopback.URL, res.Loopback.StatusCode, snip)
+				} else {
+					res.Loopback.Error = fmt.Sprintf("回环 %s 返回 HTTP %d 但未包含 success:true 状态", res.Loopback.URL, res.Loopback.StatusCode)
+				}
+			}
+		} else if res.Loopback.StatusCode >= 300 && res.Loopback.StatusCode < 400 {
+			res.Loopback.APIStatusOK = false
+			res.Loopback.Error = fmt.Sprintf("回环 %s 返回 HTTP %d 重定向（请确认协议 http/https 及端口是否指向容器直连端口）", res.Loopback.URL, res.Loopback.StatusCode)
 		} else {
 			res.Loopback.APIStatusOK = false
-			res.Loopback.Error = "回环 /api/status 返回非 success 状态"
+			res.Loopback.Error = fmt.Sprintf("回环 %s 返回 HTTP %d", res.Loopback.URL, res.Loopback.StatusCode)
 		}
 	}
 

@@ -70,6 +70,7 @@ type NewAPIInstance struct {
 	AccessLogPath    string            `json:"access_log_path,omitempty"`
 	SensitivePorts   []int             `json:"sensitive_ports,omitempty"` // auto-inferred + custom watched business ports
 	TrustedIPs       []string          `json:"trusted_ips,omitempty"`     // per-instance IP/CIDR whitelist
+	CCIgnorePaths    []string          `json:"cc_ignore_paths,omitempty"` // per-instance extra path prefixes ignored by CC detection
 	AdminAPIEndpoint string            `json:"admin_api_endpoint,omitempty"`
 	AdminToken       string            `json:"admin_token,omitempty"`   // encrypted at rest
 	AdminUserID      int               `json:"admin_user_id,omitempty"` // New-Api-User header, default 1
@@ -101,6 +102,7 @@ type NewAPIInstanceView struct {
 	AccessLogPath    string    `json:"access_log_path,omitempty"`
 	SensitivePorts   []int     `json:"sensitive_ports"`
 	TrustedIPs       []string  `json:"trusted_ips"`
+	CCIgnorePaths    []string  `json:"cc_ignore_paths"`
 	AdminAPIEndpoint string    `json:"admin_api_endpoint,omitempty"`
 	HasAdminToken    bool      `json:"has_admin_token"`
 	AdminUserID      int       `json:"admin_user_id"`
@@ -120,8 +122,10 @@ type NewAPISettings struct {
 	OverloadCPUThreshold float64          `json:"overload_cpu_threshold"`  // 50..99, default 85
 	RetentionPoints      int              `json:"retention_points"`        // 30..2000, default 360
 	MaxEvents            int              `json:"max_events"`              // 100..5000, default 1000
-	TrustedIPs           []string         `json:"trusted_ips"`             // global IP/CIDR whitelist
-	SyncToAlertCenter    bool             `json:"sync_to_alert_center"`    // default true
+	TrustedIPs           []string         `json:"trusted_ips"`                 // global IP/CIDR whitelist
+	TrustedCDNCIDRs      []string         `json:"trusted_cdn_cidrs,omitempty"` // optional extra CDN/proxy CIDRs skipped in single-IP CC aggregation
+	CCIgnorePaths        []string         `json:"cc_ignore_paths,omitempty"`   // global extra LLM/business API prefixes excluded from CC detection
+	SyncToAlertCenter    bool             `json:"sync_to_alert_center"`      // default true
 	NotifyWebhook        bool             `json:"notify_webhook"`          // default true
 	ReuseMonitorWebhook  bool             `json:"reuse_monitor_webhook"`   // default true
 	ReuseAIPatrolWebhook bool             `json:"reuse_ai_patrol_webhook"` // default false
@@ -144,6 +148,7 @@ type NewAPISettingsView struct {
 	RetentionPoints      int                  `json:"retention_points"`
 	MaxEvents            int                  `json:"max_events"`
 	TrustedIPs           []string             `json:"trusted_ips"`
+	CCIgnorePaths        []string             `json:"cc_ignore_paths"`
 	SyncToAlertCenter    bool                 `json:"sync_to_alert_center"`
 	NotifyWebhook        bool                 `json:"notify_webhook"`
 	ReuseMonitorWebhook  bool                 `json:"reuse_monitor_webhook"`
@@ -167,9 +172,10 @@ type NewAPIDiscoveredCandidate struct {
 	ContainerImage   string    `json:"container_image,omitempty"`
 	ContainerState   string    `json:"container_state"`
 	ContainerStatus  string    `json:"container_status,omitempty"`
-	DetectedPort     int       `json:"detected_port"`
-	InferredSiteURL  string    `json:"inferred_site_url,omitempty"`
-	InferredProxy    string    `json:"inferred_proxy,omitempty"`
+	DetectedPort        int       `json:"detected_port"`
+	InferredSiteURL     string    `json:"inferred_site_url,omitempty"`
+	InferredLoopbackURL string    `json:"inferred_loopback_url,omitempty"`
+	InferredProxy       string    `json:"inferred_proxy,omitempty"`
 	InferredLogPath  string    `json:"inferred_log_path,omitempty"`
 	SensitivePorts   []int     `json:"sensitive_ports,omitempty"`
 	Confidence       string    `json:"confidence"` // high, medium
@@ -481,8 +487,8 @@ func DefaultNewAPIRules() []NewAPIRule {
 		{
 			Kind:              "newapi_apikey_bruteforce",
 			Category:          "credential_bruteforce",
-			Name:              "API Key / Token 暴力枚举 (/v1/*)",
-			Description:       "对 /v1/chat/completions、/v1/models 等推理接口高频返回 401/403 无效密钥",
+			Name:              "API Key / Token 暴力枚举 (/v1*, /v1beta*)",
+			Description:       "对 /v1/*、/v1beta/* 等大模型推理接口高频返回 401 无效密钥（不将 403 余额或权限限制计入枚举）",
 			Unit:              "次",
 			Enabled:           true,
 			WarningThreshold:  15,
@@ -530,7 +536,7 @@ func DefaultNewAPIRules() []NewAPIRule {
 			Kind:              "newapi_vuln_scan",
 			Category:          "admin_vuln_scan",
 			Name:              "Web 漏洞扫描 / 路径爆破 / 注入探测",
-			Description:       "检测到 .env/.git/wp-admin/phpmyadmin/actuator 敏感路径扫描、SQLi/XSS/路径穿越特征或高频 404 探测",
+			Description:       "检测到 .env/.git/wp-admin/phpmyadmin/actuator 敏感路径扫描、SQLi/XSS/路径穿越特征或非推理路径高频 404 探测（自动豁免 /console 控制台与大模型 API 正常 400/404）",
 			Unit:              "次",
 			Enabled:           true,
 			WarningThreshold:  8,
@@ -564,7 +570,7 @@ func DefaultNewAPIRules() []NewAPIRule {
 			Kind:              "newapi_cc_traffic_spike",
 			Category:          "traffic_dos",
 			Name:              "CC / DoS 请求洪峰与高频 429 限流",
-			Description:       "单来源 IP 请求速率骤升，或窗口期内触发大量 HTTP 429 限流响应",
+			Description:       "单公网客户端 IP 对站点控制面（已自动排除 /v1、/v1beta 等大模型推理 API、静态资源及反代/CDN 聚合 IP）请求速率骤升，或控制面触发大量 HTTP 429 限流",
 			Unit:              "次",
 			Enabled:           true,
 			WarningThreshold:  120,
@@ -575,7 +581,7 @@ func DefaultNewAPIRules() []NewAPIRule {
 			Kind:              "newapi_gateway_5xx_spike",
 			Category:          "traffic_dos",
 			Name:              "网关 5xx / 上游超时 / 并发连接堆积",
-			Description:       "反代或应用高频出现 500/502/503/504 错误，或服务端口 SYN_RECV / CLOSE_WAIT 异常堆积",
+			Description:       "反代或控制面高频出现 500/502/503/504 错误（已排除大模型推理 API 上游渠道透传 5xx），或服务端口 SYN_RECV / CLOSE_WAIT 异常堆积",
 			Unit:              "次",
 			Enabled:           true,
 			WarningThreshold:  10,
@@ -632,6 +638,7 @@ func DefaultNewAPISettings() NewAPISettings {
 		RetentionPoints:      360,
 		MaxEvents:            1000,
 		TrustedIPs:           []string{},
+		CCIgnorePaths:        []string{},
 		SyncToAlertCenter:    true,
 		NotifyWebhook:        true,
 		ReuseMonitorWebhook:  true,
@@ -723,6 +730,7 @@ func NormalizeNewAPISettings(in NewAPISettings) NewAPISettings {
 	}
 
 	out.TrustedIPs = sanitizeTrustedIPList(out.TrustedIPs)
+	out.CCIgnorePaths = SanitizeURLPathPrefixList(out.CCIgnorePaths)
 	out.CustomWebhookURL = strings.TrimSpace(out.CustomWebhookURL)
 	out.Rules = mergeDefaultNewAPIRules(out.Rules)
 
@@ -808,7 +816,7 @@ func normalizeNewAPIInstance(in NewAPIInstance) NewAPIInstance {
 	if out.ContainerPort <= 0 || out.ContainerPort > 65535 {
 		out.ContainerPort = 3000
 	}
-	out.LoopbackURL = strings.TrimSpace(out.LoopbackURL)
+	out.LoopbackURL = NormalizeNewAPILoopbackURL(out.LoopbackURL, out.ContainerPort)
 	out.SiteURL = strings.TrimRight(strings.TrimSpace(out.SiteURL), "/")
 	out.CustomUserAgent = strings.TrimSpace(out.CustomUserAgent)
 	out.HTTPProxyURL = strings.TrimSpace(out.HTTPProxyURL)
@@ -837,6 +845,7 @@ func normalizeNewAPIInstance(in NewAPIInstance) NewAPIInstance {
 		out.SensitivePorts = sanitizeNewAPIPortList(out.SensitivePorts)
 	}
 	out.TrustedIPs = sanitizeTrustedIPList(out.TrustedIPs)
+	out.CCIgnorePaths = SanitizeURLPathPrefixList(out.CCIgnorePaths)
 	if len(out.CustomHeaders) > 0 {
 		hdrs := make(map[string]string, len(out.CustomHeaders))
 		for k, v := range out.CustomHeaders {
@@ -927,6 +936,66 @@ func ValidateNewAPISiteURL(raw string) error {
 	return nil
 }
 
+// NormalizeNewAPILoopbackURL normalizes a configured NewAPI loopback URL so bare host:port
+// addresses (e.g. http://127.0.0.1:3000 or http://127.0.0.1:3000/) automatically target /api/status,
+// while preserving empty strings (to allow auto-discovery/backfill) and explicit custom paths.
+func NormalizeNewAPILoopbackURL(raw string, port int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return trimmed
+	}
+	cleanPath := strings.TrimSpace(u.Path)
+	if cleanPath == "" || cleanPath == "/" {
+		u.Path = "/api/status"
+		return u.String()
+	}
+	trimmedPath := strings.TrimRight(cleanPath, "/")
+	if strings.HasSuffix(strings.ToLower(trimmedPath), "/api/status") {
+		u.Path = trimmedPath
+		return u.String()
+	}
+	return trimmed
+}
+
+// SanitizeURLPathPrefixList normalizes user-configured HTTP path prefixes (e.g. "/v1", "/openai")
+// into clean lowercase leading-slash prefixes without trailing slashes, excluding bare "/".
+func SanitizeURLPathPrefixList(items []string) []string {
+	if len(items) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+			s = strings.TrimSpace(s[:idx])
+		}
+		if s == "" {
+			continue
+		}
+		if !strings.HasPrefix(s, "/") {
+			s = "/" + s
+		}
+		s = strings.TrimRight(s, "/")
+		if s == "" {
+			continue // never allow bare "/" to disable CC detection site-wide
+		}
+		low := strings.ToLower(s)
+		if !seen[low] {
+			seen[low] = true
+			out = append(out, low)
+		}
+	}
+	return out
+}
+
 // ToView converts a NewAPIInstance into its secret-redacted API view.
 func (inst NewAPIInstance) ToView() NewAPIInstanceView {
 	n := normalizeNewAPIInstance(inst)
@@ -956,6 +1025,7 @@ func (inst NewAPIInstance) ToView() NewAPIInstanceView {
 		AccessLogPath:    n.AccessLogPath,
 		SensitivePorts:   slices.Clone(n.SensitivePorts),
 		TrustedIPs:       slices.Clone(n.TrustedIPs),
+		CCIgnorePaths:    slices.Clone(n.CCIgnorePaths),
 		AdminAPIEndpoint: n.AdminAPIEndpoint,
 		HasAdminToken:    n.AdminToken != "",
 		AdminUserID:      n.AdminUserID,
@@ -983,6 +1053,7 @@ func (s NewAPISettings) ToView() NewAPISettingsView {
 		RetentionPoints:      norm.RetentionPoints,
 		MaxEvents:            norm.MaxEvents,
 		TrustedIPs:           slices.Clone(norm.TrustedIPs),
+		CCIgnorePaths:        slices.Clone(norm.CCIgnorePaths),
 		SyncToAlertCenter:    norm.SyncToAlertCenter,
 		NotifyWebhook:        norm.NotifyWebhook,
 		ReuseMonitorWebhook:  norm.ReuseMonitorWebhook,
@@ -1000,6 +1071,7 @@ func cloneNewAPIInstance(in NewAPIInstance) NewAPIInstance {
 	cp := in
 	cp.SensitivePorts = slices.Clone(in.SensitivePorts)
 	cp.TrustedIPs = slices.Clone(in.TrustedIPs)
+	cp.CCIgnorePaths = slices.Clone(in.CCIgnorePaths)
 	if len(in.CustomHeaders) > 0 {
 		cp.CustomHeaders = make(map[string]string, len(in.CustomHeaders))
 		for k, v := range in.CustomHeaders {
@@ -1012,6 +1084,7 @@ func cloneNewAPIInstance(in NewAPIInstance) NewAPIInstance {
 func cloneNewAPISettings(in NewAPISettings) NewAPISettings {
 	cp := in
 	cp.TrustedIPs = slices.Clone(in.TrustedIPs)
+	cp.CCIgnorePaths = slices.Clone(in.CCIgnorePaths)
 	cp.Rules = slices.Clone(in.Rules)
 	cp.IgnoredDiscoveries = slices.Clone(in.IgnoredDiscoveries)
 	if in.Instances != nil {

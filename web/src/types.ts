@@ -2242,6 +2242,7 @@ export interface NewAPIDiscoveredCandidate {
   container_status?: string;
   detected_port: number;
   inferred_site_url?: string;
+  inferred_loopback_url?: string;
   inferred_proxy?: string;
   inferred_log_path?: string;
   sensitive_ports?: number[];
@@ -2636,6 +2637,7 @@ export interface BusinessAssetView {
   expected_public_ports: number[];
   sensitive_ports: number[];
   trusted_ips: string[];
+  cc_ignore_paths?: string[];
   admin_api_endpoint?: string;
   has_admin_token: boolean;
   admin_user_id: number;
@@ -2682,6 +2684,7 @@ export interface BusinessSettingsView {
   probe_max_qps: number;
   trusted_ips: string[];
   trusted_cdn_cidrs: string[];
+  cc_ignore_paths?: string[];
   ct_monitor_enabled?: boolean;
   ct_interval_hours?: number;
   ct_allowed_subdomains?: string[];
@@ -2716,6 +2719,7 @@ export interface BusinessDiscoveredCandidate {
   detected_port?: number;
   domains?: string[];
   inferred_site_url?: string;
+  inferred_loopback_url?: string;
   inferred_proxy?: string;
   inferred_log_path?: string;
   inferred_config_path?: string;
@@ -3470,6 +3474,7 @@ export interface BusinessAssetMutationPayload {
   expected_public_ports?: number[];
   sensitive_ports?: number[];
   trusted_ips?: string[];
+  cc_ignore_paths?: string[];
   admin_api_endpoint?: string;
   admin_token?: string;
   clear_admin_token?: boolean;
@@ -3503,6 +3508,7 @@ export interface BusinessPolicyUpdatePayload {
   probe_max_qps?: number;
   trusted_ips?: string[];
   trusted_cdn_cidrs?: string[];
+  cc_ignore_paths?: string[];
   ct_monitor_enabled?: boolean;
   ct_interval_hours?: number;
   ct_allowed_subdomains?: string[];
