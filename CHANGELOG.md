@@ -3,6 +3,79 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.14.1 (2026-12-15)
+
+## 中文更新说明
+
+> 本版本显著提升 NewAPI 与业务资产巡检的识别准确性、公网端口探测效率及高密度界面的滚动稳定性。
+
+### 🔒 安全监控与误报治理
+- 修正 NewAPI 与通用业务监控对大模型推理 API、静态资源、控制台、成功充值及常规 400/403/404/429/5xx 响应的误报逻辑，推理路径不再计入 CC 流量、暴力枚举或网关异常判定，并支持自定义 `cc_ignore_paths` 排除规则。（#63）
+- 放宽纯反代容器、未暴露宿主机 WebRoot 或缺少公开拒绝块场景下的静态绕过风险判定，避免仅凭缺失 `.git/.env` 文件误报高危，同时保留主动探测验证。（#63）
+- 修复 NewAPI 漏洞扫描误伤 `/console`、404 路径扫描误报及 API Key 暴力枚举统计逻辑；有效密钥产生的 403 不再作为枚举证据，`POST /api/user/topup` 仅对失败响应计入充值爆破检测。（#63）
+- 修复聚合反代、Docker 与 CDN 上游地址合并多人流量导致的误报，并同步调整通用 `web_api` 日志规则以忽略大模型推理路径上的 429/5xx。（#63）
+
+### 🌐 网络巡检、发现与域名识别
+- 修复 NewAPI 域名误识别：巡检与发现链路统一优先采用本机反代精确命中，并按容器名/IP、HTTPS 与主机亲和度确定性排序，避免将已配置站点错误回填为无关 `server_address`。（#64）
+- 扩展 Nginx/OpenResty 与宝塔、1Panel 反代配置解析能力，按 `server {}` 块隔离站点并跳过备份或禁用配置文件，同时修复容器映射端口、端口子串匹配及桥接容器回环探测问题。（#64）
+- 新增资产级「重新自动识别域名」接口与前端候选展示，按本机反代精确命中、`/api/status` 和同机其他反代分类呈现；自动回填仅补充空白配置，不覆盖管理员手工设置。（#64）
+- 修复 NewAPI 自动发现去重和候选覆盖：合并升级发现结果并保留主动解析出的站点、端口、反代及日志路径，同时预填或静默回填本机外部网站与 LoopbackURL。（#63）
+- 修复容器内 LoopbackURL 指向本机地址时仍因回环探测返回非 `success` 状态的问题，改为优先使用真实映射端口或容器 IP 完成探测。（#63）
+
+### 🛡️ 主机防火墙与端口探测
+- 加固 UFW 巡检采集，改用完整的 `ufw status verbose` 数据并放宽采样上限，过滤指定源 IP/CIDR 的黑名单行，同时保留全局 `ALLOW`、`LIMIT` 和 `DENY/REJECT`；超时后降级读取 `ufw-user-input` iptables/ip6tables 规则。（#64）
+- 补齐 UFW 多端口逗号列表、大范围端口段、目标 IP 前缀及 IPv4/IPv6 独立解析，并严格区分全局拒绝策略与单 IP/CIDR 黑名单行。（#64）
+- 为主机策略新增 `expected_public_ports` 公网端口白名单及零 SSH 即时重算支持，降低合法自定义端口的持续漂移误报。（#64）
+- 将公网 TCP SSH 与本地探测并发化，使用最多 8 个并发任务、分层限速和单口超时控制，并将每轮端口上限提升至 32；父上下文取消或超时会标记为 `unchecked`，不会误判为 `closed`。（#65）
+- 跳过与巡检目标相同服务器、规范化主IP 或 Host 的全局外网探针自测，并将外网安全哨兵、黑洞探测和已知开放端口探测并行执行，缩短整机巡检耗时。（#65）
+
+### 🐛 前端布局与界面稳定性
+- 修复漏洞监测页面在桌面端和移动端无法滚动的问题，统一使用工作区容器并拆分 `.vuln-shell` 滚动壳层，避免筛选栏、弹窗头部和操作栏因 Flex 布局被压缩或挤出视口。（#61）
+- 修正弹窗与表单样式，补全移动端底部抽屉、模态框头尾、Tabs、过滤卡片、空状态卡片和同步设置表单的高度与滚动约束，长表单内容可正常触控滚动。（#61）
+- 增加漏洞中心布局静态回归测试与移动/桌面端 E2E 覆盖，并补充业务监控表单、NewAPI 配置及主机端口探测并发和上下文边界测试。（#61）（#63）（#64）（#65）
+
+---
+
+## English Release Notes
+
+> This release significantly improves NewAPI and business asset detection accuracy, public port probing efficiency, and scrolling stability across dense UI views.
+
+### 🔒 Security Monitoring & False-Positive Reduction
+- Fixed NewAPI and general business-monitor detection false positives for LLM inference APIs, static assets, consoles, successful top-ups, and normal 400/403/404/429/5xx responses. Inference paths are excluded from CC traffic, brute-force, gateway, and upstream anomaly decisions, with configurable `cc_ignore_paths` support. (#63)
+- Reduced false `biz_gateway_bypass_risk` alerts for pure reverse-proxy containers and hosts without an exposed web root or public `.git/.env` refusal block. Active mutation checks remain effective and are no longer replaced by a static-file-only verdict. (#63)
+- Fixed NewAPI vulnerability and API-key brute-force logic to stop treating `/console`, 403 permissions, and successful top-ups as attacks. The gateway detector now ignores inference traffic, and redemption brute-force counts only failed `POST /api/user/topup` attempts. (#63)
+- Prevented Docker, reverse-proxy, and CDN aggregation addresses from combining traffic from multiple users and added matching false-positive rules to the general `web_api` log detector for 429/5xx responses on inference paths. (#63)
+
+### 🌐 Network Discovery & Domain Detection
+- Fixed NewAPI domain misidentification by prioritizing exact local reverse-proxy matches in discovery and audit backfill, with deterministic ranking for container name/IP, HTTPS, and host affinity before `/api/status` `server_address` fallback. (#64)
+- Expanded Nginx/OpenResty and Baota/1Panel configuration discovery, including isolated `server {}` block parsing, backup/disabled file exclusion, and Docker host port parsing without cross-vhost contamination. (#64)
+- Added `POST /api/business/assets/redetect` and a real-time redetection UI that categorizes candidates as exact local reverse proxies, `/api/status` results, or other co-hosted reverse proxies. Automatic backfill only fills empty fields and preserves manual configuration. (#64)
+- Fixed discovery deduplication and candidate replacement so passive discoveries no longer overwrite richer active results containing resolved sites, ports, reverse-proxy targets, and log paths. (#63)
+- Improved NewAPI auto-discovery and silent backfill for external websites and LoopbackURL, and fixed container loopback `/api/status` probes that previously returned a non-success state despite a valid local address. (#63)
+
+### 🛡️ Host Firewall & Port Auditing
+- Hardened UFW collection by using `ufw status verbose`, filtering configured source IP/CIDR deny and reject rows, and retaining global allow/limit and deny/reject rules. If UFW collection times out, auditing now falls back to `ufw-user-input` IPv4/IPv6 iptables rules. (#64)
+- Improved UFW parsing for comma-separated ports, port ranges, target IP prefixes, IPv4/IPv6 results, and default inbound policy, while distinguishing global denies from per-IP/CIDR blacklist entries. (#64)
+- Added host-level `expected_public_ports` policy allowlists and zero-SSH recalculation support to prevent legitimate custom public ports from drifting into false findings. (#64)
+- Parallelized SSH and local public TCP probing with bounded worker pools, per-port timeouts, and rate limiting. The per-sweep port limit increased from 16 to 32, and parent-context cancellation or expiry is reported as `unchecked` rather than `closed`. (#65)
+- Skips remote self-probes when the configured probe server is the target or shares the target's normalized IP/Host, and runs external blackhole and known-open port checks in parallel to reduce full-host audit time. (#65)
+
+### 🐛 Frontend Layout & Reliability
+- Fixed vulnerability center scrolling on desktop and mobile by switching to the standard workspace layout, separating the `.vuln-shell` scroll region from Flex layout, and preventing headers, filters, and footers from being compressed or clipped. (#61)
+- Restored modal and form scrolling with proper header/footer, tab, drawer, filter-card, empty-card, and settings-form height constraints, including full-width mobile bottom drawers and touch scrolling. (#61)
+- Added vulnerability-center layout and E2E regression coverage, plus business-monitor form, NewAPI configuration, UFW parser, and concurrent port-probe test coverage. (#61) (#63) (#64) (#65)
+
+---
+
+### Included Changes / 包含的变更
+
+- #61 fix(web): fix vulnerability monitor page and modal vertical scrolling (@icaruszezen)
+- #63 fix(newapi): 修复大模型 API 误报、自动识别预填/静默回填与回环 /api/status 探测 (@icaruszezen)
+- #64 fix(business,newapi,web): 修复 NewAPI 域名误识别、UFW 黑名单截断误判并补齐主机级预期公网端口白名单 (@icaruszezen)
+- #65 fix(business): parallelize public TCP port probing and skip self-vantage probes (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.14.0...v2.14.1
+
 ## v2.14.0 (2026-12-12)
 
 ## 中文更新说明
