@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -46,6 +47,11 @@ func TestHostScripts_POSIXSyntaxAndZshCompat(t *testing.T) {
 			FilePattern: "*.sql.gz",
 		}),
 		"BuildPeerTunnelClientScript": BuildPeerTunnelClientScript("/etc/frp/frpc.toml"),
+	}
+	if portProbeScript, ok := buildPublicPortProbeScript("198.51.100.10", []int{888, 20221, 39100}); ok {
+		scripts["buildPublicPortProbeScript"] = portProbeScript
+	} else {
+		t.Fatalf("buildPublicPortProbeScript returned ok=false for valid inputs")
 	}
 
 	const zshPrelude = `[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true`
@@ -229,9 +235,12 @@ func TestProbePublicTCPPortsWithKnownOpen_TransparentProxySentinel(t *testing.T)
 
 	// 1. Transparent proxy accepts EVERY TCP connection (including sentinel ports)
 	t.Run("transparent_proxy_interference", func(t *testing.T) {
+		var dialMu sync.Mutex
 		var dialed []string
 		tcpProbeDialContext = func(_ context.Context, _ time.Duration, addr string) (net.Conn, error) {
+			dialMu.Lock()
 			dialed = append(dialed, addr)
+			dialMu.Unlock()
 			return fakeConn(), nil
 		}
 		res, vantage := ProbePublicTCPPortsWithKnownOpen(context.Background(), "45.151.148.133", []int{888, 15432, 20221}, nil, allowed, cfg, nil, "", nil)
@@ -288,11 +297,14 @@ func TestProbePublicTCPPortsWithKnownOpen_TransparentProxySentinel(t *testing.T)
 
 	// 5. Loopback target skips sentinel check
 	t.Run("loopback_skips_sentinel", func(t *testing.T) {
+		var dialMu sync.Mutex
 		var dialedPorts []int
 		tcpProbeDialContext = func(_ context.Context, _ time.Duration, addr string) (net.Conn, error) {
 			_, portStr, _ := net.SplitHostPort(addr)
 			p, _ := strconv.Atoi(portStr)
+			dialMu.Lock()
 			dialedPorts = append(dialedPorts, p)
+			dialMu.Unlock()
 			return fakeConn(), nil
 		}
 		res, vantage := ProbePublicTCPPortsWithKnownOpen(context.Background(), "127.0.0.1", []int{8080}, nil, allowed, cfg, nil, "", nil)

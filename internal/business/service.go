@@ -1044,12 +1044,22 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 	probeCfg := cfg
 	probeSrvName := ""
 	if probeCfg.ProbeServerID != "" {
-		if len(allowedServerIDs) > 0 && !slices.Contains(allowedServerIDs, probeCfg.ProbeServerID) {
+		if strings.TrimSpace(probeCfg.ProbeServerID) == strings.TrimSpace(srv.ID) {
+			// Skip self-probing when the target host IS the configured external vantage node
+			// so hairpin/loopback routing cannot distort cloud security-group visibility.
+			probeCfg.ProbeServerID = ""
+		} else if len(allowedServerIDs) > 0 && !slices.Contains(allowedServerIDs, probeCfg.ProbeServerID) {
 			probeCfg.ProbeServerID = ""
 		} else {
+			srvHostNorm := strings.ToLower(strings.Trim(strings.TrimSpace(srv.Host), "[]"))
 			for _, ps := range servers {
 				if ps.ID == probeCfg.ProbeServerID {
-					probeSrvName = ps.Name
+					psHostNorm := strings.ToLower(strings.Trim(strings.TrimSpace(ps.Host), "[]"))
+					if srvHostNorm != "" && psHostNorm == srvHostNorm {
+						probeCfg.ProbeServerID = ""
+					} else {
+						probeSrvName = ps.Name
+					}
 					break
 				}
 			}
@@ -1126,6 +1136,7 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 	if isPublicOrRoutableHost(srv.Host) {
 		has443 := false
 		var portsToCheck []int
+		highRiskPortSet := make(map[int]bool)
 		knownListening := make(map[int]bool, len(raw.Listening)+len(raw.DockerNATPorts))
 		for _, lp := range raw.Listening {
 			if lp.Port > 0 {
@@ -1135,8 +1146,12 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 				has443 = true
 			}
 			if strings.HasPrefix(lp.Proto, "tcp") && (lp.PublicExposed || raw.DockerNATPorts[lp.Port] != "") {
-				// Prioritize high-risk ports, Docker NAT ports, and non-80/443/22 ports
-				if _, isHigh := highRiskInternalPortInfo(lp.Port, lp.Process); isHigh || raw.DockerNATPorts[lp.Port] != "" || (lp.Port != 80 && lp.Port != 443 && lp.Port != srv.Port) {
+				_, isHigh := highRiskInternalPortInfo(lp.Port, lp.Process)
+				if isHigh {
+					highRiskPortSet[lp.Port] = true
+				}
+				// Prioritize high-risk ports, Docker NAT ports, and non-80/443/SSH ports
+				if isHigh || raw.DockerNATPorts[lp.Port] != "" || (lp.Port != 80 && lp.Port != 443 && lp.Port != srv.Port) {
 					if !slices.Contains(portsToCheck, lp.Port) {
 						portsToCheck = append(portsToCheck, lp.Port)
 					}
@@ -1144,20 +1159,44 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 			}
 		}
 		// Include Docker NAT ports not listed in ss (e.g. --userland-proxy=false)
-		for p := range raw.DockerNATPorts {
+		for p, ctr := range raw.DockerNATPorts {
 			if p > 0 {
 				knownListening[p] = true
 			}
 			if p == 443 {
 				has443 = true
 			}
+			if _, isHigh := highRiskInternalPortInfo(p, ctr); isHigh {
+				highRiskPortSet[p] = true
+			}
 			if !slices.Contains(portsToCheck, p) {
 				portsToCheck = append(portsToCheck, p)
 			}
 		}
-		sort.Ints(portsToCheck)
+		// Order by security risk tier (high-risk internal -> Docker NAT -> other public TCP), then port ascending
+		portPriority := func(p int) int {
+			if highRiskPortSet[p] {
+				return 0
+			}
+			if raw.DockerNATPorts[p] != "" {
+				return 1
+			}
+			return 2
+		}
+		sort.Slice(portsToCheck, func(i, j int) bool {
+			pi, pj := portPriority(portsToCheck[i]), portPriority(portsToCheck[j])
+			if pi != pj {
+				return pi < pj
+			}
+			return portsToCheck[i] < portsToCheck[j]
+		})
+		var probeWG sync.WaitGroup
 		if has443 {
-			blackhole = ProbeBlackhole443(ctx, srv.Host, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter, now)
+			probeWG.Add(1)
+			go func() {
+				defer probeWG.Done()
+				blackhole = ProbeBlackhole443(ctx, srv.Host, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter, now)
+			}()
 		} else {
 			blackhole = vault.HostBlackhole443Result{
 				Checked:   true,
@@ -1168,8 +1207,13 @@ func (s *Service) inspectHostWithOpts(ctx context.Context, srv vault.ServerView,
 			}
 		}
 		if len(portsToCheck) > 0 {
-			pubReach, pubVantage = ProbePublicTCPPortsWithKnownOpen(ctx, srv.Host, portsToCheck, knownListening, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter)
+			probeWG.Add(1)
+			go func() {
+				defer probeWG.Done()
+				pubReach, pubVantage = ProbePublicTCPPortsWithKnownOpen(ctx, srv.Host, portsToCheck, knownListening, allowedHosts, probeCfg, s.scriptRunner, probeSrvName, s.limiter)
+			}()
 		}
+		probeWG.Wait()
 	} else {
 		blackhole = vault.HostBlackhole443Result{
 			Checked:   false,

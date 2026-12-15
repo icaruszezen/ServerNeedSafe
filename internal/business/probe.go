@@ -600,6 +600,19 @@ var tcpProbeDialContext = func(ctx context.Context, timeout time.Duration, addr 
 	return d.DialContext(ctx, "tcp", addr)
 }
 
+const (
+	// maxPublicTCPPortsPerSweep caps active Outside-In TCP port checks per host sweep
+	// so multi-container hosts (e.g. 18+ exposed/Docker NAT ports) are fully covered while
+	// remaining strictly bounded and non-abusive.
+	maxPublicTCPPortsPerSweep = 32
+	// publicTCPProbeConcurrency bounds simultaneous TCP port probes for both remote SSH
+	// and local dialer paths so dropped ports overlap instead of timing out serially.
+	publicTCPProbeConcurrency = 8
+	// localTCPProbeDialTimeout matches the 2s remote nc/bash connect timeout so dropped ports
+	// finish predictably within the 30s host posture sweep budget.
+	localTCPProbeDialTimeout = 2 * time.Second
+)
+
 // ProbePublicTCPPortsWithKnownOpen performs bounded Outside-In TCP reachability checks and,
 // when probing from the local vantage without an external ProbeServerID, runs a transparent-proxy
 // sentinel check against two unused high ports (excluded from knownListeningPorts) so local
@@ -620,10 +633,21 @@ func ProbePublicTCPPortsWithKnownOpen(
 	if ip == "" || len(ports) == 0 || !isAllowedProbeHost(ip, allowedHosts) {
 		return out, ""
 	}
-	// Cap checked ports per sweep to stay lightweight and strictly non-abusive
-	checkedPorts := slices.Clone(ports)
-	if len(checkedPorts) > 16 {
-		checkedPorts = checkedPorts[:16]
+	// Deduplicate, validate, and cap checked ports per sweep while preserving caller priority order.
+	checkedPorts := make([]int, 0, min(len(ports), maxPublicTCPPortsPerSweep))
+	seenPort := make(map[int]bool, len(ports))
+	for _, p := range ports {
+		if p <= 0 || p > 65535 || seenPort[p] {
+			continue
+		}
+		seenPort[p] = true
+		checkedPorts = append(checkedPorts, p)
+		if len(checkedPorts) >= maxPublicTCPPortsPerSweep {
+			break
+		}
+	}
+	if len(checkedPorts) == 0 {
+		return out, ""
 	}
 
 	if cfg.ProbeServerID != "" && runner != nil {
@@ -634,33 +658,69 @@ func ProbePublicTCPPortsWithKnownOpen(
 			}
 			return resMap, vantage
 		}
-	}
-
-	anyOpen := false
-	for _, port := range checkedPorts {
-		if port <= 0 || port > 65535 {
-			continue
-		}
-		if err := limiter.Wait(ctx, ip, cfg.ProbeMaxQPS); err != nil {
-			out[port] = "unchecked"
-			continue
-		}
-		conn, err := tcpProbeDialContext(ctx, 2500*time.Millisecond, net.JoinHostPort(ip, strconv.Itoa(port)))
-		if err == nil {
-			if conn != nil {
-				_ = conn.Close()
-			}
-			out[port] = "open"
-			anyOpen = true
-		} else {
-			out[port] = "closed"
-		}
-	}
-	if anyOpen && detectLocalTransparentProxyInterference(ctx, ip, checkedPorts, knownListeningPorts) {
-		for _, port := range checkedPorts {
-			if port > 0 && port <= 65535 {
+		if ctx.Err() != nil {
+			for _, port := range checkedPorts {
 				out[port] = "unchecked"
 			}
+			return out, ""
+		}
+	}
+
+	workers := min(publicTCPProbeConcurrency, len(checkedPorts))
+	portCh := make(chan int, len(checkedPorts))
+	for _, port := range checkedPorts {
+		portCh <- port
+	}
+	close(portCh)
+
+	var (
+		mu      sync.Mutex
+		anyOpen bool
+		wg      sync.WaitGroup
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for port := range portCh {
+				if ctx.Err() != nil {
+					mu.Lock()
+					out[port] = "unchecked"
+					mu.Unlock()
+					continue
+				}
+				if err := limiter.Wait(ctx, ip, cfg.ProbeMaxQPS); err != nil {
+					mu.Lock()
+					out[port] = "unchecked"
+					mu.Unlock()
+					continue
+				}
+				conn, err := tcpProbeDialContext(ctx, localTCPProbeDialTimeout, net.JoinHostPort(ip, strconv.Itoa(port)))
+				if err == nil {
+					if conn != nil {
+						_ = conn.Close()
+					}
+					mu.Lock()
+					out[port] = "open"
+					anyOpen = true
+					mu.Unlock()
+				} else if ctx.Err() != nil {
+					mu.Lock()
+					out[port] = "unchecked"
+					mu.Unlock()
+				} else {
+					mu.Lock()
+					out[port] = "closed"
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if anyOpen && detectLocalTransparentProxyInterference(ctx, ip, checkedPorts, knownListeningPorts) {
+		for _, port := range checkedPorts {
+			out[port] = "unchecked"
 		}
 		return out, "local:proxy_interference"
 	}
@@ -693,6 +753,9 @@ func pickSentinelPorts(checkedPorts []int, knownListeningPorts map[int]bool, cou
 // Transparent TCP proxies (e.g. OpenClash/Clash TUN/TPROXY) locally complete the 3-way handshake on
 // EVERY destination port before dialing upstream, causing both non-listening sentinel ports to succeed.
 func detectLocalTransparentProxyInterference(ctx context.Context, ip string, checkedPorts []int, knownListeningPorts map[int]bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(ip), "[]")); err == nil && addr.Unmap().IsLoopback() {
 		return false
 	}
@@ -712,16 +775,9 @@ func detectLocalTransparentProxyInterference(ctx context.Context, ip string, che
 	return true
 }
 
-func probePublicPortsViaSSH(
-	ctx context.Context,
-	targetIP string,
-	ports []int,
-	probeServerID string,
-	runner ScriptRunner,
-) (map[int]string, bool) {
-	safeIP := sanitizeShellArg(targetIP)
+func buildPublicPortProbeScript(safeIP string, ports []int) (string, bool) {
 	if safeIP == "" {
-		return nil, false
+		return "", false
 	}
 	pStrs := make([]string, 0, len(ports))
 	for _, p := range ports {
@@ -730,23 +786,67 @@ func probePublicPortsViaSSH(
 		}
 	}
 	if len(pStrs) == 0 {
-		return nil, false
+		return "", false
 	}
 	script := fmt.Sprintf(`[ -n "${ZSH_VERSION:-}" ] && emulate -L sh 2>/dev/null || true
 export LC_ALL=C LANG=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 IP='%s'
 echo "===SNS_PORT_PROBE==="
-for p in %s; do
-  if command -v nc >/dev/null 2>&1; then
-    if nc -z -w 2 "$IP" "$p" >/dev/null 2>&1; then echo "P=${p}|open"; else echo "P=${p}|closed"; fi
-  elif command -v timeout >/dev/null 2>&1 && command -v bash >/dev/null 2>&1; then
-    if timeout 2 bash -c "</dev/tcp/${IP}/${p}" >/dev/null 2>&1; then echo "P=${p}|open"; else echo "P=${p}|closed"; fi
+HAS_TIMEOUT=0
+if command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then HAS_TIMEOUT=1; fi
+PROBE_MODE=""
+if command -v nc >/dev/null 2>&1; then
+  PROBE_MODE="nc"
+elif [ "$HAS_TIMEOUT" -eq 1 ] && command -v bash >/dev/null 2>&1; then
+  PROBE_MODE="bash"
+fi
+probe_one() {
+  p="$1"
+  if [ "$PROBE_MODE" = "nc" ]; then
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+      if timeout 3 nc -z -w 2 "$IP" "$p" >/dev/null 2>&1; then printf 'P=%%s|open\n' "$p"; else printf 'P=%%s|closed\n' "$p"; fi
+    else
+      if nc -z -w 2 "$IP" "$p" >/dev/null 2>&1; then printf 'P=%%s|open\n' "$p"; else printf 'P=%%s|closed\n' "$p"; fi
+    fi
+  elif [ "$PROBE_MODE" = "bash" ]; then
+    if timeout 2 bash -c "</dev/tcp/${IP}/${p}" >/dev/null 2>&1; then printf 'P=%%s|open\n' "$p"; else printf 'P=%%s|closed\n' "$p"; fi
   else
-    echo "P=${p}|unchecked"
+    printf 'P=%%s|unchecked\n' "$p"
   fi
-done
+}
+set -- %s
+if [ -z "$PROBE_MODE" ]; then
+  for p in "$@"; do printf 'P=%%s|unchecked\n' "$p"; done
+else
+  MAX_PAR=%d
+  N=0
+  for p in "$@"; do
+    probe_one "$p" &
+    N=$((N + 1))
+    if [ "$N" -ge "$MAX_PAR" ]; then
+      wait
+      N=0
+    fi
+  done
+  wait
+fi
 echo "===SNS_PORT_PROBE_END==="
-`, safeIP, strings.Join(pStrs, " "))
+`, safeIP, strings.Join(pStrs, " "), publicTCPProbeConcurrency)
+	return script, true
+}
+
+func probePublicPortsViaSSH(
+	ctx context.Context,
+	targetIP string,
+	ports []int,
+	probeServerID string,
+	runner ScriptRunner,
+) (map[int]string, bool) {
+	safeIP := sanitizeShellArg(targetIP)
+	script, ok := buildPublicPortProbeScript(safeIP, ports)
+	if !ok {
+		return nil, false
+	}
 
 	stdout, _, _, err := runner(ctx, probeServerID, script, 15*time.Second)
 	if err != nil || !strings.Contains(stdout, "===SNS_PORT_PROBE_END===") {
