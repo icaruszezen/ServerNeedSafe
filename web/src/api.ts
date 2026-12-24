@@ -29,6 +29,10 @@ import type {
   ExternalApproval,
   HostKeyUntrustedInfo,
   HostMemory,
+  IPGeoLookupResponse,
+  IPGeoSettings,
+  IPGeoStatusView,
+  IPGeoSyncResult,
   MCPConfigView,
   MCPOverviewResponse,
   MCPRuntimeStatus,
@@ -1945,4 +1949,46 @@ export const api = {
       '/api/business/ct-scan',
       { domains }
     ),
+
+  // Offline IP Geolocation Database (ip2region IPv4 + IPv6)
+  getIPGeoStatus: () =>
+    requestJSON<IPGeoStatusView>('GET', '/api/system/ipgeo/status'),
+
+  updateIPGeoConfig: (payload: IPGeoSettings) =>
+    requestJSON<{ ok: boolean; settings: IPGeoSettings; status: IPGeoStatusView }>(
+      'PUT',
+      '/api/system/ipgeo/config',
+      payload
+    ),
+
+  syncIPGeoNow: (target: 'all' | 'v4' | 'v6' = 'all') =>
+    requestJSON<{ ok: boolean; result: IPGeoSyncResult; status: IPGeoStatusView }>(
+      'POST',
+      '/api/system/ipgeo/sync',
+      { target }
+    ),
+
+  uploadIPGeoXDB: async (file: File, ipVersion: 0 | 4 | 6 = 0) => {
+    const form = new FormData();
+    if (ipVersion === 4 || ipVersion === 6) {
+      form.append('ip_version', String(ipVersion));
+    }
+    form.append('file', file);
+    const res = await fetch('/api/system/ipgeo/upload', {
+      method: 'POST',
+      body: form,
+      credentials: 'same-origin',
+    });
+    if (!res.ok) {
+      await parseErrorResponse(res);
+    }
+    return (await res.json()) as {
+      ok: boolean;
+      ip_version: number;
+      status: IPGeoStatusView;
+    };
+  },
+
+  lookupIPGeo: (ip: string) =>
+    requestJSON<IPGeoLookupResponse>('POST', '/api/system/ipgeo/lookup', { ip }),
 };

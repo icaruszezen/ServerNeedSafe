@@ -61,6 +61,9 @@ type Store struct {
 	legacyMigrationPending bool
 	onReadyHooks           []func()
 
+	ipGeoMu       sync.RWMutex
+	ipGeoResolver IPGeoResolver
+
 	rtMu            sync.RWMutex
 	monitorRT       *MonitorRuntimeState
 	aiopsRT         *AIOpsRuntimeState
@@ -1029,6 +1032,7 @@ func (s *Store) BuildBackupBundle(includeRuntime bool) (*BackupBundle, error) {
 			QQBotSettings:    sec.QQBotSettings,
 			NewAPISettings:   sec.NewAPISettings,
 			BusinessSettings: sec.BusinessSettings,
+			IPGeoSettings:    sec.IPGeoSettings,
 		},
 		AIKnowledge: aiKnow,
 		Runtime:     rtSnap,
@@ -1102,6 +1106,7 @@ func (s *Store) ApplySyncSnapshot(bundle *BackupBundle, includeRuntime bool, ini
 	nextSec.QQBotSettings = cloneQQBotSettings(bundle.Config.QQBotSettings)
 	nextSec.NewAPISettings = cloneNewAPISettings(bundle.Config.NewAPISettings)
 	nextSec.BusinessSettings = cloneBusinessSettings(bundle.Config.BusinessSettings)
+	nextSec.IPGeoSettings = NormalizeIPGeoSettings(bundle.Config.IPGeoSettings)
 	ensureSecretsDefaults(nextSec)
 
 	sealed, err := SealSecretsBytes(s.masterKey, nextSec)
@@ -1377,6 +1382,7 @@ func ensureSecretsDefaults(sec *SecretsState) {
 	sec.QQBotSettings = NormalizeQQBotSettings(sec.QQBotSettings)
 	sec.NewAPISettings = NormalizeNewAPISettings(sec.NewAPISettings)
 	sec.BusinessSettings, _ = MigrateNewAPISettingsIntoBusiness(sec.BusinessSettings, sec.NewAPISettings)
+	sec.IPGeoSettings = NormalizeIPGeoSettings(sec.IPGeoSettings)
 }
 
 func ensureMonitorRuntimeDefaults(m *MonitorRuntimeState) {
@@ -1544,6 +1550,7 @@ func cloneSecretsState(src *SecretsState) *SecretsState {
 	cp.QQBotSettings = cloneQQBotSettings(src.QQBotSettings)
 	cp.NewAPISettings = cloneNewAPISettings(src.NewAPISettings)
 	cp.BusinessSettings = cloneBusinessSettings(src.BusinessSettings)
+	cp.IPGeoSettings = src.IPGeoSettings
 	return &cp
 }
 

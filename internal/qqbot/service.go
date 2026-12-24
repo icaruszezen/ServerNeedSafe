@@ -986,7 +986,8 @@ func (s *Service) buildAlertsReplyText() string {
 	b.WriteString(fmt.Sprintf("[ServerNeedSafe] 当前未恢复告警（展示前 %d 条）\n", len(alerts)))
 	for i, al := range alerts {
 		sev := strings.ToUpper(string(al.Severity))
-		b.WriteString(fmt.Sprintf("%d. [%s] %s — %s\n", i+1, sev, al.Title, truncateRunes(al.Detail, 90)))
+		detail := vault.FormatAlertDetailWithIPGeos(al.Detail, al.IPGeos)
+		b.WriteString(fmt.Sprintf("%d. [%s] %s — %s\n", i+1, sev, al.Title, truncateRunes(detail, 110)))
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -1209,7 +1210,7 @@ func (s *Service) NotifyMonitorAlerts(ctx context.Context, triggered, resolved [
 				md.WriteString(fmt.Sprintf("- ... 其余 %d 条请前往控制台「告警信息」查看\n", len(triggered)-8))
 				break
 			}
-			md.WriteString(fmt.Sprintf("- **[%s]** %s — %s\n", strings.ToUpper(string(a.Severity)), a.Title, a.Detail))
+			md.WriteString(fmt.Sprintf("- **[%s]** %s — %s\n", strings.ToUpper(string(a.Severity)), a.Title, vault.FormatAlertDetailWithIPGeos(a.Detail, a.IPGeos)))
 		}
 	}
 	if len(resolved) > 0 {

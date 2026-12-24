@@ -358,6 +358,7 @@ type SecretsState struct {
 	QQBotSettings     QQBotSettings           `json:"qqbot_settings,omitempty"`
 	NewAPISettings    NewAPISettings          `json:"newapi_settings,omitempty"`
 	BusinessSettings  BusinessSettings        `json:"business_settings,omitempty"`
+	IPGeoSettings     IPGeoSettings           `json:"ipgeo_settings,omitempty"`
 }
 
 // ServerRuntimeMeta tracks volatile per-server telemetry/connection metadata outside secrets.enc.
@@ -416,6 +417,7 @@ type CoreConfigSnapshot struct {
 	QQBotSettings    QQBotSettings      `json:"qqbot_settings,omitempty"`
 	NewAPISettings   NewAPISettings     `json:"newapi_settings,omitempty"`
 	BusinessSettings BusinessSettings   `json:"business_settings,omitempty"`
+	IPGeoSettings    IPGeoSettings      `json:"ipgeo_settings,omitempty"`
 }
 
 // AIKnowledgeSnapshot carries reusable SRE knowledge (host profiles, long-term memories, runbooks).

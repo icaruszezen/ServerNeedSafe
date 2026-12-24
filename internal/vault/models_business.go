@@ -1243,6 +1243,7 @@ type BusinessSecurityEvent struct {
 	ChokePoint       string                   `json:"choke_point,omitempty"`
 	RemediationHint  string                   `json:"remediation_hint,omitempty"`
 	SourceIPs        []string                 `json:"source_ips,omitempty"`
+	IPGeos           map[string]IPGeoInfo     `json:"ip_geos,omitempty"`
 	TargetPaths      []string                 `json:"target_paths,omitempty"`
 	TargetPorts      []int                    `json:"target_ports,omitempty"`
 	HitCount         int                      `json:"hit_count"`
@@ -3007,6 +3008,10 @@ func cloneBusinessAssetSnapshot(in *BusinessAssetSnapshot) *BusinessAssetSnapsho
 			ac := a
 			ac.TopRules = slices.Clone(a.TopRules)
 			ac.SamplePaths = slices.Clone(a.SamplePaths)
+			if a.Geo != nil {
+				g := *a.Geo
+				ac.Geo = &g
+			}
 			cp.TopAttackers[i] = ac
 		}
 	}
@@ -3022,6 +3027,7 @@ func cloneBusinessAssetSnapshot(in *BusinessAssetSnapshot) *BusinessAssetSnapsho
 func cloneBusinessSecurityEvent(ev BusinessSecurityEvent) BusinessSecurityEvent {
 	cp := ev
 	cp.SourceIPs = slices.Clone(ev.SourceIPs)
+	cp.IPGeos = CloneIPGeos(ev.IPGeos)
 	cp.TargetPaths = slices.Clone(ev.TargetPaths)
 	cp.TargetPorts = slices.Clone(ev.TargetPorts)
 	cp.EvidenceSamples = slices.Clone(ev.EvidenceSamples)

@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { ipGeoBadgeTone, lookupIPGeo } from '../utils/ipGeo';
 import type {
   HostKeyUntrustedInfo,
   MonitorAlertRule,
@@ -2521,12 +2522,32 @@ export const MonitorCenter: React.FC<MonitorCenterProps> = ({
                               }}
                             >
                               <strong>检测到 {snap.security.suspicious_outbound?.length} 条高危端口外联：</strong>
-                              {(snap.security.suspicious_outbound || []).map((oc, i) => (
-                                <div key={`oc-${i}`} className="mono" style={{ fontSize: 11.5 }}>
-                                  • {oc.remote_ip}:{oc.remote_port} ({oc.process || 'unknown'}
-                                  {oc.pid ? ` pid=${oc.pid}` : ''}) [{oc.reason || 'high_risk_port'}]
-                                </div>
-                              ))}
+                              {(snap.security.suspicious_outbound || []).map((oc, i) => {
+                                const geo = lookupIPGeo(oc.remote_ip, snap.security.ip_geos);
+                                return (
+                                  <div
+                                    key={`oc-${i}`}
+                                    className="mono"
+                                    style={{
+                                      fontSize: 11.5,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      gap: 6,
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <span>
+                                      • {oc.remote_ip}:{oc.remote_port} ({oc.process || 'unknown'}
+                                      {oc.pid ? ` pid=${oc.pid}` : ''}) [{oc.reason || 'high_risk_port'}]
+                                    </span>
+                                    {geo && (
+                                      <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(geo.scope)}`}>
+                                        {geo.label}
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
 
@@ -2632,8 +2653,31 @@ export const MonitorCenter: React.FC<MonitorCenterProps> = ({
                             {snap.security.top_failed_ips && snap.security.top_failed_ips.length > 0 && (
                               <div className="kv-row">
                                 <span className="kv-key">高频攻击来源 IP</span>
-                                <span className="kv-val">
-                                  {snap.security.top_failed_ips.join(', ')}
+                                <span
+                                  className="kv-val"
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    gap: 6,
+                                    justifyContent: 'flex-end',
+                                  }}
+                                >
+                                  {snap.security.top_failed_ips.map((raw, idx) => {
+                                    const geo = lookupIPGeo(raw, snap.security.ip_geos);
+                                    return (
+                                      <span
+                                        key={`fail-ip-${idx}`}
+                                        className="ipgeo-inline-pill"
+                                      >
+                                        <span className="mono">{raw}</span>
+                                        {geo && (
+                                          <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(geo.scope)}`}>
+                                            {geo.label}
+                                          </span>
+                                        )}
+                                      </span>
+                                    );
+                                  })}
                                 </span>
                               </div>
                             )}
@@ -2753,10 +2797,20 @@ export const MonitorCenter: React.FC<MonitorCenterProps> = ({
                                         ev.from_ip
                                       );
                                       const trusting = mutatingLoginIPKey === `add:${ev.from_ip}`;
+                                      const geo = lookupIPGeo(ev.from_ip, snap.security.ip_geos);
                                       return (
                                         <tr key={`login-${idx}`}>
                                           <td className="mono">{ev.user}</td>
-                                          <td className="mono">{ev.from_ip}</td>
+                                          <td>
+                                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                              <span className="mono">{ev.from_ip}</span>
+                                              {geo && (
+                                                <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(geo.scope)}`}>
+                                                  {geo.label}
+                                                </span>
+                                              )}
+                                            </span>
+                                          </td>
                                           <td className="mono">{ev.method || '—'}</td>
                                           <td className="mono" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
                                             {ev.timestamp || '—'}
@@ -2815,15 +2869,21 @@ export const MonitorCenter: React.FC<MonitorCenterProps> = ({
                                       Boolean(u.from_ip) &&
                                       (snap.security.new_ssh_login_ips || []).includes(u.from_ip || '');
                                     const trusting = mutatingLoginIPKey === `add:${u.from_ip || ''}`;
+                                    const activeGeo = lookupIPGeo(u.from_ip, snap.security.ip_geos);
                                     return (
                                       <tr key={`${u.user}-${u.tty}-${idx}`}>
                                         <td className="mono" style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
                                           {u.user}
                                         </td>
                                         <td className="mono" style={{ whiteSpace: 'nowrap' }}>{u.tty}</td>
-                                        <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                        <td style={{ whiteSpace: 'nowrap' }}>
                                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                            <span>{u.from_ip || '本地'}</span>
+                                            <span className="mono">{u.from_ip || '本地'}</span>
+                                            {activeGeo && (
+                                              <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(activeGeo.scope)}`}>
+                                                {activeGeo.label}
+                                              </span>
+                                            )}
                                             {isNewActive && u.from_ip && (
                                               <>
                                                 <span className="tag-chip amber">新来源 IP</span>

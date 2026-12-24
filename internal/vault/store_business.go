@@ -1405,6 +1405,14 @@ func (s *Store) RecordBusinessAssetSweep(
 		}
 	}
 	snap.ActiveEventCount = activeCnt
+	if geoFn := s.getIPGeoResolver(); geoFn != nil && len(snap.TopAttackers) > 0 {
+		for i := range snap.TopAttackers {
+			if info, ok := geoFn(snap.TopAttackers[i].IP); ok {
+				cp := info
+				snap.TopAttackers[i].Geo = &cp
+			}
+		}
+	}
 	s.businessRT.AssetSnapshots[snap.AssetID] = cloneBusinessAssetSnapshot(snap)
 	s.dirtyBusiness = true
 	s.rtMu.Unlock()
@@ -1562,8 +1570,12 @@ func (s *Store) reconcileBusinessEventsLocked(
 	incomingIdxByDedup := make(map[string]int, len(incomingEvents))
 	incomingByDedup := make(map[string]BusinessSecurityEvent, len(incomingEvents))
 	incomingRuleKinds := make(map[string]bool, len(incomingEvents))
+	geoFn := s.getIPGeoResolver()
 	for i := range incomingEvents {
 		ev := cloneBusinessSecurityEvent(incomingEvents[i])
+		if geoFn != nil && len(ev.SourceIPs) > 0 {
+			ev.IPGeos = resolveIPGeoMapWithFn(geoFn, ev.SourceIPs)
+		}
 		if ev.Scope == "" {
 			ev.Scope = scope
 		}
@@ -1602,6 +1614,9 @@ func (s *Store) reconcileBusinessEventsLocked(
 				}
 			}
 			cur.SourceIPs = mergeUniqueStringsCapped(cur.SourceIPs, ev.SourceIPs, 30)
+			if geoFn != nil && len(cur.SourceIPs) > 0 {
+				cur.IPGeos = resolveIPGeoMapWithFn(geoFn, cur.SourceIPs)
+			}
 			cur.TargetPaths = mergeUniqueStringsCapped(cur.TargetPaths, ev.TargetPaths, 20)
 			cur.TargetPorts = mergeUniqueInts(cur.TargetPorts, ev.TargetPorts, 20)
 			cur.EvidenceSamples = mergeUniqueStringsCapped(cur.EvidenceSamples, ev.EvidenceSamples, 8)
@@ -1658,6 +1673,9 @@ func (s *Store) reconcileBusinessEventsLocked(
 					if severityRank(ev.Severity) > severityRank(ex.Severity) {
 						ex.Severity = ev.Severity
 					}
+				}
+				if geoFn != nil && len(ex.SourceIPs) > 0 {
+					ex.IPGeos = resolveIPGeoMapWithFn(geoFn, ex.SourceIPs)
 				}
 				if prevSev != SeverityCritical && ex.Severity == SeverityCritical {
 					triggered = append(triggered, businessSecurityEventToMonitorAlert(*ex, hostAddr))
@@ -1735,6 +1753,9 @@ func (s *Store) reconcileBusinessEventsLocked(
 					ex.Detail = al.Detail
 					ex.MetricText = al.MetricText
 					ex.ThresholdText = al.ThresholdText
+					if len(al.IPGeos) > 0 {
+						ex.IPGeos = CloneIPGeos(al.IPGeos)
+					}
 					isStatefulRefresh := statefulResolveKinds[al.RuleKind] || scope == "host" || scope == "attack_chain" || scope == "backup" || scope == "ct"
 					if isStatefulRefresh || severityRank(al.Severity) > severityRank(ex.Severity) {
 						ex.Severity = al.Severity
@@ -2062,6 +2083,7 @@ func businessSecurityEventToMonitorAlert(ev BusinessSecurityEvent, host string) 
 		MetricText:     ev.MetricText,
 		ThresholdText:  ev.ThresholdText,
 		Occurrences:    max(1, ev.HitCount),
+		IPGeos:         CloneIPGeos(ev.IPGeos),
 		TriggeredAt:    first,
 		LastSeenAt:     now,
 		AcknowledgedAt: ev.AcknowledgedAt,

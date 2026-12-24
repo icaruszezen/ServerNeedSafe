@@ -16,6 +16,7 @@ import (
 	"github.com/icaruszezen/ServerNeedSafe/internal/aiops"
 	"github.com/icaruszezen/ServerNeedSafe/internal/auth"
 	"github.com/icaruszezen/ServerNeedSafe/internal/business"
+	"github.com/icaruszezen/ServerNeedSafe/internal/ipgeo"
 	"github.com/icaruszezen/ServerNeedSafe/internal/mcp"
 	"github.com/icaruszezen/ServerNeedSafe/internal/monitor"
 	"github.com/icaruszezen/ServerNeedSafe/internal/newapi"
@@ -45,6 +46,7 @@ type Config struct {
 	AI                     *aiops.Service
 	Vuln                   *vuln.Service
 	QQBot                  *qqbot.Service
+	IPGeo                  *ipgeo.Service
 	Updater                *updater.Service
 	Auth                   *auth.Manager
 	StaticFS               fs.FS // Embedded frontend dist FS (optional in pure API unit tests)
@@ -54,6 +56,7 @@ type Config struct {
 	DisableAutoQQBot       bool
 	DisableAutoNewAPI      bool
 	DisableAutoBusiness    bool
+	DisableAutoIPGeo       bool
 }
 
 type Server struct {
@@ -73,6 +76,15 @@ func NewServer(cfg Config) *Server {
 	if cfg.Store != nil {
 		if cfg.SSH == nil {
 			cfg.SSH = sshmanager.NewManager(cfg.Store)
+		}
+		if cfg.IPGeo == nil {
+			cfg.IPGeo = ipgeo.NewService(ipgeo.Config{
+				Store:           cfg.Store,
+				DisableAutoLoop: cfg.DisableAutoIPGeo || cfg.DisableAutoUpdateCheck,
+			})
+		}
+		if cfg.IPGeo != nil {
+			cfg.Store.SetIPGeoResolver(cfg.IPGeo.LookupForVault)
 		}
 		if cfg.Monitor == nil {
 			cfg.Monitor = monitor.NewEngine(cfg.Store, cfg.SSH)
@@ -225,6 +237,9 @@ func NewServer(cfg Config) *Server {
 	if s.cfg.QQBot != nil {
 		s.cfg.QQBot.Start()
 	}
+	if s.cfg.IPGeo != nil {
+		s.cfg.IPGeo.Start()
+	}
 	if s.cfg.Updater != nil {
 		s.cfg.Updater.Start()
 	}
@@ -264,6 +279,9 @@ func (s *Server) Close() {
 	}
 	if s.cfg.QQBot != nil {
 		s.cfg.QQBot.Close()
+	}
+	if s.cfg.IPGeo != nil {
+		s.cfg.IPGeo.Close()
 	}
 	if s.cfg.SSH != nil {
 		s.cfg.SSH.CloseAllSessions()
@@ -545,6 +563,13 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/notifications/qqbot/reconnect", s.requireAuth(s.handleReconnectQQBot))
 	s.mux.HandleFunc("POST /api/notifications/qqbot/test-push", s.requireAuth(s.handleTestQQBotPush))
 	s.mux.HandleFunc("POST /api/notifications/qqbot/clear-logs", s.requireAuth(s.handleClearQQBotLogs))
+
+	// Offline IP Geolocation Database (ip2region IPv4 + IPv6)
+	s.mux.HandleFunc("GET /api/system/ipgeo/status", s.requireAuth(s.handleGetIPGeoStatus))
+	s.mux.HandleFunc("PUT /api/system/ipgeo/config", s.requireAuth(s.handleUpdateIPGeoConfig))
+	s.mux.HandleFunc("POST /api/system/ipgeo/sync", s.requireAuth(s.handleSyncIPGeoNow))
+	s.mux.HandleFunc("POST /api/system/ipgeo/upload", s.requireAuth(s.handleUploadIPGeoXDB))
+	s.mux.HandleFunc("POST /api/system/ipgeo/lookup", s.requireAuth(s.handleLookupIPGeo))
 
 	// GitHub Release Auto-Detection, China Mirror Probing & Self-Update
 	s.mux.HandleFunc("GET /api/system/update/status", s.requireAuth(s.handleGetUpdateStatus))
