@@ -3,6 +3,94 @@
 All notable changes to **ServerNeedSafe** are documented in this file.
 本文件记录 **ServerNeedSafe** 每个正式版本的中英文更新日志。
 
+## v2.15.0 (2026-12-24)
+
+## 中文更新说明
+
+> 本版本新增 ip2region 双栈离线 IP 归属能力，并全面增强 NewAPI/业务监控准确性、主机公网端口巡检、UFW 误报治理及多端界面稳定性。
+
+### ✨ 新功能与核心增强
+- 新增基于开源 `ip2region` 的纯 Go 双栈离线 IP 归属引引擎，支持 IPv4 与 IPv6 的按需拉取、定期更新、断网运行及本地 `.xdb` 热上传；后续更新不会膨胀 Git 仓库或 `.sns` 备份。(#66)
+- 为告警中心、单机安全视图、业务监控和 NewAPI 攻击视图自动补充 IP 地域、国家、运营商及内网、回环、Tailscale、CGNAT 等归属标签，并支持复制 IP 和按归属关键词搜索。(#66)
+- IP 归属信息已贯通飞书、钉钉、企业微信、通用 Webhook、QQ 机器人、告警智能建议、AI 深度诊断及外部 MCP 提示词。(#66)
+- 「告警信息」新增 **IP 归属库** 子标签，可独立管理 IPv4/IPv6 数据库、更新周期、自定义下载源，并即时查询任意 IP。(#66)
+- 新增业务资产域名**实时重新自动识别**接口；资产编辑弹窗可按本机反代、`/api/status` 和同机其他反代来源分类展示候选站点，一键核对填入且不会覆盖手工配置。(#64)
+
+### 🔒 安全监控与误报治理
+- 修正 NewAPI 与通用业务监控误判：大模型推理、静态资源、常见 `400/403/404/429/5xx`、控制台及成功充值场景不再重复触发流量、漏洞扫描、API Key 爆破或网关告警；全局策略和单资产均支持自定义 `cc_ignore_paths`。(#63)
+- 收紧 NewAPI 攻击规则：`/v1beta/*` 等推理路径仍可观测，但仅将真实 `401` 计入 API Key 枚举；充值爆破仅统计失败的 `POST /api/user/topup`，成功充值不再误报。(#63)
+- 修复 `/console` 被漏洞扫描误伤、Docker 日志生成虚假 `401`、推理路径上游 5xx 虚报及纯反代容器因缺少 `.git/.env` 被判定为高危的连带问题。(#63)
+- 严格优先采用本机反代域名，并隔离 Nginx `server {}` 块与容器端口边界，修复类似 `[OVH]1650 · new-api_1650` 被串识别为无关域名的问题；本机映射端口和容器 IP 不再依赖硬编码 `:3000`。(#64)
+- 扩展宝塔、OpenResty、1Panel 和 `nginx -T` 配置发现能力，同时修正端口子串匹配，避免 `:3000` 误中 `:30001`。(#64)
+- 加固 UFW 审计采集：使用 `ufw status verbose`，不过度截断 ALLOW/LIMIT 规则，并可在超时或无输出时降级读取 `ufw-user-input` 的 IPv4/IPv6 规则。(#64)
+- 修正 UFW 解析对多端口逗号、端口范围、目标 IP 前缀及全局/单 IP 黑名单的区分，仅把真正的全局 `DENY Anywhere` 计入拒绝策略。(#64)
+- 新增主机级 `expected_public_ports` 公网端口白名单，并支持在零 SSH/无 SSH 场景下即时重算安全巡检结论，避免合法自定义公网端口持续漂移。(#64)
+
+### 🐛 问题修复与稳定性提升
+- 修复漏洞监测页面和弹窗在桌面端、移动端无法正常纵向滚动的问题；统一使用标准工作区高度约束，解耦滚动容器与 Flex 布局，并保护弹窗、抽屉及底部操作栏不被挤出视口。(#61)
+- 完善移动端漏洞监测底部抽屉全宽适配，并补充滚动壳层、筛选区、空状态、同步表单及弹窗样式的静态回归测试。(#61)
+- 修复 NewAPI 自动发现去重和反代关联缺陷：主动发现解析出的站点、端口、反代及日志路径不再被信息不足的被动发现覆盖；发现数据会合并升级而非直接替换。(#63)
+- 修复同机 NewAPI 对外网站与本机回环地址未预填或静默回填、容器内真实本机地址仍被探测成错误状态的问题。(#63)
+- 修复站点发现中映射端口解析、循环地址探测、同机容器发现及域名优先级问题，使巡检与表单回填保持一致。(#63)
+- 将远程 SSH 和本地公网 TCP 探测改为并发执行：支持最多 8 个并行作业、32 端口单轮上限、限流、超时与上下文取消精确标记。父级上下文取消时不再误判为端口关闭或盲目回退本地探测。(#65)
+- 当外网探针就是巡检目标主机或指向相同主机 IP 时自动跳过自环 SSH 探测，保留透明代理哨兵并回退本地安全视角；端口按风险、Docker NAT 和普通监听口排序，探测任务并行执行以缩短巡检耗时。(#65)
+
+### ⚙️ 工程构建与运维体验
+- 补充 IPv4/IPv6 双栈、热替换、上游真实数据库校验、告警格式化和 IP 归属 API 的端到端测试。(#66)
+- 补充 NewAPI 误报、业务表单、域名识别、UFW 端口解析及主机策略回归测试。(#63)(#64)
+- 补充漏洞监测布局、桌面/移动端弹窗滚动及弹窗表单回归测试。(#61)
+- 补充 18/32 端口并发探测、限流重叠、上下文取消、真实 SSH 脚本及 POSIX/zsh 语法测试，并已完成 Go 与前端构建、Race 与静态验证。(#65)(#66)
+
+---
+
+## English Release Notes
+
+> This release adds dual-stack offline IP geolocation and significantly improves NewAPI and business monitoring accuracy, public TCP port auditing, UFW false-positive handling, and UI reliability.
+
+### ✨ New Features & Highlights
+- Added a zero-CGO Go engine powered by open-source `ip2region` for dual-stack IPv4 and IPv6 offline IP geolocation, with configurable synchronization, scheduled updates, offline operation, and hot replacement of local `.xdb` files. Database updates do not inflate the Git repository or `.sns` backups. (#66)
+- Automatically enriches the Alert Center, single-host security view, business monitoring, and NewAPI attack views with country, region, ISP, and classifications such as private network, loopback, Tailscale, and CGNAT. IP tags are copyable, and alert search now recognizes geographic keywords. (#66)
+- IP geolocation metadata now flows through Feishu, DingTalk, WeCom, generic Webhooks, QQ Bot notifications, alert advice, AI diagnostics, and external MCP prompts. (#66)
+- Added an **IP Geolocation Database** subtab under Alert Information for independent IPv4/IPv6 database management, update scheduling, custom source URLs, and live lookups for arbitrary addresses. (#66)
+- Added live business-domain re-identification: the asset editor now shows categorized candidates from local reverse proxies, `/api/status`, and other reverse proxies on the same host for one-click review, while preserving manually configured values. (#64)
+
+### 🔒 Security Monitoring & Hardening
+- Reduced NewAPI and general business-monitor false positives for LLM inference and static-resource paths, common `400/403/404/429/5xx` responses, console activity, and successful top-up operations. Global and per-asset rules now support custom `cc_ignore_paths`. (#63)
+- Tightened NewAPI attack detection: `/v1beta/*` and other inference prefixes remain observable, but only genuine `401` responses count toward API-key brute force; redemption brute-force now counts only failed `POST /api/user/topup` requests. (#63)
+- Fixed related false positives involving `/console` vulnerability scans, Docker log entries that fabricated client `401`s, inference-route upstream `5xx` events, and pure reverse-proxy containers being classified as high-risk without `.git/.env`. (#63)
+- Made local reverse-proxy matches authoritative over `/api/status` `server_address`, isolated Nginx `server {}` blocks and container port boundaries, and fixed names such as `[OVH]1650 · new-api_1650` being linked to an unrelated domain. (#64)
+- Added detection support for Baota, OpenResty, 1Panel, and `nginx -T` configurations, including proxy subconfiguration discovery and exact port matching so `:3000` no longer matches `:30001`. (#64)
+- Hardened UFW auditing by using `ufw status verbose`, preserving all ALLOW/LIMIT rules, and falling back to IPv4/IPv6 `ufw-user-input` rules through `iptables` or `ip6tables` when collection times out or returns no data. (#64)
+- Improved UFW parsing for comma-separated ports, ranges such as `39000:40000/tcp`, target-IP prefixes, and the distinction between global and per-IP deny rules. Only genuine global `DENY Anywhere` entries now affect the policy result. (#64)
+- Added host-level `expected_public_ports` allowlists and instant policy recalculation for SSH-disabled hosts, preventing legitimate custom public ports from drifting into recurring alerts. (#64)
+
+### 🐛 Bug Fixes & Reliability
+- Fixed vertical page and modal scrolling in the vulnerability monitor on desktop and mobile. Vulnerability views now use the standard workspace-height constraint and correctly separate scroll containers from Flex layout. (#61)
+- Improved mobile bottom-drawer dialogs and protected modal headers, bodies, tabs, footers, and action bars from overflow; added layout regression coverage for scrolling shells, filters, empty states, and settings forms. (#61)
+- Fixed NewAPI discovery deduplication and reverse-proxy correlation: passive discoveries no longer overwrite richer, actively resolved site, port, proxy, and log-path data. Discovery candidates now merge and upgrade existing records. (#63)
+- Fixed automatic discovery for on-host NewAPI public sites and loopback addresses, including silent form prefilling and container-internal loopback probing. (#63)
+- Fixed mapped-port parsing, loopback probing, same-host container discovery, and domain priority so discovery and asset audit behavior remain consistent. (#63)
+- Parallelized remote SSH and local public-TCP port probes with bounded worker pools, a 32-port-per-round limit, rate limiting, cancellation handling, and explicit `unchecked` states. Cancellation no longer causes a false closed result or an unnecessary local fallback. (#65)
+- Automatically skips a self-vantage probe when the probe host is the target server or shares its normalized IP/host; probes now run in parallel and are ordered by sensitive internal ports, Docker NAT ports, and remaining listeners. (#65)
+
+### ⚙️ Build, CI/CD & Developer Experience
+- Added dual-stack IP geolocation tests covering IPv4/IPv6 lookup, hot replacement, real upstream database validation, Webhook formatting, and API integration. (#66)
+- Added NewAPI false-positive, business form, domain re-identification, UFW parsing, and host-policy regression coverage. (#63)(#64)
+- Added vulnerability-monitor layout and desktop/mobile modal scrolling tests. (#61)
+- Added concurrency coverage for 18/32-port probing, limiter overlap, parent-context cancellation, real SSH probe scripts, and POSIX/zsh syntax; Go and frontend builds, race tests, vet, and static tests pass. (#65)(#66)
+
+---
+
+### Included Changes / 包含的变更
+
+- #61 fix(web): fix vulnerability monitor page and modal vertical scrolling (@icaruszezen)
+- #63 fix(newapi): 修复大模型 API 误报、自动识别预填/静默回填与回环 /api/status 探测 (@icaruszezen)
+- #64 fix(business,newapi,web): 修复 NewAPI 域名误识别、UFW 黑名单截断误判并补齐主机级预期公网端口白名单 (@icaruszezen)
+- #65 fix(business): parallelize public TCP port probing and skip self-vantage probes (@icaruszezen)
+- #66 feat(ipgeo): 接入开源 ip2region 双栈离线 IP 归属库并在告警与安全视图中自动展示 (@icaruszezen)
+
+**Full Changelog**: https://github.com/icaruszezen/ServerNeedSafe/compare/v2.14.0...v2.15.0
+
 ## v2.14.0 (2026-12-12)
 
 ## 中文更新说明
