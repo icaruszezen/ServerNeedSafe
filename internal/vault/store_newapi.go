@@ -703,12 +703,24 @@ func (s *Store) RecordNewAPIInspection(
 	s.newapiRT.HistoryByInstance[snap.InstanceID] = hist
 
 	// 2. Reconcile security events for this instance
-	incomingByDedup := make(map[string]NewAPISecurityEvent, len(incomingEvents))
-	for _, ev := range incomingEvents {
-		if ev.DedupKey == "" {
-			ev.DedupKey = fmt.Sprintf("newapi|%s|%s", snap.InstanceID, ev.RuleKind)
+	geoFn := s.getIPGeoResolver()
+	if geoFn != nil && len(snap.TopAttackers) > 0 {
+		for i := range snap.TopAttackers {
+			if info, ok := geoFn(snap.TopAttackers[i].IP); ok {
+				cp := info
+				snap.TopAttackers[i].Geo = &cp
+			}
 		}
-		incomingByDedup[ev.DedupKey] = ev
+	}
+	incomingByDedup := make(map[string]NewAPISecurityEvent, len(incomingEvents))
+	for i := range incomingEvents {
+		if incomingEvents[i].DedupKey == "" {
+			incomingEvents[i].DedupKey = fmt.Sprintf("newapi|%s|%s", snap.InstanceID, incomingEvents[i].RuleKind)
+		}
+		if geoFn != nil && len(incomingEvents[i].SourceIPs) > 0 {
+			incomingEvents[i].IPGeos = resolveIPGeoMapWithFn(geoFn, incomingEvents[i].SourceIPs)
+		}
+		incomingByDedup[incomingEvents[i].DedupKey] = incomingEvents[i]
 	}
 
 	for _, ev := range incomingEvents {
@@ -741,6 +753,9 @@ func (s *Store) RecordNewAPIInspection(
 				ex.MetricText = ev.MetricText
 				ex.ThresholdText = ev.ThresholdText
 				ex.SourceIPs = mergeUniqueStringsCapped(ex.SourceIPs, ev.SourceIPs, 30)
+				if geoFn != nil && len(ex.SourceIPs) > 0 {
+					ex.IPGeos = resolveIPGeoMapWithFn(geoFn, ex.SourceIPs)
+				}
 				ex.TargetPaths = mergeUniqueStringsCapped(ex.TargetPaths, ev.TargetPaths, 20)
 				ex.TargetPorts = mergeUniqueInts(ex.TargetPorts, ev.TargetPorts, 20)
 				ex.EvidenceSamples = mergeUniqueStringsCapped(ex.EvidenceSamples, ev.EvidenceSamples, 8)
@@ -825,6 +840,9 @@ func (s *Store) RecordNewAPIInspection(
 					ex.Detail = al.Detail
 					ex.MetricText = al.MetricText
 					ex.ThresholdText = al.ThresholdText
+					if len(al.IPGeos) > 0 {
+						ex.IPGeos = CloneIPGeos(al.IPGeos)
+					}
 					if severityRank(al.Severity) > severityRank(ex.Severity) {
 						ex.Severity = al.Severity
 					}
@@ -1063,8 +1081,9 @@ func newAPISecurityEventToMonitorAlert(ev NewAPISecurityEvent, host string) Moni
 		Detail:        strings.Join(detailParts, " | "),
 		MetricText:    ev.MetricText,
 		ThresholdText: ev.ThresholdText,
-		Occurrences:   max(1, ev.HitCount),
-		TriggeredAt:   first,
+		Occurrences:    max(1, ev.HitCount),
+		IPGeos:         CloneIPGeos(ev.IPGeos),
+		TriggeredAt:    first,
 		LastSeenAt:    now,
 		AcknowledgedAt: ev.AcknowledgedAt,
 		ResolvedAt:     ev.ResolvedAt,

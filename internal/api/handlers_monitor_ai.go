@@ -242,7 +242,7 @@ func (s *Server) handleListMonitorAlerts(w http.ResponseWriter, r *http.Request)
 			continue
 		}
 		if search != "" {
-			hay := strings.ToLower(al.Title + " " + al.Detail + " " + al.ServerName + " " + al.Host + " " + al.RuleName + " " + al.RuleKind + " " + al.MetricText)
+			hay := strings.ToLower(al.Title + " " + al.Detail + " " + al.ServerName + " " + al.Host + " " + al.RuleName + " " + al.RuleKind + " " + al.MetricText + " " + vault.IPGeoSearchText(al.IPGeos))
 			if !strings.Contains(hay, search) {
 				continue
 			}

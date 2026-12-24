@@ -13,6 +13,7 @@ import {
   Copy,
   Eye,
   Filter,
+  Globe,
   Layers,
   List,
   Play,
@@ -32,6 +33,7 @@ import {
 import { api } from '../api';
 import { buildAlertMCPPrompt } from '../utils/alertMcpPrompt';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { ipGeoBadgeTone, ipGeoEntriesList } from '../utils/ipGeo';
 import { qqGatewayStateMeta } from '../utils/qqbotIntents';
 import type {
   AlertQuickAction,
@@ -40,9 +42,10 @@ import type {
   ServerView,
 } from '../types';
 import { formatDateTime } from './MonitorCharts';
+import { IPGeoPanel } from './IPGeoPanel';
 import { QQBotNotificationPanel } from './QQBotNotificationPanel';
 
-export type AlertCenterSubTab = 'alerts' | 'qqbot';
+export type AlertCenterSubTab = 'alerts' | 'qqbot' | 'ipgeo';
 
 export interface AlertTargetNavigation {
   serverId: string;
@@ -136,6 +139,12 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
     state: string;
     connected: boolean;
   } | null>(null);
+  const [ipGeoStatus, setIpGeoStatus] = useState<{
+    enabled: boolean;
+    ready: boolean;
+    fullReady: boolean;
+    syncing: boolean;
+  } | null>(null);
   const [alerts, setAlerts] = useState<MonitorAlert[]>([]);
   const [globalSummary, setGlobalSummary] = useState<AlertSummaryStats | null>(null);
   const [scopedSummary, setScopedSummary] = useState<AlertSummaryStats | null>(null);
@@ -197,6 +206,17 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
           enabled: Boolean(ov.settings.enabled),
           state: ov.runtime.state,
           connected: Boolean(ov.runtime.connected),
+        })
+      )
+      .catch(() => {});
+    void api
+      .getIPGeoStatus()
+      .then((st) =>
+        setIpGeoStatus({
+          enabled: Boolean(st.settings.enabled),
+          ready: Boolean(st.ready),
+          fullReady: Boolean(st.full_ready),
+          syncing: Boolean(st.syncing),
         })
       )
       .catch(() => {});
@@ -578,6 +598,7 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
     const quickCount = advice?.quick_actions?.length || 0;
     const runbookCount = advice?.runbooks?.length || 0;
     const headline = formatAlertHeadline(al.title, al.server_name);
+    const ipGeoEntries = ipGeoEntriesList(al.ip_geos);
 
     return (
       <article
@@ -703,6 +724,31 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
                   <span className="al-rule-tag">{al.rule_name}</span>
                   <span className="al-detail-desc">{al.detail}</span>
                 </div>
+                {ipGeoEntries.length > 0 && (
+                  <div
+                    className="al-ipgeo-strip"
+                    onClick={(e) => e.stopPropagation()}
+                    aria-label="告警涉及 IP 归属"
+                  >
+                    {ipGeoEntries.slice(0, 6).map((geo) => (
+                      <button
+                        key={geo.ip}
+                        type="button"
+                        className={`ipgeo-chip tone-${ipGeoBadgeTone(geo.scope)}`}
+                        onClick={() => void handleCopyCommand(`ip-${al.id}-${geo.ip}`, geo.ip)}
+                        title={`点击复制 IP ${geo.ip}（来源: ${geo.source || 'builtin'}）`}
+                      >
+                        <Globe size={11.5} className="ipgeo-chip-icon" />
+                        <span className="mono ipgeo-chip-ip">{geo.ip}</span>
+                        <span className="ipgeo-chip-sep">·</span>
+                        <span className="ipgeo-chip-label">{geo.label}</span>
+                      </button>
+                    ))}
+                    {ipGeoEntries.length > 6 && (
+                      <span className="muted-inline">+{ipGeoEntries.length - 6} 个 IP</span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className={`al-metric-box tone-${tone} mono`}>
@@ -1082,6 +1128,38 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
               </span>
             )}
           </button>
+          <button
+            type="button"
+            id="alert-subtab-ipgeo-btn"
+            className={`mon-subtab-btn ${subTab === 'ipgeo' ? 'active' : ''}`}
+            onClick={() => setSubTab('ipgeo')}
+          >
+            <Globe size={14} />
+            IP 归属库
+            {ipGeoStatus && (
+              <span
+                className={`mon-tab-count ${
+                  !ipGeoStatus.enabled
+                    ? ''
+                    : ipGeoStatus.syncing
+                    ? 'amber'
+                    : ipGeoStatus.fullReady
+                    ? 'teal'
+                    : 'amber'
+                }`}
+              >
+                {!ipGeoStatus.enabled
+                  ? '已停用'
+                  : ipGeoStatus.syncing
+                  ? '同步中'
+                  : ipGeoStatus.fullReady
+                  ? '双栈就绪'
+                  : ipGeoStatus.ready
+                  ? '部分就绪'
+                  : '待拉取'}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -1089,6 +1167,11 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
         {subTab === 'qqbot' ? (
           <QQBotNotificationPanel
             onStatusChange={(st) => setQqStatus(st)}
+            onNotify={onNotify}
+          />
+        ) : subTab === 'ipgeo' ? (
+          <IPGeoPanel
+            onStatusChange={(st) => setIpGeoStatus(st)}
             onNotify={onNotify}
           />
         ) : (
@@ -1383,7 +1466,7 @@ export const AlertCenter: React.FC<AlertCenterProps> = ({
                 </span>
                 <input
                   className="input al-search-input"
-                  placeholder="搜索告警标题、详情、主机名或指标..."
+                  placeholder="搜索告警标题、详情、主机名、IP 或归属地域/运营商..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                 />

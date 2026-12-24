@@ -496,6 +496,75 @@ export interface ServerSecurityBaseline {
   updated_at?: string;
 }
 
+export interface IPGeoInfo {
+  ip: string;
+  scope: 'public' | 'private' | 'loopback' | 'cgnat' | 'link_local' | 'reserved' | 'unknown' | string;
+  country?: string;
+  country_code?: string;
+  province?: string;
+  city?: string;
+  isp?: string;
+  label: string;
+  source?: string;
+}
+
+export interface IPGeoSettings {
+  enabled: boolean;
+  auto_update_enabled: boolean;
+  update_interval_days: number;
+  custom_v4_url?: string;
+  custom_v6_url?: string;
+  initialized?: boolean;
+}
+
+export interface IPGeoDBFileStatus {
+  ip_version: 4 | 6 | number;
+  file_name: string;
+  loaded: boolean;
+  structure_version?: number;
+  file_size_bytes?: number;
+  built_at?: string;
+  updated_at?: string;
+  origin?: string;
+  source_detail?: string;
+  last_error?: string;
+}
+
+export interface IPGeoStatusView {
+  settings: IPGeoSettings;
+  data_dir: string;
+  ready: boolean;
+  full_ready: boolean;
+  syncing: boolean;
+  ipv4: IPGeoDBFileStatus;
+  ipv6: IPGeoDBFileStatus;
+  last_sync_at?: string;
+  last_sync_error?: string;
+  next_auto_sync_at?: string;
+  mirror_mode: string;
+  cache_entries: number;
+  default_v4_url: string;
+  default_v6_url: string;
+}
+
+export interface IPGeoSyncResult {
+  ipv4_updated: boolean;
+  ipv6_updated: boolean;
+  ipv4_error?: string;
+  ipv6_error?: string;
+  status: IPGeoStatusView;
+}
+
+export interface IPGeoLookupResponse {
+  ok: boolean;
+  ip: string;
+  ip_version: number;
+  found: boolean;
+  enabled: boolean;
+  db_loaded: boolean;
+  geo?: IPGeoInfo;
+}
+
 export interface SecurityPostureStat {
   active_users?: LoggedInUserStat[];
   ssh_failed_recent: number;
@@ -517,6 +586,7 @@ export interface SecurityPostureStat {
   recent_ssh_logins?: SSHLoginEvent[];
   new_ssh_login_ips?: string[];
   ssh_weak_configs?: string[];
+  ip_geos?: Record<string, IPGeoInfo>;
 }
 
 export interface MonitorSamplePoint {
@@ -750,6 +820,7 @@ export interface MonitorAlert {
   metric_text: string;
   threshold_text?: string;
   occurrences: number;
+  ip_geos?: Record<string, IPGeoInfo>;
   triggered_at: string;
   last_seen_at: string;
   acknowledged_at?: string;
@@ -2318,6 +2389,7 @@ export interface NewAPIAttackerStat {
   sample_paths?: string[];
   max_severity: AlertSeverity;
   is_private_or_cdn?: boolean;
+  geo?: IPGeoInfo;
   last_seen_at: string;
 }
 
@@ -2426,6 +2498,7 @@ export interface NewAPISecurityEvent {
   threshold_text?: string;
   data_source: string;
   source_ips?: string[];
+  ip_geos?: Record<string, IPGeoInfo>;
   target_paths?: string[];
   target_ports?: number[];
   hit_count: number;
@@ -3231,6 +3304,7 @@ export interface BusinessSecurityEvent {
   choke_point?: string;
   remediation_hint?: string;
   source_ips?: string[];
+  ip_geos?: Record<string, IPGeoInfo>;
   target_paths?: string[];
   target_ports?: number[];
   hit_count: number;

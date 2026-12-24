@@ -180,6 +180,7 @@ func cloneMonitorAlert(al MonitorAlert) MonitorAlert {
 		cp.ResolvedAt = &t
 	}
 	cp.EventFingerprints = slices.Clone(al.EventFingerprints)
+	cp.IPGeos = CloneIPGeos(al.IPGeos)
 	return cp
 }
 
@@ -541,6 +542,7 @@ func cloneSnapshot(in *ServerMonitorSnapshot) *ServerMonitorSnapshot {
 	cp.Security.RecentSSHLogins = slices.Clone(in.Security.RecentSSHLogins)
 	cp.Security.NewSSHLoginIPs = slices.Clone(in.Security.NewSSHLoginIPs)
 	cp.Security.SSHWeakConfigs = slices.Clone(in.Security.SSHWeakConfigs)
+	cp.Security.IPGeos = CloneIPGeos(in.Security.IPGeos)
 	return &cp
 }
 
@@ -1727,6 +1729,7 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 	}
 
 	webhookURL = monSettings.WebhookURL
+	geoFn := s.getIPGeoResolver()
 	now := time.Now().UTC()
 
 	s.rtMu.Lock()
@@ -1941,6 +1944,11 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 			}
 		}
 
+		// Enrich security posture snapshot with offline IP geolocation metadata
+		if geoFn != nil && incoming.Reachable {
+			enrichSnapshotSecurityIPGeosWithFn(geoFn, incoming)
+		}
+
 		// Evaluate candidate breaches (filtering out discrete event fingerprints already manually handled)
 		currentEventFPs := make(map[string]map[string]bool)
 		breaches := evaluateSnapshotRules(incoming, srvCfg, monSettings, rules, hostPolicies[srvCfg.ID], driftedPorts, mon.HandledEvents, currentEventFPs)
@@ -1967,6 +1975,9 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 					al.MetricText = b.MetricText
 					al.ThresholdText = b.ThresholdText
 					al.ManualResolve = b.ManualResolve || ruleManualResolveMap[b.RuleKind]
+					if geoFn != nil {
+						enrichAlertIPGeosWithFn(geoFn, al)
+					}
 					mergedFPs, hasNewEvent := mergeEventFingerprints(al.EventFingerprints, b.EventFingerprints, 50)
 					al.EventFingerprints = mergedFPs
 					if len(b.EventFingerprints) == 0 && al.ManualResolve {
@@ -2012,6 +2023,9 @@ func (s *Store) RecordMonitorSnapshots(snapshots []*ServerMonitorSnapshot) (trig
 					EventFingerprints: slices.Clone(b.EventFingerprints),
 					TriggeredAt:       incoming.CollectedAt,
 					LastSeenAt:        incoming.CollectedAt,
+				}
+				if geoFn != nil {
+					enrichAlertIPGeosWithFn(geoFn, &newAlert)
 				}
 				mon.Alerts = append([]MonitorAlert{newAlert}, mon.Alerts...)
 				triggered = append(triggered, cloneMonitorAlert(newAlert))
@@ -2313,8 +2327,13 @@ func (s *Store) GetMonitorOverview() (*MonitorOverviewData, error) {
 
 	alertLimit := min(100, len(mon.Alerts))
 	alertsOut := make([]MonitorAlert, alertLimit)
+	ovGeoFn := s.getIPGeoResolver()
 	for i := 0; i < alertLimit; i++ {
-		alertsOut[i] = cloneMonitorAlert(mon.Alerts[i])
+		cp := cloneMonitorAlert(mon.Alerts[i])
+		if ovGeoFn != nil {
+			enrichAlertIPGeosWithFn(ovGeoFn, &cp)
+		}
+		alertsOut[i] = cp
 	}
 
 	return &MonitorOverviewData{
@@ -2365,6 +2384,10 @@ func (s *Store) GetServerMonitorDetail(serverID string, rangeDur time.Duration) 
 	if snap != nil && len(snap.ListeningPorts) > 0 {
 		AnnotateListeningPorts(snap.ListeningPorts, monSettings, targetCfg)
 	}
+	geoFn := s.getIPGeoResolver()
+	if geoFn != nil && snap != nil {
+		enrichSnapshotSecurityIPGeosWithFn(geoFn, snap)
+	}
 	allPoints := mon.HistoryByServer[serverID]
 
 	var filtered []MonitorSamplePoint
@@ -2385,7 +2408,11 @@ func (s *Store) GetServerMonitorDetail(serverID string, rangeDur time.Duration) 
 	var srvAlerts []MonitorAlert
 	for _, al := range mon.Alerts {
 		if al.ServerID == serverID {
-			srvAlerts = append(srvAlerts, cloneMonitorAlert(al))
+			cp := cloneMonitorAlert(al)
+			if geoFn != nil {
+				enrichAlertIPGeosWithFn(geoFn, &cp)
+			}
+			srvAlerts = append(srvAlerts, cp)
 		}
 	}
 	if srvAlerts == nil {
@@ -2526,6 +2553,7 @@ func (s *Store) ListMonitorAlerts(statusFilter, serverID string, limit int) ([]M
 		return []MonitorAlert{}, nil
 	}
 
+	geoFn := s.getIPGeoResolver()
 	var out []MonitorAlert
 	for _, al := range mon.Alerts {
 		if serverID != "" && al.ServerID != serverID {
@@ -2541,7 +2569,11 @@ func (s *Store) ListMonitorAlerts(statusFilter, serverID string, limit int) ([]M
 				continue
 			}
 		}
-		out = append(out, cloneMonitorAlert(al))
+		cp := cloneMonitorAlert(al)
+		if geoFn != nil {
+			enrichAlertIPGeosWithFn(geoFn, &cp)
+		}
+		out = append(out, cp)
 		if limit > 0 && len(out) >= limit {
 			break
 		}

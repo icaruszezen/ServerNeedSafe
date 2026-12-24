@@ -386,7 +386,10 @@ func buildAlertAIPrompt(al vault.MonitorAlert, advice *AlertAdvice) string {
 		sb.WriteString("\n")
 	}
 	if al.Detail != "" {
-		sb.WriteString(fmt.Sprintf("- 告警详情：%s\n", al.Detail))
+		sb.WriteString(fmt.Sprintf("- 告警详情：%s\n", vault.FormatAlertDetailWithIPGeos(al.Detail, al.IPGeos)))
+	}
+	if len(al.IPGeos) > 0 {
+		sb.WriteString(fmt.Sprintf("- 涉及 IP 归属：%s\n", formatAlertIPGeoSummary(al.IPGeos)))
 	}
 	if advice != nil && len(advice.Evidence) > 0 {
 		sb.WriteString("- 最新监控快照线索：\n")
@@ -519,7 +522,10 @@ func buildAlertMCPPrompt(al vault.MonitorAlert, snap *vault.ServerMonitorSnapsho
 		sb.WriteString("\n")
 	}
 	if detail := strings.TrimSpace(al.Detail); detail != "" {
-		sb.WriteString(fmt.Sprintf("- 告警详情：%s\n", detail))
+		sb.WriteString(fmt.Sprintf("- 告警详情：%s\n", vault.FormatAlertDetailWithIPGeos(detail, al.IPGeos)))
+	}
+	if len(al.IPGeos) > 0 {
+		sb.WriteString(fmt.Sprintf("- 涉及 IP 归属：%s\n", formatAlertIPGeoSummary(al.IPGeos)))
 	}
 	if advice != nil {
 		if summary := strings.TrimSpace(advice.Summary); summary != "" {
@@ -1596,7 +1602,11 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 		topIP := ""
 		if snap != nil {
 			if len(snap.Security.TopFailedIPs) > 0 {
-				adv.Evidence = append(adv.Evidence, "高频失败来源 IP："+strings.Join(snap.Security.TopFailedIPs, ", "))
+				formattedIPs := make([]string, 0, len(snap.Security.TopFailedIPs))
+				for _, raw := range snap.Security.TopFailedIPs {
+					formattedIPs = append(formattedIPs, vault.FormatIPWithGeo(raw, al.IPGeos))
+				}
+				adv.Evidence = append(adv.Evidence, "高频失败来源 IP："+strings.Join(formattedIPs, ", "))
 				topIP = sanitizeIP(snap.Security.TopFailedIPs[0])
 			}
 			if len(snap.Security.SSHWeakConfigs) > 0 {
@@ -1604,7 +1614,7 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 			}
 		}
 		if topIP != "" {
-			adv.Summary = fmt.Sprintf("检测到高频 SSH 暴力破解（首要来源 %s），建议立即封禁恶意 IP 并禁用密码登录/部署 Fail2ban", topIP)
+			adv.Summary = fmt.Sprintf("检测到高频 SSH 暴力破解（首要来源 %s），建议立即封禁恶意 IP 并禁用密码登录/部署 Fail2ban", vault.FormatIPWithGeo(topIP, al.IPGeos))
 		} else {
 			adv.Summary = "近 15 分钟检测到高频 SSH 登录失败爆破，建议核查攻击源 IP、封禁恶意来源并启用纯密钥登录"
 		}
@@ -1819,7 +1829,7 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 				if i >= 5 {
 					break
 				}
-				adv.Evidence = append(adv.Evidence, fmt.Sprintf("外联 %s:%d — 进程 %s (PID %d · %s)", oc.RemoteIP, oc.RemotePort, fallbackStr(oc.Process, "unknown"), oc.PID, oc.Reason))
+				adv.Evidence = append(adv.Evidence, fmt.Sprintf("外联 %s:%d — 进程 %s (PID %d · %s)", vault.FormatIPWithGeo(oc.RemoteIP, al.IPGeos), oc.RemotePort, fallbackStr(oc.Process, "unknown"), oc.PID, oc.Reason))
 			}
 		}
 		adv.Summary = "检测到连接至高危/矿池特征端口的异常外联，建议核查发起进程归属，必要时阻断外联并排查入侵"
@@ -1843,7 +1853,8 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 			targetIP = vault.NormalizeSSHLoginIP(snap.Security.NewSSHLoginIPs[0])
 		}
 		if targetIP != "" {
-			adv.Evidence = append(adv.Evidence, "待核实新来源 IP："+targetIP)
+			targetDisplay := vault.FormatIPWithGeo(targetIP, al.IPGeos)
+			adv.Evidence = append(adv.Evidence, "待核实新来源 IP："+targetDisplay)
 			if snap != nil {
 				loginShown := 0
 				for _, ev := range snap.Security.RecentSSHLogins {
@@ -1854,7 +1865,7 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 						break
 					}
 					loginShown++
-					adv.Evidence = append(adv.Evidence, fmt.Sprintf("近期成功登录：%s@%s (%s · %s)", ev.User, targetIP, fallbackStr(ev.Method, "ssh"), fallbackStr(ev.Timestamp, "近期")))
+					adv.Evidence = append(adv.Evidence, fmt.Sprintf("近期成功登录：%s@%s (%s · %s)", ev.User, targetDisplay, fallbackStr(ev.Method, "ssh"), fallbackStr(ev.Timestamp, "近期")))
 				}
 				activeShown := 0
 				for _, u := range snap.Security.ActiveUsers {
@@ -1865,18 +1876,22 @@ func BuildAlertAdviceWithPortBaseline(al vault.MonitorAlert, snap *vault.ServerM
 						break
 					}
 					activeShown++
-					adv.Evidence = append(adv.Evidence, fmt.Sprintf("当前在线会话：%s@%s (%s · %s)", u.User, targetIP, u.TTY, fallbackStr(u.LoginTime, "活跃")))
+					adv.Evidence = append(adv.Evidence, fmt.Sprintf("当前在线会话：%s@%s (%s · %s)", u.User, targetDisplay, u.TTY, fallbackStr(u.LoginTime, "活跃")))
 				}
 			}
-			adv.Summary = fmt.Sprintf("检测到未在已知基线中的来源 IP %s 成功登录 SSH；该告警不会自动恢复，确认合法可一键「信任该 IP」，异常请排查后「标记已解决」", targetIP)
+			adv.Summary = fmt.Sprintf("检测到未在已知基线中的来源 IP %s 成功登录 SSH；该告警不会自动恢复，确认合法可一键「信任该 IP」，异常请排查后「标记已解决」", targetDisplay)
 		} else {
 			if snap != nil && len(snap.Security.NewSSHLoginIPs) > 0 {
-				adv.Evidence = append(adv.Evidence, "新来源登录 IP："+strings.Join(snap.Security.NewSSHLoginIPs, ", "))
+				formattedNew := make([]string, 0, len(snap.Security.NewSSHLoginIPs))
+				for _, raw := range snap.Security.NewSSHLoginIPs {
+					formattedNew = append(formattedNew, vault.FormatIPWithGeo(raw, al.IPGeos))
+				}
+				adv.Evidence = append(adv.Evidence, "新来源登录 IP："+strings.Join(formattedNew, ", "))
 				for i, ev := range snap.Security.RecentSSHLogins {
 					if i >= 3 {
 						break
 					}
-					adv.Evidence = append(adv.Evidence, fmt.Sprintf("近期成功登录：%s@%s (%s · %s)", ev.User, ev.FromIP, ev.Method, ev.Timestamp))
+					adv.Evidence = append(adv.Evidence, fmt.Sprintf("近期成功登录：%s@%s (%s · %s)", ev.User, vault.FormatIPWithGeo(ev.FromIP, al.IPGeos), ev.Method, ev.Timestamp))
 				}
 			}
 			adv.Summary = "检测到未在已知基线中的新来源 IP 成功登录 SSH；该告警不会自动恢复，请人工核实后「信任该 IP」或「标记已解决」"
@@ -2174,4 +2189,22 @@ func fallbackStr(val, fb string) string {
 		return val
 	}
 	return fb
+}
+
+func formatAlertIPGeoSummary(ipGeos map[string]vault.IPGeoInfo) string {
+	if len(ipGeos) == 0 {
+		return ""
+	}
+	ips := make([]string, 0, len(ipGeos))
+	for ip, geo := range ipGeos {
+		if ip != "" && strings.TrimSpace(geo.Label) != "" {
+			ips = append(ips, ip)
+		}
+	}
+	slices.Sort(ips)
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, fmt.Sprintf("%s (%s)", ip, ipGeos[ip].Label))
+	}
+	return strings.Join(parts, "；")
 }

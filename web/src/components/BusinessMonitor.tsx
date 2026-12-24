@@ -49,6 +49,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { ipGeoBadgeTone, lookupIPGeo, matchesIPGeoQuery } from '../utils/ipGeo';
 import { formatDateTime } from './MonitorCharts';
 import type {
   AlertSeverity,
@@ -1766,7 +1767,8 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
         ev.summary.toLowerCase().includes(q) ||
         (ev.asset_name || '').toLowerCase().includes(q) ||
         (ev.server_name || '').toLowerCase().includes(q) ||
-        (ev.source_ips || []).some((ip) => ip.includes(q))
+        (ev.source_ips || []).some((ip) => ip.includes(q)) ||
+        matchesIPGeoQuery(q, ev.ip_geos)
       );
     });
   }, [overview, eventStatusFilter, eventScopeFilter, eventCatFilter, eventSevFilter, eventSearch]);
@@ -2330,13 +2332,18 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   <tbody>
                     {overview.top_attackers.slice(0, 12).map((atk) => (
                       <tr key={atk.ip}>
-                        <td className="mono">
-                          {atk.ip}
-                          {atk.is_private_or_cdn && (
-                            <span className="pill pill-amber" style={{ marginLeft: 6 }}>
-                              CDN/内网
-                            </span>
-                          )}
+                        <td>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="mono">{atk.ip}</span>
+                            {atk.geo?.label && (
+                              <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(atk.geo.scope)}`}>
+                                {atk.geo.label}
+                              </span>
+                            )}
+                            {atk.is_private_or_cdn && (
+                              <span className="pill pill-amber">CDN/内网</span>
+                            )}
+                          </div>
                         </td>
                         <td className="mono text-danger">{atk.attack_hits}</td>
                         <td className="mono">
@@ -4069,25 +4076,33 @@ ${ev.choke_point ? `- 建议阻断点：${ev.choke_point}\n` : ''}${ev.evidence_
                   )}
                   {ev.source_ips && ev.source_ips.length > 0 && (
                     <div className="na-event-ips">
-                      {ev.source_ips.slice(0, 8).map((ip) => (
-                        <span key={ip} className="na-ip-chip mono">
-                          {ip}
-                          <button
-                            type="button"
-                            className="na-ip-chip-btn"
-                            onClick={() => handleAddWhitelist(ip, ev.asset_id || '')}
-                          >
-                            加白
-                          </button>
-                          <button
-                            type="button"
-                            className="na-ip-chip-btn"
-                            onClick={() => setBlockModal({ ip, serverId: ev.server_id })}
-                          >
-                            封禁
-                          </button>
-                        </span>
-                      ))}
+                      {ev.source_ips.slice(0, 8).map((ip) => {
+                        const geo = lookupIPGeo(ip, ev.ip_geos);
+                        return (
+                          <span key={ip} className="na-ip-chip">
+                            <span className="mono">{ip}</span>
+                            {geo && (
+                              <span className={`ipgeo-inline-tag tone-${ipGeoBadgeTone(geo.scope)}`}>
+                                {geo.label}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="na-ip-chip-btn"
+                              onClick={() => handleAddWhitelist(ip, ev.asset_id || '')}
+                            >
+                              加白
+                            </button>
+                            <button
+                              type="button"
+                              className="na-ip-chip-btn"
+                              onClick={() => setBlockModal({ ip, serverId: ev.server_id })}
+                            >
+                              封禁
+                            </button>
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {ev.evidence_samples && ev.evidence_samples.length > 0 && (

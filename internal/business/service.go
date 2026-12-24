@@ -2733,7 +2733,12 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 
 	topAttackers := make([]vault.NewAPIAttackerStat, 0, len(attackerAgg))
 	for _, a := range attackerAgg {
-		topAttackers = append(topAttackers, *a)
+		cp := *a
+		if info, ok := s.store.ResolveIPGeo(cp.IP); ok {
+			g := info
+			cp.Geo = &g
+		}
+		topAttackers = append(topAttackers, cp)
 	}
 	sort.Slice(topAttackers, func(i, j int) bool {
 		if topAttackers[i].MaxSeverity != topAttackers[j].MaxSeverity {
@@ -2744,6 +2749,15 @@ func (s *Service) BuildOverview() (*OverviewResponse, error) {
 	kpi.UniqueAttackerIPs = len(topAttackers)
 	if len(topAttackers) > 20 {
 		topAttackers = topAttackers[:20]
+	}
+
+	// Dynamically enrich historical/live business events with current IP geolocation metadata
+	for i := range rt.Events {
+		if len(rt.Events[i].SourceIPs) > 0 {
+			if resolved := s.store.ResolveIPGeoMap(rt.Events[i].SourceIPs); len(resolved) > 0 {
+				rt.Events[i].IPGeos = resolved
+			}
+		}
 	}
 
 	enabledBackupIDs := make(map[string]bool, len(cfgView.BackupTargets))
@@ -2835,7 +2849,21 @@ func (s *Service) BuildAssetDetail(assetID string) (*AssetDetailResponse, error)
 	assetEvents := make([]vault.BusinessSecurityEvent, 0)
 	for _, ev := range rt.Events {
 		if ev.AssetID == assetID || (target.ServerID != "" && ev.Scope == "host" && ev.ServerID == target.ServerID) {
+			if len(ev.SourceIPs) > 0 {
+				if resolved := s.store.ResolveIPGeoMap(ev.SourceIPs); len(resolved) > 0 {
+					ev.IPGeos = resolved
+				}
+			}
 			assetEvents = append(assetEvents, ev)
+		}
+	}
+	assetSnap := rt.AssetSnapshots[assetID]
+	if assetSnap != nil && len(assetSnap.TopAttackers) > 0 {
+		for i := range assetSnap.TopAttackers {
+			if info, ok := s.store.ResolveIPGeo(assetSnap.TopAttackers[i].IP); ok {
+				g := info
+				assetSnap.TopAttackers[i].Geo = &g
+			}
 		}
 	}
 	assetChains := make([]vault.AttackChainFinding, 0)
@@ -2858,7 +2886,7 @@ func (s *Service) BuildAssetDetail(assetID string) (*AssetDetailResponse, error)
 		Asset:        *target,
 		ServerName:   srvName,
 		ServerHost:   srvHost,
-		Snapshot:     rt.AssetSnapshots[assetID],
+		Snapshot:     assetSnap,
 		HostSnapshot: hostSnap,
 		Series:       series,
 		Events:       assetEvents,

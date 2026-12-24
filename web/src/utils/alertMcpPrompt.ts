@@ -118,6 +118,15 @@ export function buildAlertMCPPrompt(al: MonitorAlert, server?: ServerView): stri
   if (al.detail) {
     lines.push(`- 告警详情：${al.detail}`);
   }
+  if (al.ip_geos && Object.keys(al.ip_geos).length > 0) {
+    const geoParts = Object.entries(al.ip_geos)
+      .filter(([, g]) => Boolean(g?.label))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([ip, g]) => `${ip} (${g.label})`);
+    if (geoParts.length > 0) {
+      lines.push(`- 涉及 IP 归属：${geoParts.join('；')}`);
+    }
+  }
 
   const advice = al.advice;
   if (advice?.summary) {

@@ -254,6 +254,7 @@ type NewAPIAttackerStat struct {
 	SamplePaths    []string      `json:"sample_paths,omitempty"`
 	MaxSeverity    AlertSeverity `json:"max_severity"`
 	IsPrivateOrCDN bool          `json:"is_private_or_cdn,omitempty"`
+	Geo            *IPGeoInfo    `json:"geo,omitempty"`
 	LastSeenAt     time.Time     `json:"last_seen_at"`
 }
 
@@ -367,8 +368,9 @@ type NewAPISecurityEvent struct {
 	MetricText      string        `json:"metric_text,omitempty"`
 	ThresholdText   string        `json:"threshold_text,omitempty"`
 	DataSource      string        `json:"data_source"` // reverse_proxy_log, docker_logs, host_port_fw, admin_api, container_inspect, site_probe
-	SourceIPs       []string      `json:"source_ips,omitempty"`
-	TargetPaths     []string      `json:"target_paths,omitempty"`
+	SourceIPs       []string             `json:"source_ips,omitempty"`
+	IPGeos          map[string]IPGeoInfo `json:"ip_geos,omitempty"`
+	TargetPaths     []string             `json:"target_paths,omitempty"`
 	TargetPorts     []int         `json:"target_ports,omitempty"`
 	HitCount        int           `json:"hit_count"`
 	EvidenceSamples []string      `json:"evidence_samples,omitempty"` // strictly secret-redacted
@@ -1123,6 +1125,10 @@ func cloneNewAPISnapshot(in *NewAPIInstanceSnapshot) *NewAPIInstanceSnapshot {
 		for i, a := range in.TopAttackers {
 			a.TopRules = slices.Clone(a.TopRules)
 			a.SamplePaths = slices.Clone(a.SamplePaths)
+			if a.Geo != nil {
+				g := *a.Geo
+				a.Geo = &g
+			}
 			cp.TopAttackers[i] = a
 		}
 	}
@@ -1134,6 +1140,7 @@ func cloneNewAPISnapshot(in *NewAPIInstanceSnapshot) *NewAPIInstanceSnapshot {
 func cloneNewAPISecurityEvent(in NewAPISecurityEvent) NewAPISecurityEvent {
 	cp := in
 	cp.SourceIPs = slices.Clone(in.SourceIPs)
+	cp.IPGeos = CloneIPGeos(in.IPGeos)
 	cp.TargetPaths = slices.Clone(in.TargetPaths)
 	cp.TargetPorts = slices.Clone(in.TargetPorts)
 	cp.EvidenceSamples = slices.Clone(in.EvidenceSamples)

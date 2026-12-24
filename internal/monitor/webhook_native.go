@@ -106,8 +106,9 @@ func formatAlertNotificationBodies(triggered, resolved []vault.MonitorAlert) (ti
 		md.WriteString(fmt.Sprintf("\n**触发/升级告警 (%d 条)**：\n", len(triggered)))
 		for _, a := range triggered {
 			sev := strings.ToUpper(string(a.Severity))
-			plainLines = append(plainLines, fmt.Sprintf("- [%s] %s (%s)", sev, a.Title, a.Detail))
-			md.WriteString(fmt.Sprintf("- **[%s]** %s — %s\n", sev, a.Title, a.Detail))
+			detail := vault.FormatAlertDetailWithIPGeos(a.Detail, a.IPGeos)
+			plainLines = append(plainLines, fmt.Sprintf("- [%s] %s (%s)", sev, a.Title, detail))
+			md.WriteString(fmt.Sprintf("- **[%s]** %s — %s\n", sev, a.Title, detail))
 		}
 	}
 	if len(resolved) > 0 {

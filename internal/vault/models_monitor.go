@@ -228,6 +228,7 @@ type SecurityPostureStat struct {
 	RecentSSHLogins    []SSHLoginEvent      `json:"recent_ssh_logins,omitempty"`
 	NewSSHLoginIPs     []string             `json:"new_ssh_login_ips,omitempty"`
 	SSHWeakConfigs     []string             `json:"ssh_weak_configs,omitempty"`
+	IPGeos             map[string]IPGeoInfo `json:"ip_geos,omitempty"`
 }
 
 // MonitorSamplePoint is a compact time-series record persisted in the ring buffer per server.
@@ -457,9 +458,10 @@ type MonitorAlert struct {
 	Detail            string        `json:"detail"`
 	MetricText        string        `json:"metric_text"`
 	ThresholdText     string        `json:"threshold_text,omitempty"`
-	Occurrences       int           `json:"occurrences"`
-	EventFingerprints []string      `json:"event_fingerprints,omitempty"`
-	TriggeredAt       time.Time     `json:"triggered_at"`
+	Occurrences       int                  `json:"occurrences"`
+	EventFingerprints []string             `json:"event_fingerprints,omitempty"`
+	IPGeos            map[string]IPGeoInfo `json:"ip_geos,omitempty"`
+	TriggeredAt       time.Time            `json:"triggered_at"`
 	LastSeenAt        time.Time     `json:"last_seen_at"`
 	AcknowledgedAt    *time.Time    `json:"acknowledged_at,omitempty"`
 	ResolvedAt        *time.Time    `json:"resolved_at,omitempty"`
